@@ -1,0 +1,109 @@
+//! A loaded executable, independent of its file format.
+
+use crate::ir::{CodeAddr, Ty};
+use std::fmt;
+use std::ops::Range;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Isa {
+    Arm7tdmi,
+    /// 32-bit ARM newer than ARMv4T.
+    Arm,
+    Aarch64,
+    X86,
+    X86_64,
+    Mips,
+    PowerPc,
+    RiscV,
+    Wasm,
+    Unknown(u32),
+}
+
+impl fmt::Display for Isa {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            Isa::Arm7tdmi => "ARM7TDMI (ARMv4T, ARM + Thumb)",
+            Isa::Arm => "ARM (32-bit, newer than ARMv4T)",
+            Isa::Aarch64 => "AArch64",
+            Isa::X86 => "x86",
+            Isa::X86_64 => "x86-64",
+            Isa::Mips => "MIPS",
+            Isa::PowerPc => "PowerPC",
+            Isa::RiscV => "RISC-V",
+            Isa::Wasm => "WebAssembly",
+            Isa::Unknown(id) => return write!(f, "unknown (machine id {id:#x})"),
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PlatformId {
+    Gba,
+    Generic,
+}
+
+#[derive(Clone, Debug)]
+pub struct Segment {
+    pub name: String,
+    pub addr: u64,
+    pub bytes: Vec<u8>,
+    pub executable: bool,
+    /// Never changes at run time, so loads from it may be folded.
+    pub read_only: bool,
+}
+
+impl Segment {
+    pub fn range(&self) -> Range<u64> {
+        self.addr..self.addr + self.bytes.len() as u64
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Symbol {
+    pub at: CodeAddr,
+    pub name: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Image {
+    pub format: &'static str,
+    pub isa: Isa,
+    pub platform: PlatformId,
+    pub title: String,
+    pub segments: Vec<Segment>,
+    /// Holes in read-only segments that are really device registers.
+    pub volatile: Vec<Range<u64>>,
+    pub entry: CodeAddr,
+    pub functions: Vec<Symbol>,
+}
+
+impl Image {
+    pub fn segment(&self, addr: u64) -> Option<&Segment> {
+        self.segments.iter().find(|s| s.range().contains(&addr))
+    }
+
+    /// Bytes at `addr`, if fully inside one segment.
+    pub fn bytes(&self, addr: u64, len: usize) -> Option<&[u8]> {
+        let s = self.segment(addr)?;
+        let o = (addr - s.addr) as usize;
+        s.bytes.get(o..o.checked_add(len)?)
+    }
+
+    pub fn read(&self, addr: u64, ty: Ty) -> Option<u64> {
+        let b = self.bytes(addr, ty.bytes() as usize)?;
+        Some(b.iter().rev().fold(0, |a, &x| a << 8 | x as u64))
+    }
+
+    /// Like [`Image::read`], but only where the value is a true constant.
+    pub fn read_const(&self, addr: u64, ty: Ty) -> Option<u64> {
+        let end = addr + ty.bytes() as u64;
+        if !self.segment(addr)?.read_only || self.volatile.iter().any(|v| addr < v.end && end > v.start) {
+            return None;
+        }
+        self.read(addr, ty)
+    }
+
+    pub fn is_executable(&self, addr: u64) -> bool {
+        self.segment(addr).is_some_and(|s| s.executable)
+    }
+}

@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+lift-core = { path = "crates/lift-core" }
+lift-arm = { path = "crates/lift-arm" }
+lift-arm7tdmi = { path = "crates/lift-arm7tdmi" }
+lift-formats = { path = "crates/lift-formats" }
+lift-gba = { path = "crates/lift-gba" }
+lift-analysis = { path = "crates/lift-analysis" }
+lift-llvm = { path = "crates/lift-llvm" }
+lift-runtime = { path = "crates/lift-runtime" }
+gba-runtime = { path = "crates/gba-runtime" }
+
+# The runtime interprets un-lifted code; keep that usable in dev builds.
+[profile.dev]
+opt-level = 1
+
+# Shift-and-mask code reads better with Rust's own precedence rules.
+[workspace.lints.clippy]
+precedence = "allow"
+needless_range_loop = "allow"

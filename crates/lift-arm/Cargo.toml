@@ -1,0 +1,11 @@
+[package]
+name = "lift-arm"
+description = "The 32-bit ARM family: shared instruction definitions, layered by extension"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lift-core.workspace = true
+
+[lints]
+workspace = true

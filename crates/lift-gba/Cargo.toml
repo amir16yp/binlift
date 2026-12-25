@@ -1,0 +1,11 @@
+[package]
+name = "lift-gba"
+description = "Game Boy Advance cartridges: format, memory map, embedded data codecs"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lift-core.workspace = true
+
+[lints]
+workspace = true

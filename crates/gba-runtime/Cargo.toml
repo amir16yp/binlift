@@ -1,0 +1,19 @@
+[package]
+name = "gba-runtime"
+description = "The Game Boy Advance around the CPU: memory, video, timers, DMA, BIOS"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+# rlib for tests and `binlift interp`, staticlib to link recompiled programs.
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+lift-arm.workspace = true
+lift-arm7tdmi.workspace = true
+lift-core.workspace = true
+lift-gba.workspace = true
+lift-runtime.workspace = true
+
+[lints]
+workspace = true

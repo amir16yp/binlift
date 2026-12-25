@@ -1,0 +1,8 @@
+[package]
+name = "lift-core"
+description = "Architecture-neutral IR and plug-in traits for the lifter"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true

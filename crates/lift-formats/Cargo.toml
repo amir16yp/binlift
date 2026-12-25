@@ -1,0 +1,11 @@
+[package]
+name = "lift-formats"
+description = "Executable container detection, and an ELF32 loader"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lift-core.workspace = true
+
+[lints]
+workspace = true

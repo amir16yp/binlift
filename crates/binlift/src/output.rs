@@ -1,0 +1,148 @@
+//! The output directory.
+//!
+//! ```text
+//! main.ll             entry point and function table
+//! code/*.ll           lifted code
+//! data.c              embeds the files in data/ at their guest addresses
+//! manifest.json       what is where
+//! data/*.bin          the original image in pieces; edit these to mod it
+//! data/decoded/*.bin  decompressed resources, for inspection
+//! data/strings.txt
+//! runtime/            the runtime library of the platform
+//! build.*             recompiles everything; needs only clang
+//! ```
+
+use crate::{build, registry, Lifted};
+use anyhow::{Context, Result};
+use lift_llvm::DataPiece;
+use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
+use std::fs;
+use std::ops::Range;
+use std::path::Path;
+
+#[derive(Serialize, Deserialize)]
+pub struct Manifest {
+    pub format: String,
+    pub title: String,
+    pub isa: String,
+    /// Library with the matching runtime.
+    pub runtime: Option<String>,
+    pub transforms: Vec<String>,
+    pub pieces: Vec<Piece>,
+    pub assets: Vec<AssetInfo>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Piece {
+    pub addr: u64,
+    pub size: usize,
+    /// `code` pieces include literal pools and jump tables; they are kept
+    /// because programs copy and checksum their own code.
+    pub kind: String,
+    pub file: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct AssetInfo {
+    pub kind: String,
+    pub addr: u64,
+    pub size: u64,
+    pub referenced: bool,
+    pub note: String,
+    pub decoded: Option<String>,
+}
+
+/// Data regions smaller than this stay part of the surrounding code.
+const MIN_PIECE: u64 = 256;
+
+fn pieces(l: &Lifted) -> Vec<(Range<u64>, &'static str)> {
+    let mut out = Vec::new();
+    for s in &l.image.segments {
+        let mut at = s.addr;
+        let inside = |d: &&Range<u64>| s.range().contains(&d.start) && d.end - d.start >= MIN_PIECE;
+        for d in l.data.iter().filter(inside) {
+            if d.start > at {
+                out.push((at..d.start, "code"));
+            }
+            out.push((d.clone(), "data"));
+            at = d.end;
+        }
+        if at < s.range().end {
+            out.push((at..s.range().end, "code"));
+        }
+    }
+    out
+}
+
+/// `runtime` replaces the bundled runtime library.
+pub fn write(l: &Lifted, dir: &Path, runtime: Option<&Path>) -> Result<Manifest> {
+    let data = dir.join("data");
+    let code = dir.join("code");
+    // Start clean, but only ever remove what an earlier run created here.
+    if dir.join("manifest.json").exists() {
+        for d in [&data, &code].into_iter().filter(|d| d.exists()) {
+            fs::remove_dir_all(d)?;
+        }
+    }
+    fs::create_dir_all(&code).with_context(|| format!("cannot create {}", code.display()))?;
+    fs::create_dir_all(data.join("decoded")).with_context(|| format!("cannot create {}", data.display()))?;
+
+    let mut m = Manifest {
+        format: l.image.format.into(),
+        title: l.image.title.clone(),
+        isa: l.image.isa.to_string(),
+        runtime: registry::runtime_library(l.image.platform).map(String::from),
+        transforms: l.applied.iter().map(|t| t.0.to_string()).collect(),
+        pieces: vec![],
+        assets: vec![],
+    };
+    for (r, kind) in pieces(l) {
+        let file = format!("data/{:08x}_{kind}.bin", r.start);
+        let bytes = l.image.bytes(r.start, (r.end - r.start) as usize).context("piece outside the image")?;
+        fs::write(dir.join(&file), bytes)?;
+        m.pieces.push(Piece { addr: r.start, size: bytes.len(), kind: kind.into(), file });
+    }
+    let mut strings = String::new();
+    for a in &l.assets {
+        let mut decoded = None;
+        if let Some(d) = &a.decoded {
+            let file = format!("data/decoded/{:08x}_{}.bin", a.range.start, a.kind);
+            fs::write(dir.join(&file), d)?;
+            decoded = Some(file);
+        } else {
+            let _ = writeln!(strings, "{:08x}  {:?}", a.range.start, a.note);
+        }
+        m.assets.push(AssetInfo {
+            kind: a.kind.into(),
+            addr: a.range.start,
+            size: a.range.end - a.range.start,
+            referenced: a.referenced,
+            note: a.note.clone(),
+            decoded,
+        });
+    }
+    fs::write(data.join("strings.txt"), strings)?;
+    let modules = l.llvm();
+    fs::write(dir.join("main.ll"), &modules[0])?;
+    for (n, text) in modules[1..].iter().enumerate() {
+        fs::write(code.join(format!("{n:03}.ll")), text)?;
+    }
+    fs::write(dir.join("manifest.json"), serde_json::to_string_pretty(&m)?)?;
+    let piece = |p: &Piece| DataPiece { file: p.file.clone(), addr: p.addr, len: p.size };
+    fs::write(dir.join("data.c"), lift_llvm::data(&m.pieces.iter().map(piece).collect::<Vec<_>>()))?;
+    if let Some(name) = &m.runtime {
+        build::install(dir, name, &program_name(&m.title), runtime)?;
+    }
+    Ok(m)
+}
+
+fn program_name(title: &str) -> String {
+    let clean = |c: char| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' };
+    let name: String = title.chars().map(clean).collect();
+    if name.is_empty() {
+        "program".into()
+    } else {
+        name
+    }
+}

@@ -1,0 +1,22 @@
+[package]
+name = "binlift"
+description = "Lift executables to recompilable LLVM IR"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gba-runtime.workspace = true
+lift-analysis.workspace = true
+lift-arm7tdmi.workspace = true
+lift-core.workspace = true
+lift-formats.workspace = true
+lift-gba.workspace = true
+lift-llvm.workspace = true
+lift-runtime.workspace = true
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

@@ -1,0 +1,11 @@
+[package]
+name = "lift-llvm"
+description = "Textual LLVM IR backend"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lift-core.workspace = true
+
+[lints]
+workspace = true

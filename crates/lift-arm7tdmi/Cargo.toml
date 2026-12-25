@@ -1,0 +1,12 @@
+[package]
+name = "lift-arm7tdmi"
+description = "The ARM7TDMI: ARMv4 plus Thumb, assembled from lift-arm layers"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lift-arm.workspace = true
+lift-core.workspace = true
+
+[lints]
+workspace = true

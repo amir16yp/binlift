@@ -1,0 +1,14 @@
+[package]
+name = "lift-analysis"
+description = "Code discovery, toolchain identification and optional readability transforms"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lift-core.workspace = true
+
+[dev-dependencies]
+lift-arm7tdmi.workspace = true
+
+[lints]
+workspace = true

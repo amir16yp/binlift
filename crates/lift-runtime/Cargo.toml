@@ -1,0 +1,15 @@
+[package]
+name = "lift-runtime"
+description = "Host side of recompiled programs, for any guest: program format, display, input"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["minifb"]
+minifb = ["dep:minifb"]
+
+[dependencies]
+minifb = { version = "0.28", optional = true }
+
+[lints]
+workspace = true
