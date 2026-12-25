@@ -173,6 +173,7 @@ fn nes_banks_sprites_and_scrolling() {
     assert_eq!(p.runs(84, white), [(37, 8)], "column 5, scrolled by 3 after the hit");
     assert_eq!(p.runs(58, white).iter().map(|r| r.1).sum::<usize>(), 248, "the sprite is in front of the bar");
     assert_eq!(g.play(30, &["a@10"]).runs(52, 0x4240ff), [(140, 8)]);
+    assert_eq!(g.play(30, &["2:a@10"]).runs(52, 0x4240ff), [(180, 8)], "player 2");
     assert!(matches!(g.listen(), [440 | 441, 440 | 441]), "{:?}", g.listen());
 }
 
@@ -204,7 +205,10 @@ fn atari2600_kernel() {
     assert_eq!(field, [(32, 32)]);
     // Bank switching gave the decimal sum.
     assert!(lower >> 16 < lower & 0xff, "$86 is blue: {lower:06x}");
-    assert_ne!(g.play(10, &["right@3"]).at(138, 60), player);
+    let moved = g.play(10, &["right@3"]).at(138, 60);
+    assert_ne!(moved, player);
+    let fired = g.play(10, &["2:a@3"]).at(138, 60);
+    assert!(fired != player && fired != moved, "player 2");
     assert!(matches!(g.listen(), [490 | 491, 490 | 491]), "{:?}", g.listen());
 }
 
@@ -231,6 +235,9 @@ fn atari5200_text_and_interrupts() {
     let moved = g.play(20, &["right@5", "start@8"]);
     assert_eq!(moved.runs(100, moved.at(226, 100)), [(226, 16)], "moved by the stick");
     assert_ne!(moved.at(226, 100), red, "the keypad interrupt changed its colour");
+    // The keypad of player 2 is only read while it is selected.
+    assert_eq!(g.play(20, &["2:start@8"]).at(120, 100), red);
+    assert_ne!(g.play(20, &["2:a@5", "2:start@8"]).at(120, 100), red);
     assert!(matches!(g.listen(), [499 | 500, 499 | 500]), "{:?}", g.listen());
 }
 
@@ -252,5 +259,7 @@ fn atari7800_display_lists() {
     assert_eq!(p.at(0, top + 14), 0);
     assert_ne!(p.at(0, top + 15), 0, "the interrupt changed the background");
     assert_ne!(g.play(10, &["b@3"]).at(80, top), red);
+    assert_ne!(g.play(10, &["2:b@3"]).at(80, top), red, "player 2");
+    assert_eq!(g.play(10, &["2:a@3"]).at(80, top), red);
     assert!(matches!(g.listen(), [490 | 491, 490 | 491]), "{:?}", g.listen());
 }

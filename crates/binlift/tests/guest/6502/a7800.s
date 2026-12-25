@@ -41,6 +41,7 @@ picture: bit $28
         lda #0
         sta backgrnd
         lda $08                 ; the right button changes the sprite
+        ora $0a                 ; of either player
         bpl main
         lda #$c6
         sta $21

@@ -42,7 +42,7 @@ impl Button {
     }
 }
 
-/// The buttons currently held.
+/// The buttons a player currently holds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Input(u32);
 
@@ -55,11 +55,17 @@ impl Input {
     }
 }
 
+/// The most players any guest platform has.
+pub const MAX_PLAYERS: usize = 4;
+
+/// The input of each player. Those a platform does not have hold nothing.
+pub type Inputs = [Input; MAX_PLAYERS];
+
 /// A graphics, sound and input library.
 pub trait Backend {
     /// Show a frame, wait until the next one is due, and report the input.
     /// `None` means the user asked to quit.
-    fn present(&mut self, frame: Frame) -> Option<Input>;
+    fn present(&mut self, frame: Frame) -> Option<Inputs>;
     /// Queue the sound of a frame, at [`crate::sound::RATE`]. Must not wait
     /// until it has been played.
     fn play(&mut self, _samples: &[Sample]) {}
@@ -69,8 +75,8 @@ pub trait Backend {
 pub struct Headless;
 
 impl Backend for Headless {
-    fn present(&mut self, _: Frame) -> Option<Input> {
-        Some(Input::default())
+    fn present(&mut self, _: Frame) -> Option<Inputs> {
+        Some(Inputs::default())
     }
 }
 
@@ -88,8 +94,9 @@ pub struct Config {
     pub wav: Option<PathBuf>,
     /// Do not play the sound.
     pub mute: bool,
-    /// Buttons held from the given frame on, for scripted runs.
-    pub hold: Vec<(u64, Button)>,
+    /// Buttons held from the given frame on by a player (counted from 0), for
+    /// scripted runs.
+    pub hold: Vec<(u64, usize, Button)>,
     /// Where the guest keeps its save data.
     pub save: Option<PathBuf>,
     /// Settings file; by default `settings.json` next to the program.
@@ -105,7 +112,8 @@ pub const USAGE: &str = "options:
   --screenshot FILE    write the final frame as a PPM image
   --wav FILE           record the sound
   --mute               do not play the sound
-  --hold BUTTON[@N]    hold a button (from frame N on)
+  --hold [P:]BUTTON[@N]
+                       hold a button (as player P, from frame N on)
   --save FILE          save data file
   --settings FILE      settings file, instead of settings.json next to the program
   --configure          start in the settings menu
@@ -130,8 +138,11 @@ impl Config {
                 "--hold" => {
                     let v = value()?;
                     let (name, from) = v.split_once('@').unwrap_or((&v, "0"));
+                    let (player, name) = name.split_once(':').unwrap_or(("1", name));
+                    let player = player.parse().ok().filter(|p| (1..=MAX_PLAYERS).contains(p));
+                    let player = player.ok_or(format!("--hold expects a player from 1 to {MAX_PLAYERS}"))?;
                     let button = Button::parse(name).ok_or(format!("unknown button {name}"))?;
-                    c.hold.push((from.parse().map_err(|_| "--hold expects BUTTON@FRAME")?, button));
+                    c.hold.push((from.parse().map_err(|_| "--hold expects BUTTON@FRAME")?, player - 1, button));
                 }
                 _ => return Err(format!("unknown option {a}\n{USAGE}")),
             }
@@ -182,10 +193,10 @@ impl Host {
     }
 
     /// Called by the guest once per frame. `None` tells it to stop.
-    pub fn present(&mut self, frame: Frame) -> Option<Input> {
-        let input = self.backend.present(frame);
+    pub fn present(&mut self, frame: Frame) -> Option<Inputs> {
+        let inputs = self.backend.present(frame);
         self.frame += 1;
-        let done = input.is_none() || self.config.frames.is_some_and(|n| self.frame >= n);
+        let done = inputs.is_none() || self.config.frames.is_some_and(|n| self.frame >= n);
         if done {
             if let Some(p) = &self.config.screenshot {
                 if let Err(e) = write_ppm(p, frame) {
@@ -194,13 +205,13 @@ impl Host {
             }
             return None;
         }
-        let mut input = input?;
-        for &(from, b) in &self.config.hold {
+        let mut inputs = inputs?;
+        for &(from, player, b) in &self.config.hold {
             if self.frame >= from {
-                input.press(b);
+                inputs[player].press(b);
             }
         }
-        Some(input)
+        Some(inputs)
     }
 }
 
@@ -224,12 +235,16 @@ mod tests {
 
     #[test]
     fn scripted_input_and_frame_limit() {
-        let args = ["--frames", "3", "--hold", "start@2"].map(String::from);
+        let args = ["--frames", "3", "--hold", "start@2", "--hold", "2:a"].map(String::from);
         let mut h = Host::with_backend(Config::parse(args).unwrap(), Box::new(Headless));
         let f = Frame { width: 1, height: 1, pixels: &[0] };
-        assert!(!h.present(f).unwrap().held(Button::Start));
-        assert!(h.present(f).unwrap().held(Button::Start));
+        let first = h.present(f).unwrap();
+        assert!(!first[0].held(Button::Start));
+        assert!(first[1].held(Button::A) && !first[0].held(Button::A));
+        assert!(h.present(f).unwrap()[0].held(Button::Start));
         assert_eq!(h.present(f), None);
-        assert!(Config::parse(["--hold".to_string(), "banana".to_string()]).is_err());
+        for bad in ["banana", "0:a", "5:a", "x:a"] {
+            assert!(Config::parse(["--hold", bad].map(String::from)).is_err(), "{bad}");
+        }
     }
 }

@@ -1,9 +1,9 @@
 //! Nintendo Entertainment System (NTSC) for recompiled cartridges.
 //!
 //! Implemented: the picture processor dot by dot, the boards listed in
-//! [`lift_nes::MAPPERS`], sprite DMA, all interrupts, all sound channels, one
-//! controller, and battery-backed RAM. Not implemented: colour emphasis, PAL
-//! timing, and cycles stolen by samples.
+//! [`lift_nes::MAPPERS`], sprite DMA, all interrupts, all sound channels, two
+//! controllers, and battery-backed RAM. Not implemented: colour emphasis, PAL
+//! timing, adapters for four players, and cycles stolen by samples.
 
 mod apu;
 mod cart;
@@ -12,7 +12,7 @@ mod ppu;
 use apu::Apu;
 use cart::Cart;
 use lift_runtime::sound::Sample;
-use lift_runtime::{Button, Controller, Frame, Input};
+use lift_runtime::{Button, Controller, Frame, Inputs};
 use mos6502_machine::{Bus, Console, Data, RP2A03};
 use ppu::{Ppu, HEIGHT, WIDTH};
 
@@ -20,9 +20,10 @@ pub static CONSOLE: Console = Console {
     controller: Controller {
         id: "nes",
         name: "Nintendo Entertainment System",
-        buttons: {
+        players: {
             use Button::*;
-            &[Up, Down, Left, Right, A, B, Start, Select]
+            const EACH: &[Button] = &[Up, Down, Left, Right, A, B, Start, Select];
+            &[EACH; 2]
         },
     },
     width: WIDTH,
@@ -44,9 +45,10 @@ struct Nes {
     apu: Apu,
     /// Picture dots completed.
     dots: u64,
-    buttons: u8,
-    /// Controller shift register, and whether it is being loaded.
-    pad: u8,
+    /// Buttons held on each controller.
+    buttons: [u8; 2],
+    /// Shift registers of the controllers, and whether they are being loaded.
+    pads: [u8; 2],
     strobe: bool,
     stall: u32,
 }
@@ -59,8 +61,8 @@ impl Nes {
             ppu: Ppu::new(),
             apu: Apu::new(),
             dots: 0,
-            buttons: 0,
-            pad: 0,
+            buttons: [0; 2],
+            pads: [0; 2],
             strobe: false,
             stall: 0,
         })
@@ -90,16 +92,16 @@ impl Bus for Nes {
                 self.sync_apu(now);
                 self.apu.read_status()
             }
-            0x4016 => {
+            0x4016 | 0x4017 => {
                 if self.strobe {
-                    self.pad = self.buttons;
+                    self.pads = self.buttons;
                 }
-                let v = self.pad & 1;
+                let pad = &mut self.pads[a as usize & 1];
+                let v = *pad & 1;
                 // Ones follow after the eight buttons.
-                self.pad = self.pad >> 1 | 0x80;
+                *pad = *pad >> 1 | 0x80;
                 0x40 | v
             }
-            0x4017 => 0x40,
             0x6000..=0x7fff => self.cart.ram[a as usize & 0x1fff],
             0x8000.. => self.cart.prg(a),
             // Nothing answers; the bus keeps the last byte of the address.
@@ -124,7 +126,7 @@ impl Bus for Nes {
             }
             0x4016 => {
                 if self.strobe || v & 1 != 0 {
-                    self.pad = self.buttons;
+                    self.pads = self.buttons;
                 }
                 self.strobe = v & 1 != 0;
             }
@@ -206,10 +208,12 @@ impl Bus for Nes {
         self.apu.take_sound(now, out);
     }
 
-    fn set_input(&mut self, input: Input) {
+    fn set_input(&mut self, inputs: &Inputs) {
         use Button::*;
         let order = [A, B, Select, Start, Up, Down, Left, Right];
-        self.buttons = order.iter().enumerate().fold(0, |v, (n, b)| v | (input.held(*b) as u8) << n);
+        self.buttons = std::array::from_fn(|player| {
+            order.iter().enumerate().fold(0, |v, (n, b)| v | (inputs[player].held(*b) as u8) << n)
+        });
     }
 
     fn save_data(&self) -> Option<&[u8]> {

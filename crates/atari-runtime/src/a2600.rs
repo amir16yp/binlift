@@ -6,7 +6,7 @@ use crate::tia_sound::TiaSound;
 use lift_atari::a2600::{canonical, canonical_2k, Cart, Scheme};
 use lift_atari::HEADER;
 use lift_runtime::sound::Sample;
-use lift_runtime::{Button, Controller, Frame, Input};
+use lift_runtime::{Button, Controller, Frame, Inputs};
 use mos6502_machine::{collect, Bus, Console, Data, MOS6502};
 
 const WIDTH: usize = 320;
@@ -18,10 +18,10 @@ pub static CONSOLE: Console = Console {
     controller: Controller {
         id: "atari2600",
         name: "Atari 2600",
-        buttons: {
+        players: {
             use Button::*;
             // Start is the console's reset switch.
-            &[Up, Down, Left, Right, A, Start, Select]
+            &[&[Up, Down, Left, Right, A, Start, Select], &[Up, Down, Left, Right, A]]
         },
     },
     width: WIDTH,
@@ -41,9 +41,10 @@ struct Atari2600 {
     /// Banks in the windows; one for schemes that switch everything.
     banks: [usize; 4],
     picture: Vec<u32>,
-    fire: bool,
-    /// The trigger input remembers a press if told to.
-    latched: bool,
+    /// Triggers of both joysticks.
+    fire: [bool; 2],
+    /// The trigger inputs remember a press if told to.
+    latched: [bool; 2],
     latch_mode: bool,
     stall: u32,
 }
@@ -74,8 +75,8 @@ impl Atari2600 {
             ram: [0; 256],
             banks,
             picture: vec![],
-            fire: false,
-            latched: false,
+            fire: [false; 2],
+            latched: [false; 2],
             latch_mode: false,
             stall: 0,
         })
@@ -126,9 +127,10 @@ impl Bus for Atari2600 {
         if a & 0x80 == 0 {
             self.tia.sync(now * 3);
             let v = match a & 15 {
-                12 if self.latch_mode => (!self.latched as u8) << 7,
-                12 => (!self.fire as u8) << 7,
-                13 => 0x80,
+                r @ (12 | 13) => {
+                    let pressed = if self.latch_mode { self.latched } else { self.fire };
+                    (!pressed[r as usize - 12] as u8) << 7
+                }
                 r => self.tia.read(r),
             };
             // The other lines keep what was on the bus last.
@@ -154,7 +156,9 @@ impl Bus for Atari2600 {
                 r => {
                     if r == 1 {
                         self.latch_mode = v & 0x40 != 0;
-                        self.latched &= self.latch_mode;
+                        if !self.latch_mode {
+                            self.latched = [false; 2];
+                        }
                     }
                     self.tia.write(r, v, now * 3);
                 }
@@ -220,9 +224,11 @@ impl Bus for Atari2600 {
         self.sound.take(now * 3, out);
     }
 
-    fn set_input(&mut self, input: Input) {
-        self.riot.set_input(input, None);
-        self.fire = input.held(Button::A);
-        self.latched |= self.fire && self.latch_mode;
+    fn set_input(&mut self, inputs: &Inputs) {
+        self.riot.set_input(inputs, None);
+        for n in 0..2 {
+            self.fire[n] = inputs[n].held(Button::A);
+            self.latched[n] |= self.fire[n] && self.latch_mode;
+        }
     }
 }

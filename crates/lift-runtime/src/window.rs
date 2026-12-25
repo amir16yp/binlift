@@ -1,7 +1,9 @@
 //! The minifb backend.
 
-use crate::host::{Backend, Config, Frame, Input};
+use crate::gamepads::Gamepads;
+use crate::host::{Backend, Config, Frame, Inputs};
 use crate::menu::{Menu, Outcome};
+use crate::pad::PadInput;
 use crate::settings::{Action, Bindings, Controller};
 use crate::sound::{Sample, RATE};
 use crate::speaker::{Speaker, TARGET};
@@ -41,9 +43,13 @@ pub struct Window {
     path: PathBuf,
     bindings: Bindings,
     /// The same, for looking up keys.
-    keys: Vec<(Key, Action)>,
-    /// Keys still held since the menu closed. They were meant for the menu.
+    keys: Vec<(Key, usize, Action)>,
+    gamepads: Gamepads,
+    /// Pressed at the moment: the number of the gamepad, and what on it.
+    pads: Vec<(usize, PadInput)>,
+    /// Held since the menu closed. They were meant for the menu.
     ignored: Vec<Key>,
+    ignored_pads: Vec<(usize, PadInput)>,
     /// Open the menu at the next frame.
     configure: bool,
     speaker: Option<Speaker>,
@@ -79,7 +85,10 @@ impl Window {
             path,
             bindings,
             keys,
+            gamepads: Gamepads::open(),
+            pads: vec![],
             ignored: vec![],
+            ignored_pads: vec![],
             configure: config.configure,
             speaker,
             period: 1.0 / config.fps.max(1.0),
@@ -111,8 +120,11 @@ impl Window {
         self.window.is_open()
     }
 
-    fn held(&self, action: Action) -> bool {
-        self.keys.iter().any(|&(k, a)| a == action && self.window.is_key_down(k) && !self.ignored.contains(&k))
+    fn held(&self, player: usize, action: Action) -> bool {
+        let key = |&(k, p, a): &(Key, usize, Action)| {
+            (p, a) == (player, action) && self.window.is_key_down(k) && !self.ignored.contains(&k)
+        };
+        self.keys.iter().any(key) || pad_held(&self.pads, &self.bindings, self.controller.players.len(), player, action)
     }
 
     /// Run the settings menu until it is closed; the guest waits meanwhile.
@@ -121,6 +133,7 @@ impl Window {
         let controller = self.controller;
         let mut menu = Menu::new(&controller, self.bindings.clone());
         let mut before = self.window.get_keys();
+        let mut pads_before = std::mem::take(&mut self.pads);
         let mut clicked = self.window.get_mouse_down(MouseButton::Left);
         loop {
             std::thread::sleep(Duration::from_millis(16));
@@ -137,6 +150,14 @@ impl Window {
                 }
             }
             before = down;
+            self.gamepads.update();
+            let pads = self.gamepads.pressed();
+            for &(_, input) in pads.iter().filter(|p| !pads_before.contains(p)) {
+                if outcome == Outcome::Stay {
+                    outcome = menu.pad(input);
+                }
+            }
+            pads_before = pads;
             let click = self.window.get_mouse_down(MouseButton::Left);
             if click && !clicked && outcome == Outcome::Stay {
                 let mouse = self.window.get_unscaled_mouse_pos(MouseMode::Discard);
@@ -158,13 +179,21 @@ impl Window {
                 Outcome::Cancel => {}
             }
             self.ignored = before;
+            self.ignored_pads = pads_before;
             return true;
         }
     }
 }
 
-fn lookup(bindings: &Bindings) -> Vec<(Key, Action)> {
-    bindings.0.iter().flat_map(|(a, keys)| keys.iter().filter_map(|k| Some((parse(k)?, *a)))).collect()
+fn lookup(bindings: &Bindings) -> Vec<(Key, usize, Action)> {
+    bindings.0.iter().flat_map(|b| b.keys.iter().filter_map(|k| Some((parse(k)?, b.player, b.action)))).collect()
+}
+
+/// Whether a player triggers an action with a gamepad. The first gamepad is for
+/// the first player and so on; if there are more, they start over.
+fn pad_held(pads: &[(usize, PadInput)], bindings: &Bindings, players: usize, player: usize, action: Action) -> bool {
+    let binding = bindings.0.iter().find(|b| (b.player, b.action) == (player, action));
+    binding.is_some_and(|b| pads.iter().any(|(n, input)| n % players == player && b.pad.contains(input)))
 }
 
 /// Where in a picture a point of the window is. The picture is scaled to fit
@@ -177,26 +206,32 @@ fn unscale((x, y): (f32, f32), window: (usize, usize), picture: (usize, usize)) 
 }
 
 impl Backend for Window {
-    fn present(&mut self, f: Frame) -> Option<Input> {
+    fn present(&mut self, f: Frame) -> Option<Inputs> {
         self.wait();
         if !self.show(f) {
             return None;
         }
         let window = &self.window;
         self.ignored.retain(|&k| window.is_key_down(k));
-        if self.held(Action::Quit) {
+        self.gamepads.update();
+        self.pads = self.gamepads.pressed();
+        self.ignored_pads.retain(|p| self.pads.contains(p));
+        self.pads.retain(|p| !self.ignored_pads.contains(p));
+        if self.held(0, Action::Quit) {
             return None;
         }
-        if (std::mem::take(&mut self.configure) || self.held(Action::Settings)) && !self.menu() {
+        if (std::mem::take(&mut self.configure) || self.held(0, Action::Settings)) && !self.menu() {
             return None;
         }
-        let mut input = Input::default();
-        for &button in self.controller.buttons {
-            if self.held(Action::Button(button)) {
-                input.press(button);
+        let mut inputs = Inputs::default();
+        for (player, buttons) in self.controller.players.iter().enumerate() {
+            for &button in buttons.iter() {
+                if self.held(player, Action::Button(button)) {
+                    inputs[player].press(button);
+                }
             }
         }
-        Some(input)
+        Some(inputs)
     }
 
     fn play(&mut self, samples: &[Sample]) {
@@ -219,9 +254,21 @@ mod tests {
         assert_eq!(parse("0"), Some(Key::Key0));
         assert_eq!(parse("leftshift"), Some(Key::LeftShift));
         assert_eq!(parse("Unknown"), None);
-        let all = Controller { id: "all", name: "All", buttons: &Button::ALL };
+        let all = Controller { id: "all", name: "All", players: &[&Button::ALL] };
         let defaults = Bindings::defaults(&all);
-        assert_eq!(lookup(&defaults).len(), defaults.0.iter().map(|(_, k)| k.len()).sum::<usize>());
+        assert_eq!(lookup(&defaults).len(), defaults.0.iter().map(|b| b.keys.len()).sum::<usize>());
+    }
+
+    #[test]
+    fn gamepads_go_to_players_in_turn() {
+        const EACH: &[Button] = &[Button::A, Button::B];
+        let c = Controller { id: "two", name: "Two", players: &[EACH; 2] };
+        let bindings = Bindings::defaults(&c);
+        let held = |n, player| pad_held(&[(n, PadInput::East)], &bindings, 2, player, Action::Button(Button::A));
+        assert_eq!([held(0, 0), held(0, 1)], [true, false]);
+        assert_eq!([held(1, 0), held(1, 1)], [false, true]);
+        assert_eq!([held(2, 0), held(2, 1)], [true, false], "a third one helps the first player");
+        assert!(!pad_held(&[(0, PadInput::East)], &bindings, 2, 0, Action::Button(Button::B)));
     }
 
     #[test]

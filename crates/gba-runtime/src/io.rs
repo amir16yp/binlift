@@ -294,7 +294,7 @@ impl Gba {
     fn present(&mut self) {
         let Picture(pixels) = &self.ppu.picture;
         match self.host.present(Frame { width: WIDTH, height: HEIGHT, pixels }) {
-            Some(input) => self.io.set_input(input),
+            Some(inputs) => self.io.set_input(inputs[0]),
             None => self.stop = true,
         }
         self.samples.clear();

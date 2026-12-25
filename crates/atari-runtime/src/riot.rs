@@ -1,6 +1,6 @@
 //! The 6532: RAM, a timer, and the ports with joystick and console switches.
 
-use lift_runtime::{Button, Input};
+use lift_runtime::{Button, Input, Inputs};
 
 pub struct Riot {
     pub ram: [u8; 128],
@@ -31,13 +31,19 @@ impl Riot {
         }
     }
 
+    /// Both joysticks, and the console's switches, which player 1 operates.
     /// `pause` is the 7800's button; the 2600 has the colour switch there.
-    pub fn set_input(&mut self, i: Input, pause: Option<Button>) {
-        let held = |b| i.held(b) as u8;
-        let stick =
-            held(Button::Right) << 7 | held(Button::Left) << 6 | held(Button::Down) << 5 | held(Button::Up) << 4;
+    pub fn set_input(&mut self, inputs: &Inputs, pause: Option<Button>) {
+        let stick = |i: Input| {
+            [Button::Up, Button::Down, Button::Left, Button::Right]
+                .into_iter()
+                .enumerate()
+                .fold(0, |v, (n, b)| v | (i.held(b) as u8) << n)
+        };
+        let sticks = stick(inputs[0]) << 4 | stick(inputs[1]);
+        let held = |b| inputs[0].held(b) as u8;
         let switches = held(Button::Start) | held(Button::Select) << 1 | pause.map_or(0, held) << 3;
-        self.pins = [!stick, 0x3f & !switches];
+        self.pins = [!sticks, 0x3f & !switches];
     }
 
     pub fn read(&mut self, a: u16, now: u64) -> u8 {
@@ -103,14 +109,16 @@ mod tests {
     #[test]
     fn ports() {
         let mut r = Riot::new();
-        let mut i = Input::default();
-        i.press(Button::Left);
-        i.press(Button::Start);
-        r.set_input(i, None);
-        assert_eq!(r.read(0x280, 0), 0xbf);
+        let mut i = Inputs::default();
+        i[0].press(Button::Left);
+        i[0].press(Button::Start);
+        i[1].press(Button::Right);
+        i[1].press(Button::Up);
+        r.set_input(&i, None);
+        assert_eq!(r.read(0x280, 0), 0xb6);
         assert_eq!(r.read(0x282, 0), 0x3e);
         r.write(0x281, 0xf0, 0);
         r.write(0x280, 0x5a, 0);
-        assert_eq!(r.read(0x280, 0), 0x5f);
+        assert_eq!(r.read(0x280, 0), 0x56);
     }
 }

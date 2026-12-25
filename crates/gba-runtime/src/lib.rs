@@ -24,8 +24,8 @@ pub const FPS: f64 = 59.7275;
 pub const CONTROLLER: Controller = Controller {
     id: "gba",
     name: "Game Boy Advance",
-    buttons: {
+    players: {
         use Button::*;
-        &[Up, Down, Left, Right, A, B, L, R, Start, Select]
+        &[&[Up, Down, Left, Right, A, B, L, R, Start, Select]]
     },
 };

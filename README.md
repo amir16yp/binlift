@@ -46,7 +46,24 @@ records it on any system.
 Default keys: arrows, `X` = A, `Z` = B, `A`/`D` = L/R, Enter = Start, Backspace
 or right Shift = Select, `F1` = settings, Escape quits. Options: `--headless`,
 `--frames N`, `--screenshot FILE`, `--wav FILE`, `--mute`,
-`--hold BUTTON[@FRAME]`, `--save FILE`, `--settings FILE`, `--configure`, `--verbose`.
+`--hold [PLAYER:]BUTTON[@FRAME]`, `--save FILE`, `--settings FILE`, `--configure`, `--verbose`.
+
+Gamepads work as soon as they are connected, also during the game. The first
+one controls player 1, the second player 2 and so on; if there are more than
+players, they start over. When one is unplugged, the others keep their players,
+and the next one connected takes its place.
+
+| Console | Players |
+| --- | --- |
+| NES, Atari 2600, Atari 7800 | 2 |
+| Atari 5200 | 4 |
+| Game Boy Advance | 1 |
+
+By default, the d-pad and the left stick move, and the buttons are where they
+are on a Super Nintendo controller: the right one is A, the bottom one B, the
+top one X and the left one Y. On the Atari 2600, the bottom one fires, too. The
+keyboard belongs to player 1 until keys are assigned to others, for example to
+play in pairs with one gamepad or none.
 
 Buttons that a console calls something else:
 
@@ -56,25 +73,36 @@ Buttons that a console calls something else:
 | Atari 5200 | A and B = fire, Select = Pause, R = Reset, X = `*`, Y = `#`, L = `1` |
 | Atari 7800 | A and B = fire, X = Pause, Start = Reset |
 
-To change the keys, press `F1` in the game or start it with `--configure`. The
-menu works with keyboard and mouse, and saves to `settings.json` next to the
+To change keys and gamepad buttons, press `F1` in the game or start it with
+`--configure`. "Next player" shows the settings of the other players. The menu
+works with keyboard, mouse and gamepad, and saves to `settings.json` next to the
 program (or the `--settings` file), which can also be written by hand:
 
 ```json
 {
   "platforms": {
-    "gba": {
-      "keys": { "A": ["K", "Space"], "Select": ["RightShift"], "Quit": [] }
+    "nes": {
+      "keys": { "A": ["K", "Space"], "Select": ["RightShift"], "Quit": [] },
+      "pad": { "A": ["South"], "B": ["West"] },
+      "player2": {
+        "keys": { "A": ["NumPad0"] },
+        "pad": { "A": ["South"], "B": ["West"] }
+      }
     }
   }
 }
 ```
 
 Each guest platform has its own section. Actions are the platform's buttons,
-`Settings` and `Quit`; those left out keep their default, and `[]` means no key.
+`Settings` and `Quit`; those left out keep their default, and `[]` means none.
 Keys are `A`-`Z`, `0`-`9`, `F1`-`F15`, `Up`, `Enter`, `LeftCtrl`, `NumPad0` and
 so on, the same on every system. The menu shows the name of any key you press;
 the full list is `KEYS` in `crates/lift-runtime/src/window.rs`.
+
+Gamepad buttons are `South`, `East`, `West`, `North` (by position, as makers
+disagree on the letters), `Up`, `Down`, `Left`, `Right`, `Start`, `Select`,
+`LeftShoulder`, `LeftTrigger`, `LeftStick` (pressing it), `LeftStickUp` and so
+on, and the same for the right side.
 
 `--verbose` lists where execution left the lifted code and had to be
 interpreted. If an address there is in ROM, pass it to `lift --entry` (set bit 0
@@ -108,7 +136,7 @@ Jump tables are always recovered, since finding code depends on it.
 | `lift-nes`, `lift-atari` | ROM formats and bank switching of the 6502 consoles, and firmware for the 5200 |
 | `lift-analysis` | Code discovery, toolchain detection, transforms |
 | `lift-llvm` | LLVM IR output. Its docs describe the execution model |
-| `lift-runtime` | Window, sound, input and key settings for any guest, with minifb as the first backend |
+| `lift-runtime` | Window, sound, keyboard and gamepad input and their settings for any guest, with minifb as the first backend |
 | `gba-runtime` | The GBA hardware and BIOS, on top of `lift-runtime` |
 | `mos6502-machine` | What all 6502 consoles share: dispatch, exact timing, interrupts |
 | `nes-runtime`, `atari-runtime` | The hardware around the CPU, as a `mos6502_machine::Bus` each |
@@ -123,8 +151,8 @@ To add:
 * **An instruction set**: implement `Architecture`, building on
   `lift_core::semantics` for common operations such as add-with-carry.
 * **A format or platform**: implement `BinaryFormat` or `Platform`. Its runtime
-  passes a `lift_runtime::Controller` to `Host::open`, which gives it key
-  settings and the menu.
+  passes a `lift_runtime::Controller` to `Host::open`, which gives it input
+  settings and the menu. The controller lists the buttons of each player.
 * **A graphics library**: implement `lift_runtime::Backend`.
 
 New formats, instruction sets and platforms are registered in
@@ -157,8 +185,8 @@ cargo test --workspace
 
 * GBA: EEPROM saves, the link port, the sound driver in the BIOS, and
   cycle-exact timing.
-* NES: other mappers, a second controller, the light gun, and PAL timing.
-* Atari: paddles, a second joystick, light guns, DPC and E7 cartridges, 5200
+* NES: other mappers, adapters for four players, the light gun, and PAL timing.
+* Atari: paddles, analogue positions of the 5200's stick, light guns, DPC and E7 cartridges, 5200
   bank switching, and PAL colours.
 * The 6502 consoles have only been tested with programs written for that, not
   with commercial games. ROMs without a header are identified by heuristics.

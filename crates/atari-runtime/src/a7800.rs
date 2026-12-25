@@ -10,7 +10,7 @@ use crate::tia_sound::TiaSound;
 use lift_atari::a7800::{canonical, Cart, Low};
 use lift_atari::HEADER;
 use lift_runtime::sound::Sample;
-use lift_runtime::{Button, Controller, Frame, Input};
+use lift_runtime::{Button, Controller, Frame, Inputs};
 use mos6502_machine::{collect, Bus, Console, Data, MOS6502};
 
 const WIDTH: usize = 320;
@@ -26,10 +26,10 @@ pub static CONSOLE: Console = Console {
     controller: Controller {
         id: "atari7800",
         name: "Atari 7800",
-        buttons: {
+        players: {
             use Button::*;
             // Start is the console's reset button, and X its pause button.
-            &[Up, Down, Left, Right, A, B, X, Start, Select]
+            &[&[Up, Down, Left, Right, A, B, X, Start, Select], &[Up, Down, Left, Right, A, B]]
         },
     },
     width: WIDTH,
@@ -66,7 +66,8 @@ struct Atari7800 {
     active: bool,
     nmi: bool,
     stall: u32,
-    buttons: [bool; 2],
+    /// Left and right button of both joysticks.
+    buttons: [[bool; 2]; 2],
     sound: TiaSound,
     /// In the cartridge, at $4000.
     pokey: Option<Pokey>,
@@ -111,7 +112,7 @@ impl Atari7800 {
             active: false,
             nmi: false,
             stall: 0,
-            buttons: [false; 2],
+            buttons: [[false; 2]; 2],
             sound: TiaSound::new(),
             pokey: cart.pokey.then(Pokey::new),
             mix: vec![],
@@ -317,10 +318,11 @@ impl Bus for Atari7800 {
         match a {
             0..=0x3ff if a & 0xff < 0x20 => match a & 15 {
                 // Two buttons, high when pressed, and both on the old input.
-                8 => (self.buttons[1] as u8) << 7,
-                9 => (self.buttons[0] as u8) << 7,
-                12 => (!(self.buttons[0] || self.buttons[1]) as u8) << 7,
-                13 => 0x80,
+                r @ 8..=11 => {
+                    let r = r as usize - 8;
+                    (self.buttons[r / 2][1 - r % 2] as u8) << 7
+                }
+                r @ (12 | 13) => (!self.buttons[r as usize - 12].contains(&true) as u8) << 7,
                 _ => 0,
             },
             0..=0x3ff if a & 0xff < 0x40 => {
@@ -434,8 +436,8 @@ impl Bus for Atari7800 {
         }
     }
 
-    fn set_input(&mut self, input: Input) {
-        self.riot.set_input(input, Some(Button::X));
-        self.buttons = [input.held(Button::A), input.held(Button::B)];
+    fn set_input(&mut self, inputs: &Inputs) {
+        self.riot.set_input(inputs, Some(Button::X));
+        self.buttons = std::array::from_fn(|n| [Button::A, Button::B].map(|b| inputs[n].held(b)));
     }
 }

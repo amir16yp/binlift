@@ -78,7 +78,11 @@ hold:   dex
         bmi still
         lda #$0e
         sta $82
-still:  ldy #30
+still:  lda $0d                 ; and so does the trigger of player 2
+        bmi still2
+        lda #$1e
+        sta $82
+still2: ldy #30
 rest:   sta wsync
         dey
         bne rest

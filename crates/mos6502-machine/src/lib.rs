@@ -12,7 +12,7 @@ use lift_core::eval::{Evaluator, Host as Guest, Next};
 use lift_core::{Architecture, CodeAddr, CodeSource, Lifted, RegId, Ty};
 use lift_runtime::abi::Program;
 use lift_runtime::sound::Sample;
-use lift_runtime::{Controller, Frame, Host, Input};
+use lift_runtime::{Controller, Frame, Host, Inputs};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::rc::Rc;
@@ -43,7 +43,7 @@ pub trait Bus {
     fn take_frame(&mut self) -> Option<Frame<'_>>;
     /// Append the sound up to `now`, which is the time of the last sync.
     fn take_sound(&mut self, now: u64, out: &mut Vec<Sample>);
-    fn set_input(&mut self, input: Input);
+    fn set_input(&mut self, inputs: &Inputs);
     /// Battery-backed memory, if it was written to.
     fn save_data(&self) -> Option<&[u8]> {
         None
@@ -236,7 +236,7 @@ impl Machine {
         self.cpu.budget -= self.bus.take_stall() as i32;
         if let Some(frame) = self.bus.take_frame() {
             match self.host.present(frame) {
-                Some(input) => self.bus.set_input(input),
+                Some(inputs) => self.bus.set_input(&inputs),
                 None => self.stop = true,
             }
             self.sound.clear();

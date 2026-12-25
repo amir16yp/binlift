@@ -8,7 +8,7 @@ use crate::pokey::Pokey;
 use lift_atari::a5200::{Cart, FIRMWARE};
 use lift_atari::HEADER;
 use lift_runtime::sound::Sample;
-use lift_runtime::{Button, Controller, Frame, Input};
+use lift_runtime::{Button, Controller, Frame, Inputs, MAX_PLAYERS};
 use mos6502_machine::{collect, Bus, Console, Data, MOS6502};
 
 /// 176 colour clocks, two pixels each.
@@ -25,10 +25,11 @@ pub static CONSOLE: Console = Console {
     controller: Controller {
         id: "atari5200",
         name: "Atari 5200",
-        buttons: {
+        players: {
             use Button::*;
             // Select is Pause, R is Reset, X and Y are * and #, L is 1.
-            &[Up, Down, Left, Right, A, B, X, Y, L, R, Start, Select]
+            const EACH: &[Button] = &[Up, Down, Left, Right, A, B, X, Y, L, R, Start, Select];
+            &[EACH; MAX_PLAYERS]
         },
     },
     width: WIDTH,
@@ -117,7 +118,9 @@ struct Atari5200 {
     antic: Antic,
     gtia: Gtia,
     pokey: Pokey,
-    trigger: bool,
+    inputs: Inputs,
+    /// The controller whose keypad and second button POKEY sees.
+    selected: usize,
     line: u32,
     /// Start of the line, in cycles.
     start: u64,
@@ -176,7 +179,8 @@ impl Atari5200 {
                 collisions: [0; 16],
             },
             pokey: Pokey::new(),
-            trigger: false,
+            inputs: Inputs::default(),
+            selected: 0,
             line: 0,
             start: 0,
             drawn: 0,
@@ -186,6 +190,13 @@ impl Atari5200 {
             nmi: false,
             stall: 0,
         })
+    }
+
+    /// Show POKEY the keypad of the selected controller.
+    fn scan_keys(&mut self) {
+        let input = self.inputs[self.selected];
+        let key = KEYS.iter().find(|k| input.held(k.0)).map(|k| k.1);
+        self.pokey.set_keys(key, input.held(Button::B));
     }
 
     fn memory(&self, a: u16) -> u8 {
@@ -554,8 +565,7 @@ impl Bus for Atari5200 {
                 self.sync(now);
                 match a as usize & 31 {
                     r @ 0..=15 => self.gtia.collisions[r],
-                    0x10 => !self.trigger as u8,
-                    0x11..=0x13 => 1,
+                    r @ 0x10..=0x13 => !self.inputs[r - 0x10].held(Button::A) as u8,
                     0x14 => 0x0f,
                     _ => 0,
                 }
@@ -578,7 +588,12 @@ impl Bus for Atari5200 {
             0..=0x3fff => self.ram[a as usize] = v,
             0xc000..=0xcfff => {
                 self.sync(now);
-                self.write_gtia(a as usize & 31, v);
+                if a & 31 == 31 {
+                    self.selected = v as usize & 3;
+                    self.scan_keys();
+                } else {
+                    self.write_gtia(a as usize & 31, v);
+                }
             }
             0xd000..=0xdfff => {
                 self.sync(now);
@@ -639,16 +654,17 @@ impl Bus for Atari5200 {
         self.pokey.take_sound(now, out);
     }
 
-    fn set_input(&mut self, input: Input) {
-        let axis = |low, high| match (input.held(low), input.held(high)) {
-            (true, false) => 6,
-            (false, true) => 220,
-            _ => 114,
-        };
-        self.pokey.pots[0] = axis(Button::Left, Button::Right);
-        self.pokey.pots[1] = axis(Button::Up, Button::Down);
-        self.trigger = input.held(Button::A);
-        let key = KEYS.iter().find(|k| input.held(k.0)).map(|k| k.1);
-        self.pokey.set_keys(key, input.held(Button::B));
+    fn set_input(&mut self, inputs: &Inputs) {
+        self.inputs = *inputs;
+        for (n, input) in inputs.iter().enumerate() {
+            let axis = |low, high| match (input.held(low), input.held(high)) {
+                (true, false) => 6,
+                (false, true) => 220,
+                _ => 114,
+            };
+            self.pokey.pots[2 * n] = axis(Button::Left, Button::Right);
+            self.pokey.pots[2 * n + 1] = axis(Button::Up, Button::Down);
+        }
+        self.scan_keys();
     }
 }

@@ -12,15 +12,15 @@ const BUILD_PS1: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/templ
 const BUILD_CMD: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/templates/build.cmd"));
 const BUILD_SH: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/templates/build.sh"));
 
-/// What the Rust standard library and minifb need from the system.
+/// What the Rust standard library, minifb and gilrs need from the system.
 fn system_libraries() -> &'static str {
     if cfg!(all(windows, target_env = "msvc")) {
         // Rust uses the DLL C runtime, so clang must not add the static one.
         "\"-Wl,-nodefaultlib:libcmt\" -lmsvcrt -lkernel32 -lntdll -lsynchronization -luserenv -lws2_32 -ldbghelp -luser32 -lgdi32 -lwinmm"
     } else if cfg!(target_os = "macos") {
-        "-framework Cocoa -framework Metal -framework MetalKit -framework Carbon"
+        "-framework Cocoa -framework Metal -framework MetalKit -framework Carbon -framework IOKit -framework CoreFoundation"
     } else {
-        "-lpthread -ldl -lm -lX11 -lXcursor -lxkbcommon -lwayland-client -lwayland-cursor"
+        "-lpthread -ldl -lm -lX11 -lXcursor -lxkbcommon -lwayland-client -lwayland-cursor -ludev"
     }
 }
 

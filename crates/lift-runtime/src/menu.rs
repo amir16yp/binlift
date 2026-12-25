@@ -1,10 +1,12 @@
-//! The settings menu, where keys are bound to actions.
+//! The settings menu, where keys and gamepad buttons are bound to actions.
 //!
-//! It draws into a plain pixel buffer and is fed key names and clicks, so it
-//! looks and works the same on every system and with every backend.
+//! It draws into a plain pixel buffer and is fed key names, gamepad buttons and
+//! clicks, so it looks and works the same on every system and with every
+//! backend. It shows the actions of one player at a time.
 
 use crate::font;
 use crate::host::Frame;
+use crate::pad::PadInput;
 use crate::settings::{Bindings, Controller};
 
 pub const WIDTH: usize = 360;
@@ -17,7 +19,10 @@ const KEYS_X: usize = 88;
 const ADD_X: usize = 316;
 const CLEAR_X: usize = 334;
 const FOOTER_TOP: usize = 209;
-const FOOTER: [(&str, usize); 3] = [("Defaults", 16), ("Save", 220), ("Cancel", 290)];
+const NEXT: &str = "Next player";
+const FOOTER: [(&str, usize); 4] = [("Defaults", 16), (NEXT, 92), ("Save", 220), ("Cancel", 290)];
+/// For platforms with a single player.
+const SHORT_FOOTER: [(&str, usize); 3] = [FOOTER[0], FOOTER[2], FOOTER[3]];
 const HINT_TOP: usize = 227;
 
 const BACK: u32 = 0x1b1e27;
@@ -39,9 +44,11 @@ pub enum Outcome {
 pub struct Menu<'a> {
     controller: &'a Controller,
     pub bindings: Bindings,
-    /// A row, or past those an entry of the footer.
+    player: usize,
+    /// A row of the player, or past those an entry of the footer.
     selected: usize,
-    /// The next key is bound to the selected row; `true` keeps its other keys.
+    /// What is pressed next is bound to the selected row; `true` keeps what it
+    /// has.
     capture: Option<bool>,
     /// Shown until the next event.
     pub error: Option<String>,
@@ -51,21 +58,46 @@ pub struct Menu<'a> {
 impl<'a> Menu<'a> {
     pub fn new(controller: &'a Controller, bindings: Bindings) -> Menu<'a> {
         let pixels = vec![0; WIDTH * HEIGHT];
-        Menu { controller, bindings, selected: 0, capture: None, error: None, pixels }
+        Menu { controller, bindings, player: 0, selected: 0, capture: None, error: None, pixels }
+    }
+
+    /// The rows of the player among all bindings.
+    fn page(&self) -> std::ops::Range<usize> {
+        let first = self.bindings.0.partition_point(|b| b.player < self.player);
+        first..self.bindings.0.partition_point(|b| b.player <= self.player)
     }
 
     fn rows(&self) -> usize {
-        self.bindings.0.len()
+        self.page().len()
+    }
+
+    fn row(&self) -> usize {
+        self.page().start + self.selected
+    }
+
+    fn footer(&self) -> &'static [(&'static str, usize)] {
+        if self.controller.players.len() > 1 {
+            &FOOTER
+        } else {
+            &SHORT_FOOTER
+        }
+    }
+
+    fn clear(&mut self) {
+        let row = self.row();
+        self.bindings.0[row].keys.clear();
+        self.bindings.0[row].pad.clear();
     }
 
     pub fn key(&mut self, key: &str) -> Outcome {
         self.error = None;
-        let (rows, count) = (self.rows(), self.rows() + FOOTER.len());
+        let (rows, count) = (self.rows(), self.rows() + self.footer().len());
         if let Some(keep) = self.capture.take() {
+            let row = self.row();
             if !keep {
-                self.bindings.0[self.selected].1.clear();
+                self.bindings.0[row].keys.clear();
             }
-            self.bindings.bind(self.selected, key);
+            self.bindings.bind_key(row, key);
             return Outcome::Stay;
         }
         match key {
@@ -76,21 +108,45 @@ impl<'a> Menu<'a> {
             "Enter" | "NumPadEnter" if self.selected < rows => self.capture = Some(false),
             "Enter" | "NumPadEnter" => return self.press(self.selected - rows),
             "Insert" if self.selected < rows => self.capture = Some(true),
-            "Delete" | "Backspace" if self.selected < rows => self.bindings.0[self.selected].1.clear(),
+            "Delete" | "Backspace" if self.selected < rows => self.clear(),
             "Escape" => return Outcome::Cancel,
             _ => {}
         }
         Outcome::Stay
     }
 
+    /// A button on any gamepad, so that one is enough to set up all players.
+    pub fn pad(&mut self, input: PadInput) -> Outcome {
+        if let Some(keep) = self.capture.take() {
+            self.error = None;
+            let row = self.row();
+            if !keep {
+                self.bindings.0[row].pad.clear();
+            }
+            self.bindings.bind_pad(row, input);
+            return Outcome::Stay;
+        }
+        self.key(match input {
+            PadInput::Up | PadInput::LeftStickUp => "Up",
+            PadInput::Down | PadInput::LeftStickDown => "Down",
+            PadInput::Left | PadInput::LeftStickLeft => "Left",
+            PadInput::Right | PadInput::LeftStickRight => "Right",
+            PadInput::South | PadInput::Start => "Enter",
+            PadInput::East => "Escape",
+            PadInput::North => "Insert",
+            PadInput::West => "Delete",
+            _ => return Outcome::Stay,
+        })
+    }
+
     pub fn click(&mut self, x: usize, y: usize) -> Outcome {
         self.error = None;
-        // Clicking anywhere is the way out of waiting for a key.
+        // Clicking anywhere is the way out of waiting for a button.
         if self.capture.take().is_some() {
             return Outcome::Stay;
         }
         if (FOOTER_TOP..FOOTER_TOP + ROW).contains(&y) {
-            let hit = FOOTER.iter().position(|&(label, at)| footer_box(label, at).contains(&x));
+            let hit = self.footer().iter().position(|&(label, at)| footer_box(label, at).contains(&x));
             if let Some(i) = hit {
                 self.selected = self.rows() + i;
                 return self.press(i);
@@ -98,7 +154,7 @@ impl<'a> Menu<'a> {
         } else if (ROWS_TOP..ROWS_TOP + ROW * self.rows()).contains(&y) {
             self.selected = (y - ROWS_TOP) / ROW;
             if x >= CLEAR_X {
-                self.bindings.0[self.selected].1.clear();
+                self.clear();
             } else {
                 self.capture = Some(x >= ADD_X);
             }
@@ -107,9 +163,14 @@ impl<'a> Menu<'a> {
     }
 
     fn press(&mut self, footer: usize) -> Outcome {
-        match footer {
-            0 => self.bindings = Bindings::defaults(self.controller),
-            1 => return Outcome::Save,
+        match self.footer()[footer].0 {
+            "Defaults" => self.bindings = Bindings::defaults(self.controller),
+            NEXT => {
+                self.player = (self.player + 1) % self.controller.players.len();
+                // Players may have different numbers of rows.
+                self.selected = self.rows() + footer;
+            }
+            "Save" => return Outcome::Save,
             _ => return Outcome::Cancel,
         }
         Outcome::Stay
@@ -117,31 +178,39 @@ impl<'a> Menu<'a> {
 
     pub fn draw(&mut self) -> Frame<'_> {
         self.pixels.fill(BACK);
-        self.text(NAME_X, 9, &format!("{} controls", self.controller.name), TEXT);
-        for row in 0..self.rows() {
+        let mut title = format!("{} controls", self.controller.name);
+        if self.controller.players.len() > 1 {
+            title += &format!(", player {}", self.player + 1);
+        }
+        self.text(NAME_X, 9, &title, TEXT);
+        let page = self.page();
+        for row in 0..page.len() {
             let y = ROWS_TOP + row * ROW;
             let (selected, waiting) = (row == self.selected, row == self.selected && self.capture.is_some());
             let back = if waiting { CAPTURE } else { SELECTED };
             self.fill(8..WIDTH - 8, y..y + ROW - 1, if selected { back } else { PANEL });
-            self.text(NAME_X, y + 3, &self.bindings.0[row].0.name(), TEXT);
-            let keys = self.bindings.keys(row);
-            let keys = match keys {
-                _ if waiting => "press a key".into(),
+            let binding = &self.bindings.0[page.start + row];
+            let name = binding.action.name();
+            let pad = binding.pad.iter().map(|p| format!("Pad {}", p.name()));
+            let keys: Vec<String> = binding.keys.iter().cloned().chain(pad).collect();
+            let keys = match &keys[..] {
+                _ if waiting => "press a key or gamepad button".into(),
                 [] => "-".into(),
                 _ => keys.join(", "),
             };
+            self.text(NAME_X, y + 3, &name, TEXT);
             self.text(KEYS_X, y + 3, &shorten(&keys, (ADD_X - KEYS_X) / font::ADVANCE - 1), TEXT);
             self.text(ADD_X + 4, y + 3, "+", DIM);
             self.text(CLEAR_X + 4, y + 3, "x", DIM);
         }
-        for (i, (label, at)) in FOOTER.into_iter().enumerate() {
+        for (i, (label, at)) in self.footer().iter().copied().enumerate() {
             let back = if self.selected == self.rows() + i { SELECTED } else { PANEL };
             self.fill(footer_box(label, at), FOOTER_TOP..FOOTER_TOP + ROW, back);
             self.text(at + 6, FOOTER_TOP + 3, label, TEXT);
         }
         let (hint, color) = match &self.error {
             Some(e) => (e.clone(), ERROR),
-            None if self.capture.is_some() => ("Press the key to bind, or click to stop".into(), DIM),
+            None if self.capture.is_some() => ("Press the key or button to bind, or click to stop".into(), DIM),
             None => ("Enter: change  Insert: add  Delete: clear  Esc: cancel".into(), DIM),
         };
         self.text(NAME_X, HINT_TOP, &shorten(&hint, (WIDTH - NAME_X) / font::ADVANCE), color);
@@ -176,7 +245,7 @@ fn shorten(text: &str, max: usize) -> String {
 mod tests {
     use super::*;
     use crate::settings::tests::PAD;
-    use crate::{Action, Button};
+    use crate::{Action, Button, MAX_PLAYERS};
 
     fn menu() -> Menu<'static> {
         Menu::new(&PAD, Bindings::defaults(&PAD))
@@ -192,21 +261,60 @@ mod tests {
         m.key("Enter");
         // While waiting, keys that otherwise drive the menu can be bound.
         assert_eq!(m.key("Escape"), Outcome::Stay);
-        assert_eq!(m.bindings.keys(1), ["Escape"]);
-        assert!(m.bindings.keys(4).is_empty(), "no longer quits");
+        assert_eq!(m.bindings.0[1].keys, ["Escape"]);
+        assert_eq!(m.bindings.0[1].pad, [PadInput::South], "only the key was replaced");
+        assert!(m.bindings.0[4].keys.is_empty(), "no longer quits");
         m.key("Insert");
         m.key("Q");
-        assert_eq!(m.bindings.keys(1), ["Escape", "Q"]);
+        assert_eq!(m.bindings.0[1].keys, ["Escape", "Q"]);
         m.key("Delete");
-        assert!(m.bindings.keys(1).is_empty());
+        assert!(m.bindings.0[1].keys.is_empty() && m.bindings.0[1].pad.is_empty());
         for _ in 0..4 {
             m.key("Down");
         }
         m.key("Enter");
         assert_eq!(m.bindings, Bindings::defaults(&PAD));
         m.key("Right");
+        m.key("Right");
         assert_eq!(m.key("Enter"), Outcome::Save);
         assert_eq!(m.key("Escape"), Outcome::Cancel);
+    }
+
+    #[test]
+    fn gamepad() {
+        let mut m = menu();
+        m.pad(PadInput::Down);
+        m.pad(PadInput::South);
+        // While waiting, buttons that otherwise drive the menu can be bound.
+        assert_eq!(m.pad(PadInput::East), Outcome::Stay);
+        assert_eq!(m.bindings.0[1].pad, [PadInput::East]);
+        assert_eq!(m.bindings.0[1].keys, ["Z"], "only the gamepad's were replaced");
+        assert!(m.bindings.0[0].pad.is_empty(), "taken away");
+        assert_eq!(m.pad(PadInput::East), Outcome::Cancel);
+    }
+
+    #[test]
+    fn players() {
+        let mut m = menu();
+        m.click(FOOTER[1].1 + 2, FOOTER_TOP + 2);
+        assert_eq!((m.player, m.rows()), (1, 1));
+        m.key("Up");
+        assert_eq!(m.selected, 1, "still on the way through the footer");
+        m.key("Up");
+        m.key("Enter");
+        m.key("K");
+        assert_eq!(m.bindings.0[5].keys, ["K"]);
+        assert_eq!(m.bindings.0[0].keys, ["X"]);
+        m.draw();
+        m.key("Down");
+        m.key("Right");
+        m.key("Enter");
+        assert_eq!((m.player, m.selected), (0, 6), "back at the first, on the same button");
+
+        let single = Controller { players: &[&[Button::A]], ..PAD };
+        let mut m = Menu::new(&single, Bindings::defaults(&single));
+        assert_eq!(m.click(FOOTER[1].1 + 2, FOOTER_TOP + 2), Outcome::Stay);
+        assert_eq!(m.click(FOOTER[2].1 + 2, FOOTER_TOP + 2), Outcome::Save);
     }
 
     #[test]
@@ -214,27 +322,28 @@ mod tests {
         let mut m = menu();
         m.click(KEYS_X, row_y(0));
         m.key("Q");
-        assert_eq!(m.bindings.keys(0), ["Q"]);
+        assert_eq!(m.bindings.0[0].keys, ["Q"]);
         m.click(ADD_X + 2, row_y(0));
         m.key("W");
-        assert_eq!(m.bindings.keys(0), ["Q", "W"]);
+        assert_eq!(m.bindings.0[0].keys, ["Q", "W"]);
         m.click(ADD_X + 2, row_y(0));
         m.click(CLEAR_X + 2, row_y(0));
-        assert_eq!(m.bindings.keys(0), ["Q", "W"], "the click only ended the wait");
+        assert_eq!(m.bindings.0[0].keys, ["Q", "W"], "the click only ended the wait");
         m.click(CLEAR_X + 2, row_y(0));
-        assert!(m.bindings.keys(0).is_empty());
-        assert_eq!(m.click(FOOTER[1].1 + 2, FOOTER_TOP + 2), Outcome::Save);
-        assert_eq!(m.click(FOOTER[2].1 + 2, FOOTER_TOP + 2), Outcome::Cancel);
+        assert!(m.bindings.0[0].keys.is_empty());
+        assert_eq!(m.click(FOOTER[2].1 + 2, FOOTER_TOP + 2), Outcome::Save);
+        assert_eq!(m.click(FOOTER[3].1 + 2, FOOTER_TOP + 2), Outcome::Cancel);
         assert_eq!(m.click(WIDTH - 1, HEIGHT - 1), Outcome::Stay);
     }
 
     #[test]
     fn the_largest_controller_fits() {
-        let all = Controller { buttons: &Button::ALL, ..PAD };
+        const EACH: &[Button] = &Button::ALL;
+        let all = Controller { players: &[EACH; MAX_PLAYERS], ..PAD };
         let mut m = Menu::new(&all, Bindings::defaults(&all));
         assert!(ROWS_TOP + ROW * m.rows() <= FOOTER_TOP);
-        assert_eq!(m.bindings.0.last().unwrap().0, Action::Quit);
-        m.bindings.0[0].1 = vec!["RightBracket".into(); 20];
+        assert_eq!(m.bindings.0[m.rows() - 1].action, Action::Quit);
+        m.bindings.0[0].keys = vec!["RightBracket".into(); 20];
         m.error = Some("long ".repeat(50));
         assert_eq!(m.draw().pixels.len(), WIDTH * HEIGHT);
     }

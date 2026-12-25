@@ -40,7 +40,12 @@ start:  lda #<list
         sta $d40e
 main:   jmp main
 
-frame:  lda $11                 ; move by the stick
+frame:  lda $c011               ; the trigger of player 2 selects their keypad
+        lsr
+        bcs first
+        lda #5
+        sta $c01f
+first:  lda $11                 ; move by the stick
         lsr
         clc
         adc #43

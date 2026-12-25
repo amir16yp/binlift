@@ -153,7 +153,12 @@ nmi:    pha
         bcc idle
         lda #140
         sta $0203
-idle:   pla
+idle:   lda $4017               ; and so does A of player 2
+        lsr
+        bcc idle2
+        lda #180
+        sta $0203
+idle2:  pla
         tax
         pla
 irq:    rti
