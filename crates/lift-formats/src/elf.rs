@@ -109,6 +109,7 @@ fn load32(b: &[u8]) -> Option<Image> {
         title: String::new(),
         segments,
         volatile: vec![],
+        banking: None,
         entry: code(entry),
         functions,
     })

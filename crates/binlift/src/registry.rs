@@ -6,7 +6,14 @@ use lift_core::*;
 use std::ops::Range;
 
 pub fn formats() -> Vec<&'static dyn BinaryFormat> {
-    let mut v: Vec<&'static dyn BinaryFormat> = vec![&lift_formats::Elf, &lift_gba::GbaRom];
+    let mut v: Vec<&'static dyn BinaryFormat> = vec![
+        &lift_formats::Elf,
+        &lift_gba::GbaRom,
+        &lift_nes::NesRom,
+        &lift_atari::Atari2600Rom,
+        &lift_atari::Atari5200Rom,
+        &lift_atari::Atari7800Rom,
+    ];
     v.extend(lift_formats::SNIFFERS.iter().map(|s| s as &dyn BinaryFormat));
     v
 }
@@ -31,6 +38,8 @@ pub fn load(bytes: &[u8]) -> Result<Image> {
 pub fn architecture(isa: Isa) -> Option<&'static dyn Architecture> {
     match isa {
         Isa::Arm7tdmi => Some(&lift_arm7tdmi::ARM7TDMI),
+        Isa::Mos6502 => Some(&lift_6502::MOS6502),
+        Isa::Rp2a03 => Some(&lift_6502::RP2A03),
         _ => None,
     }
 }
@@ -38,6 +47,10 @@ pub fn architecture(isa: Isa) -> Option<&'static dyn Architecture> {
 pub fn platform(id: PlatformId) -> &'static dyn Platform {
     match id {
         PlatformId::Gba => &lift_gba::Gba,
+        PlatformId::Nes => &lift_nes::Nes,
+        PlatformId::Atari2600 => &lift_atari::Atari2600,
+        PlatformId::Atari5200 => &lift_atari::Atari5200,
+        PlatformId::Atari7800 => &lift_atari::Atari7800,
         PlatformId::Generic => &Bare,
     }
 }
@@ -58,6 +71,14 @@ impl Platform for Bare {
 pub fn runtime_library(platform: PlatformId) -> Option<&'static str> {
     match platform {
         PlatformId::Gba => Some("gba_runtime"),
+        PlatformId::Nes | PlatformId::Atari2600 | PlatformId::Atari5200 | PlatformId::Atari7800 => {
+            Some("mos6502_runtime")
+        }
         PlatformId::Generic => None,
     }
+}
+
+/// The emulated hardware of 6502 consoles, to interpret programs with.
+pub fn console(data: &mos6502_machine::Data) -> Option<&'static mos6502_machine::Console> {
+    nes_runtime::console(data).or_else(|| atari_runtime::console(data))
 }

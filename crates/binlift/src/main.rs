@@ -1,10 +1,9 @@
 use anyhow::{anyhow, Context as _, Result};
 use binlift::build::build;
-use binlift::{lift, output, registry, select_transforms};
+use binlift::{interpret, lift, output, registry, select_transforms};
 use clap::{Args, Parser, Subcommand};
 use lift_analysis::transform::Context;
 use lift_analysis::{identify, Options, TRANSFORMS};
-use lift_core::CodeAddr;
 use std::path::{Path, PathBuf};
 
 /// Lift executables to recompilable LLVM IR.
@@ -40,7 +39,7 @@ enum Command {
         #[command(flatten)]
         lift: LiftArgs,
     },
-    /// Run a GBA ROM in the interpreter, without lifting it
+    /// Run a ROM in the interpreter, without lifting it
     Interp {
         file: PathBuf,
         /// Options for the runtime, such as --headless --frames 60
@@ -55,7 +54,8 @@ struct LiftArgs {
     /// list (see `detect`). None by default; behaviour is the same either way
     #[arg(long, default_value = "")]
     undo: String,
-    /// Additional function entry point in hex; set bit 0 for Thumb. Repeatable
+    /// Additional function entry point in hex, as printed by --verbose. For ARM,
+    /// set bit 0 for Thumb code. Repeatable
     #[arg(long = "entry", value_parser = parse_hex)]
     entries: Vec<u64>,
     /// Do not follow data words that look like function pointers
@@ -75,9 +75,14 @@ fn read(path: &Path) -> Result<Vec<u8>> {
 }
 
 fn run_lift(file: &Path, dir: &Path, args: &LiftArgs) -> Result<()> {
-    let entries = args.entries.iter().map(|&e| CodeAddr::new(e & !1, (e & 1) as u8)).collect();
+    let bytes = read(file)?;
+    let arch = registry::architecture(registry::load(&bytes)?.isa);
+    let entries = arch.map_or(vec![], |arch| args.entries.iter().map(|&e| arch.code_pointer(e)).collect());
     let options = Options { entries, scan_pointers: !args.no_pointer_scan };
-    let l = lift(&read(file)?, &options, &select_transforms(&args.undo)?)?;
+    let mut l = lift(&bytes, &options, &select_transforms(&args.undo)?)?;
+    if l.image.title.is_empty() {
+        l.image.title = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    }
     let m = output::write(&l, dir, args.runtime.as_deref())?;
 
     let size = |v: &[std::ops::Range<u64>]| v.iter().map(|r| r.end - r.start).sum::<u64>();
@@ -149,12 +154,7 @@ fn main() -> Result<()> {
         Command::Interp { file, options } => {
             let mut config = lift_runtime::Config::parse(options).map_err(|e| anyhow!(e))?;
             config.title = file.display().to_string();
-            config.fps = gba_runtime::FPS;
-            let bytes = read(&file)?;
-            let image = registry::load(&bytes)?;
-            anyhow::ensure!(image.format == "GBA ROM", "only raw GBA ROMs can be interpreted");
-            gba_runtime::Gba::interpret(&bytes, config).map_err(|e| anyhow!(e))?.run();
-            Ok(())
+            interpret(&read(&file)?, config)
         }
     }
 }

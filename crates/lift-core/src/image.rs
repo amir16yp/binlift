@@ -1,5 +1,6 @@
 //! A loaded executable, independent of its file format.
 
+use crate::banking::Banking;
 use crate::ir::{CodeAddr, Ty};
 use std::fmt;
 use std::ops::Range;
@@ -10,6 +11,10 @@ pub enum Isa {
     /// 32-bit ARM newer than ARMv4T.
     Arm,
     Aarch64,
+    /// NMOS 6502, including its 6507 and 6502C variants.
+    Mos6502,
+    /// The 6502 in the NES, which lacks decimal mode.
+    Rp2a03,
     X86,
     X86_64,
     Mips,
@@ -25,6 +30,8 @@ impl fmt::Display for Isa {
             Isa::Arm7tdmi => "ARM7TDMI (ARMv4T, ARM + Thumb)",
             Isa::Arm => "ARM (32-bit, newer than ARMv4T)",
             Isa::Aarch64 => "AArch64",
+            Isa::Mos6502 => "MOS 6502",
+            Isa::Rp2a03 => "Ricoh 2A03 (6502 without decimal mode)",
             Isa::X86 => "x86",
             Isa::X86_64 => "x86-64",
             Isa::Mips => "MIPS",
@@ -39,6 +46,10 @@ impl fmt::Display for Isa {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PlatformId {
     Gba,
+    Nes,
+    Atari2600,
+    Atari5200,
+    Atari7800,
     Generic,
 }
 
@@ -73,6 +84,8 @@ pub struct Image {
     pub segments: Vec<Segment>,
     /// Holes in read-only segments that are really device registers.
     pub volatile: Vec<Range<u64>>,
+    /// How CPU addresses relate to image addresses, if they are not the same.
+    pub banking: Option<Banking>,
     pub entry: CodeAddr,
     pub functions: Vec<Symbol>,
 }
@@ -101,6 +114,39 @@ impl Image {
             return None;
         }
         self.read(addr, ty)
+    }
+
+    /// Image address of CPU address `addr` for code running at `from`, if that
+    /// does not depend on the state of the machine.
+    pub fn resolve(&self, from: CodeAddr, addr: u64) -> Option<u64> {
+        match &self.banking {
+            Some(b) => b.resolve(from.addr, addr),
+            None => Some(addr),
+        }
+    }
+
+    /// [`Image::read_const`] at an address as code running at `from` sees it.
+    pub fn read_const_from(&self, from: CodeAddr, addr: u64, ty: Ty) -> Option<u64> {
+        self.read_const(self.resolve(from, addr)?, ty)
+    }
+
+    /// All code that CPU address `addr` might refer to, most likely first.
+    pub fn candidates(&self, from: CodeAddr, addr: u64) -> Vec<u64> {
+        if let Some(a) = self.resolve(from, addr) {
+            return vec![a];
+        }
+        let Some(b) = &self.banking else { return vec![] };
+        let cpu = (b.canonical)(addr & 0xffff);
+        let usual = b.window(cpu).and_then(|w| w.usual);
+        let mut out: Vec<u64> = self
+            .segments
+            .iter()
+            .map(|s| s.addr & !0xffff | cpu)
+            .filter(|&a| self.is_executable(a) && usual.is_none_or(|u| a >> 16 == u))
+            .collect();
+        out.sort();
+        out.dedup();
+        out
     }
 
     pub fn is_executable(&self, addr: u64) -> bool {

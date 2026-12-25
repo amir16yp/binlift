@@ -35,8 +35,11 @@ struct Walk {
     /// taken side of a transfer.
     prev: HashMap<CodeAddr, (CodeAddr, bool)>,
     callees: BTreeSet<CodeAddr>,
+    /// Possible code in banks that may or may not be mapped at the time.
+    maybe: BTreeSet<CodeAddr>,
     tables: Vec<JumpTable>,
     hit_undefined: bool,
+    unlikely: bool,
 }
 
 struct Walker<'a> {
@@ -48,7 +51,14 @@ impl Walker<'_> {
     fn walk(&self, entry: CodeAddr, functions: &BTreeSet<CodeAddr>) -> Walk {
         let mut w = Walk::default();
         let mut work = vec![(entry, None)];
-        while let Some((start, from)) = work.pop() {
+        // Continuations of a bank switch, which may never run. What they look
+        // like says nothing about the rest, so they come last.
+        let mut doubtful = Vec::new();
+        let mut doubt = false;
+        while let Some((start, from)) = work.pop().or_else(|| {
+            doubt = true;
+            doubtful.pop()
+        }) {
             w.leaders.insert(start);
             let (mut at, mut from) = (start, from);
             loop {
@@ -65,10 +75,12 @@ impl Walker<'_> {
                     w.prev.insert(at, f);
                 }
                 if self.arch.is_undefined(&i) {
-                    w.hit_undefined = true;
+                    w.hit_undefined |= !doubt;
                     w.insns.insert(at, i);
                     break;
                 }
+                w.unlikely |= !doubt && self.arch.is_unlikely(self.image, at);
+                self.other_banks(&mut w, &i);
                 self.resolve_indirect(&mut w, &mut i);
                 self.inline_switch_helper(&mut w, &mut i);
 
@@ -81,6 +93,9 @@ impl Walker<'_> {
                         work.push((*ret, None));
                     }
                     Flow::IndirectCall { ret, .. } => work.push((*ret, None)),
+                    Flow::Syscall { next, .. } if i.cond.is_none() && self.switches_itself() => {
+                        doubtful.push((*next, None))
+                    }
                     Flow::Syscall { next, .. } => work.push((*next, None)),
                     Flow::Indirect { known, .. } => work.extend(known.iter().map(|t| (*t, taken))),
                 }
@@ -102,6 +117,30 @@ impl Walker<'_> {
         w
     }
 
+    /// With a single window a program can only switch banks under its own feet,
+    /// and continues at the same address in another one.
+    fn switches_itself(&self) -> bool {
+        self.image.banking.as_ref().is_some_and(|b| b.windows.len() == 1)
+    }
+
+    /// Transfers to a fixed CPU address where any of several banks may be.
+    fn other_banks(&self, w: &mut Walk, i: &Lifted) {
+        if self.image.banking.is_none() {
+            return;
+        }
+        let addr = match &i.flow {
+            Flow::Indirect { target: Val::Const(a, _), .. } | Flow::IndirectCall { target: Val::Const(a, _), .. } => *a,
+            Flow::Syscall { next, .. } if i.cond.is_none() && self.switches_itself() => {
+                let cpu = next.addr & 0xffff;
+                let all = self.image.segments.iter().map(|s| CodeAddr::new(s.addr & !0xffff | cpu, next.mode));
+                w.maybe.extend(all.filter(|a| a != next && self.image.is_executable(a.addr)));
+                return;
+            }
+            _ => return,
+        };
+        w.maybe.extend(self.image.candidates(i.at, addr).into_iter().map(|a| CodeAddr::new(a, i.at.mode)));
+    }
+
     /// Symbolic state on arrival at `at`, along the way it was first reached.
     fn path_to(&self, w: &Walk, mut at: CodeAddr) -> Path<'_> {
         let mut path = Vec::new();
@@ -118,10 +157,12 @@ impl Walker<'_> {
 
     /// Some compilers implement `switch` as a call to a helper that looks up
     /// its return address in a table placed after the call (libgcc's
-    /// `__gnu_thumb1_case_*`). It never returns to the call, so merge the
+    /// `__gnu_thumb1_case_*`), or on the stack of a CPU without a link register
+    /// (common in 6502 assembly). It never returns to the call, so merge the
     /// helper into the call and treat the whole as an indirect jump.
     fn inline_switch_helper(&self, w: &mut Walk, i: &mut Lifted) {
-        let (Flow::Call { target: helper, .. }, Some(link)) = (&i.flow, self.arch.link_register()) else { return };
+        let Flow::Call { target: helper, .. } = &i.flow else { return };
+        let link = self.arch.link_register();
         let mut insns = Vec::new();
         let mut at = *helper;
         while insns.len() < MAX_HELPER {
@@ -134,20 +175,37 @@ impl Walker<'_> {
             }
         }
         // The tell-tale sign is a function that changes its return address.
-        let sets_link = |h: &Lifted| h.body.iter().any(|s| matches!(s, Stmt::SetReg(r, _) if *r == link));
-        if !insns.iter().any(sets_link) {
+        let sets_link = |h: &Lifted| h.body.iter().any(|s| matches!(s, Stmt::SetReg(r, _) if Some(*r) == link));
+        if link.is_some() && !insns.iter().any(sets_link) {
             return;
         }
         let Some(inlined) = Inlined::new(&insns) else { return };
         let mut merged = i.clone();
         let (target, mode) = inlined.append_to(&mut merged);
         merged.flow = Flow::Indirect { target, mode, known: vec![] };
-        let Some(r) = self.path_to(w, i.at).resolve(&merged).filter(|r| !r.constant && !r.table.is_empty()) else {
+        let mut path = self.path_to(w, i.at);
+        let stack = self.arch.stack_register();
+        let before = stack.map(|s| path.reg(s));
+        let Some(r) = path.resolve(&merged) else { return };
+        if stack.map(|s| path.reg(s)) != before {
+            // The return address is still there, so the helper only calls.
             return;
-        };
-        w.tables.push(JumpTable { at: i.at, targets: r.targets.clone(), data: r.table });
+        }
+        let returns = r.targets.first() == Some(&i.next());
+        if r.constant && (link.is_some() || returns) || !r.constant && r.table.is_empty() {
+            return;
+        }
+        self.add_elsewhere(w, i.at, &r.elsewhere);
+        if !r.constant {
+            w.tables.push(JumpTable { at: i.at, targets: r.targets.clone(), data: r.table });
+        }
         merged.flow = Flow::Indirect { target, mode, known: r.targets };
         *i = merged;
+    }
+
+    fn add_elsewhere(&self, w: &mut Walk, at: CodeAddr, cpu: &[u64]) {
+        let all = cpu.iter().flat_map(|&a| self.image.candidates(at, a));
+        w.maybe.extend(all.map(|a| CodeAddr::new(a, at.mode)));
     }
 
     /// Recover jump tables, constant targets, and calls made by setting the
@@ -167,6 +225,7 @@ impl Walker<'_> {
             return;
         }
         let Some(r) = resolved else { return };
+        self.add_elsewhere(w, i.at, &r.elsewhere);
         if !r.constant {
             w.tables.push(JumpTable { at: i.at, targets: r.targets.clone(), data: r.table });
         }
@@ -220,14 +279,36 @@ fn installed_handlers(p: &Program, arch: &dyn Architecture, vectors: &[u64], ima
     LiteralPools.run(&mut p, &cx);
     Constants.run(&mut p, &cx);
     let insns = p.functions.values().flat_map(|f| f.blocks.values()).flat_map(|b| &b.insns);
+    let mut halves = Vec::new();
+    for f in p.functions.values() {
+        for i in f.blocks.values().flat_map(|b| &b.insns) {
+            for s in &i.body {
+                if let Stmt::Store { addr: Val::Const(a, _), val: Val::Const(v, Ty::I8) } = s {
+                    halves.push((f.at, *a, *v));
+                }
+            }
+        }
+    }
+    // An 8-bit CPU stores the two halves of a pointer separately. A function
+    // that installs several handlers does so in some order, so pair them up.
+    let half = |f: CodeAddr, at: u64| halves.iter().filter(move |h| h.0 == f && h.1 == at).map(|h| h.2);
+    let mut pairs = BTreeSet::new();
+    for &f in p.functions.keys() {
+        for &v in vectors {
+            pairs.extend(half(f, v).zip(half(f, v + 1)).map(|(lo, hi)| lo | hi << 8));
+        }
+    }
+    let pairs = pairs.into_iter().flat_map(|a| image.candidates(image.entry, a)).map(|a| arch.code_pointer(a));
     insns
         .flat_map(|i| &i.body)
         .filter_map(|s| match s {
+            Stmt::Store { val: Val::Const(_, Ty::I8), .. } => None,
             Stmt::Store { addr: Val::Const(a, _), val: Val::Const(v, _) } if vectors.contains(a) => {
                 Some(arch.code_pointer(*v))
             }
             _ => None,
         })
+        .chain(pairs)
         .filter(|h| image.is_executable(h.addr) && !p.functions.contains_key(h))
         .collect()
 }
@@ -249,6 +330,7 @@ fn discover_from(arch: &dyn Architecture, image: &Image, opts: &Options) -> Prog
 
     let mut functions = BTreeSet::new();
     let mut covered = Vec::new();
+    let mut rejected = BTreeSet::new();
     let mut work: Vec<CodeAddr> = vec![image.entry];
     work.extend(image.functions.iter().map(|s| s.at));
     work.extend(&opts.entries);
@@ -264,6 +346,17 @@ fn discover_from(arch: &dyn Architecture, image: &Image, opts: &Options) -> Prog
             let w = walker.walk(f, &functions);
             covered.extend(w.insns.values().map(|i| i.at.addr..i.next().addr));
             work.extend(w.callees);
+            for c in w.maybe {
+                if functions.contains(&c) || rejected.contains(&c) {
+                    continue;
+                }
+                let t = walker.walk(c, &functions);
+                if t.hit_undefined || t.unlikely {
+                    rejected.insert(c);
+                } else {
+                    work.push(c);
+                }
+            }
         }
         covered = merge(covered);
         if opts.scan_pointers {
@@ -291,8 +384,9 @@ fn discover_from(arch: &dyn Architecture, image: &Image, opts: &Options) -> Prog
         for i in w.insns.values() {
             for s in i.pre.iter().chain(&i.body) {
                 if let Stmt::Let(_, ty, Expr::Load(Val::Const(a, _))) = s {
-                    if image.read_const(*a, *ty).is_some() {
-                        p.literal_pools.push(*a..*a + ty.bytes() as u64);
+                    if image.read_const_from(i.at, *a, *ty).is_some() {
+                        let a = image.resolve(i.at, *a).unwrap_or(*a);
+                        p.literal_pools.push(a..a + ty.bytes() as u64);
                     }
                 }
             }

@@ -1,0 +1,13 @@
+[package]
+name = "mos6502-machine"
+description = "Runs lifted and unlifted 6502 code against the hardware of any console"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lift-6502.workspace = true
+lift-core.workspace = true
+lift-runtime.workspace = true
+
+[lints]
+workspace = true

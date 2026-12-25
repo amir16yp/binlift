@@ -10,6 +10,7 @@ use lift_arm7tdmi::ARM7TDMI;
 use lift_core::eval::{Evaluator, Host as Guest, Next};
 use lift_core::{Architecture, CodeAddr, CodeSource, Lifted, Platform, RegId, Ty};
 use lift_runtime::abi::Program;
+use lift_runtime::sound::Sample;
 use lift_runtime::{Config, Host};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -42,6 +43,7 @@ pub struct Gba {
     pub(crate) save: Save,
     pub(crate) host: Host,
     pub(crate) stop: bool,
+    pub(crate) samples: Vec<Sample>,
     program: Program,
     cache: Vec<Option<Cached>>,
     eval: Evaluator,
@@ -118,6 +120,7 @@ impl Gba {
             save: Save::None,
             host,
             stop: false,
+            samples: vec![],
             program,
             cache: std::iter::repeat_with(|| None).take(CACHE).collect(),
             eval: Evaluator::default(),
@@ -145,7 +148,7 @@ impl Gba {
     /// Interpret a cartridge image without any lifted code.
     pub fn interpret(rom: &[u8], config: Config) -> Result<Box<Gba>, String> {
         let program = Program { entry: lift_gba::ROM, ..Default::default() };
-        let host = Host::open(config, crate::WIDTH, crate::HEIGHT)?;
+        let host = Host::open(config, crate::CONTROLLER, crate::WIDTH, crate::HEIGHT)?;
         let mut g = Gba::new(program, host);
         g.map(lift_gba::ROM as u32, rom);
         g.save = Save::detect(&g.rom, None);

@@ -2,9 +2,16 @@
 
 Lifts executables to LLVM IR that compiles back into a native program.
 
-The first supported target is the Game Boy Advance: a ROM goes in, and a folder
-comes out with LLVM IR, the extracted data, a runtime library and a build
-script. The script needs only clang 19 or newer.
+A ROM goes in, and a folder comes out with LLVM IR, the extracted data, a
+runtime library and a build script. The script needs only clang 19 or newer.
+
+| Console | CPU | Cartridges |
+| --- | --- | --- |
+| Game Boy Advance | ARM7TDMI | All; SRAM and Flash saves |
+| NES | 6502 (2A03) | iNES files with mapper 0, 1, 2, 3, 4, 7, 11, 34, 66 or 71 |
+| Atari 2600 | 6502 | 2K, 4K, F8, F6, F4 (each with or without Superchip), FA, E0, 3F |
+| Atari 5200 | 6502 | Up to 32K |
+| Atari 7800 | 6502 | Up to 48K, and SuperGame banks; POKEY at `$4000` |
 
 ```powershell
 cargo build --release --workspace
@@ -13,6 +20,10 @@ target\release\binlift.exe lift game.gba -o out\game
 out\game\build.cmd                                  # or build.sh on Unix
 out\game\game.exe                                   # opens a window
 ```
+
+The build script compiles with `-O2`. Its arguments are passed to clang after
+that, so `build.cmd -O3 -march=native` overrides the level and `build.cmd -g`
+keeps it. `-o FILE` sets the output and `-j N` the number of parallel jobs.
 
 `binlift build game.gba -o game.exe` does the lifting and building in one step.
 `binlift interp game.gba` runs a ROM without lifting it, as a reference.
@@ -29,9 +40,41 @@ out\game\game.exe                                   # opens a window
 
 ## Recompiled programs
 
-Keys: arrows, `X` = A, `Z` = B, `A`/`D` = L/R, Enter = Start, Backspace =
-Select, Escape quits. Options: `--headless`, `--frames N`, `--screenshot FILE`,
-`--hold BUTTON[@FRAME]`, `--save FILE`, `--verbose`.
+All consoles have sound. It is played on Windows only so far; `--wav FILE`
+records it on any system.
+
+Default keys: arrows, `X` = A, `Z` = B, `A`/`D` = L/R, Enter = Start, Backspace
+or right Shift = Select, `F1` = settings, Escape quits. Options: `--headless`,
+`--frames N`, `--screenshot FILE`, `--wav FILE`, `--mute`,
+`--hold BUTTON[@FRAME]`, `--save FILE`, `--settings FILE`, `--configure`, `--verbose`.
+
+Buttons that a console calls something else:
+
+| Console | Buttons |
+| --- | --- |
+| Atari 2600 | A = fire, Start = the reset switch, Select = the select switch |
+| Atari 5200 | A and B = fire, Select = Pause, R = Reset, X = `*`, Y = `#`, L = `1` |
+| Atari 7800 | A and B = fire, X = Pause, Start = Reset |
+
+To change the keys, press `F1` in the game or start it with `--configure`. The
+menu works with keyboard and mouse, and saves to `settings.json` next to the
+program (or the `--settings` file), which can also be written by hand:
+
+```json
+{
+  "platforms": {
+    "gba": {
+      "keys": { "A": ["K", "Space"], "Select": ["RightShift"], "Quit": [] }
+    }
+  }
+}
+```
+
+Each guest platform has its own section. Actions are the platform's buttons,
+`Settings` and `Quit`; those left out keep their default, and `[]` means no key.
+Keys are `A`-`Z`, `0`-`9`, `F1`-`F15`, `Up`, `Enter`, `LeftCtrl`, `NumPad0` and
+so on, the same on every system. The menu shows the name of any key you press;
+the full list is `KEYS` in `crates/lift-runtime/src/window.rs`.
 
 `--verbose` lists where execution left the lifted code and had to be
 interpreted. If an address there is in ROM, pass it to `lift --entry` (set bit 0
@@ -59,12 +102,17 @@ Jump tables are always recovered, since finding code depends on it.
 | `lift-core` | IR, evaluator, shared semantics, and the plug-in traits |
 | `lift-arm` | The 32-bit ARM family. Every instruction is defined once, in layers |
 | `lift-arm7tdmi` | Selects the layers that make up an ARM7TDMI |
+| `lift-6502` | The 6502 and 2A03, with undocumented instructions, and a small assembler |
 | `lift-formats` | ELF32 loader; recognises ELF64, PE, Mach-O, NDS and WebAssembly |
 | `lift-gba` | GBA ROM format, memory map, embedded data |
+| `lift-nes`, `lift-atari` | ROM formats and bank switching of the 6502 consoles, and firmware for the 5200 |
 | `lift-analysis` | Code discovery, toolchain detection, transforms |
 | `lift-llvm` | LLVM IR output. Its docs describe the execution model |
-| `lift-runtime` | Window and input for any guest, with minifb as the first backend |
+| `lift-runtime` | Window, sound, input and key settings for any guest, with minifb as the first backend |
 | `gba-runtime` | The GBA hardware and BIOS, on top of `lift-runtime` |
+| `mos6502-machine` | What all 6502 consoles share: dispatch, exact timing, interrupts |
+| `nes-runtime`, `atari-runtime` | The hardware around the CPU, as a `mos6502_machine::Bus` each |
+| `mos6502-runtime` | The library that recompiled 6502 programs link to |
 | `binlift` | Command line and pipeline |
 
 To add:
@@ -74,7 +122,9 @@ To add:
   the tests of `lift-arm7tdmi`.
 * **An instruction set**: implement `Architecture`, building on
   `lift_core::semantics` for common operations such as add-with-carry.
-* **A format or platform**: implement `BinaryFormat` or `Platform`.
+* **A format or platform**: implement `BinaryFormat` or `Platform`. Its runtime
+  passes a `lift_runtime::Controller` to `Host::open`, which gives it key
+  settings and the menu.
 * **A graphics library**: implement `lift_runtime::Backend`.
 
 New formats, instruction sets and platforms are registered in
@@ -87,9 +137,16 @@ it. Code that was missed, or that a program copies to RAM, is interpreted at run
 time using the same instruction definitions. See `lift-llvm` for how calls,
 interrupts and context switches are handled.
 
+With bank switching, one address can hold different code at different times.
+`lift_core::banking` describes how banks are told apart; where the lifter cannot
+know which one is mapped, the runtime decides.
+
 The end-to-end tests build a GBA program in seven configurations, recompile it,
 and compare its output with the same C code compiled directly for the host. They
-need `arm-none-eabi-gcc` and `clang`, and are skipped otherwise:
+need `arm-none-eabi-gcc` and `clang`, and are skipped otherwise. For each 6502
+console, a small program is assembled and its picture checked against the
+hardware's documentation; picture and sound must then be the same interpreted
+and recompiled:
 
 ```powershell
 cargo build --workspace
@@ -98,6 +155,14 @@ cargo test --workspace
 
 ## Not supported yet
 
-* Sound output, EEPROM saves, the link port and cycle-exact timing on the GBA.
-* Instruction sets other than ARM7TDMI.
+* GBA: EEPROM saves, the link port, the sound driver in the BIOS, and
+  cycle-exact timing.
+* NES: other mappers, a second controller, the light gun, and PAL timing.
+* Atari: paddles, a second joystick, light guns, DPC and E7 cartridges, 5200
+  bank switching, and PAL colours.
+* The 6502 consoles have only been tested with programs written for that, not
+  with commercial games. ROMs without a header are identified by heuristics.
+* The Atari 5200 uses a replacement for the original firmware. Games that call
+  undocumented parts of the original will not work.
+* Playing sound on systems other than Windows.
 * Building the output has only been tested on Windows.

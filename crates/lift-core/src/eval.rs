@@ -12,6 +12,8 @@ pub trait Host {
     fn load(&mut self, addr: u64, ty: Ty) -> u64;
     fn store(&mut self, addr: u64, ty: Ty, v: u64);
     fn intrinsic(&mut self, name: &'static str, args: &[u64]) -> u64;
+    /// See [`Stmt::Spend`].
+    fn spend(&mut self, _cycles: u64) {}
 }
 
 /// Where control goes after an instruction.
@@ -63,6 +65,7 @@ impl Evaluator {
                 }
                 Stmt::SetReg(r, v) => h.set_reg(*r, self.val(*v)),
                 Stmt::Store { addr, val } => h.store(self.val(*addr), val.ty(), self.val(*val)),
+                Stmt::Spend(n) => h.spend(self.val(*n)),
                 Stmt::Intrinsic(n, args) => {
                     let args: Vec<u64> = args.iter().map(|a| self.val(*a)).collect();
                     h.intrinsic(n, &args);

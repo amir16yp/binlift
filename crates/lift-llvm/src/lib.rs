@@ -14,6 +14,11 @@
 //! guest PC. No control flow the guest can do is therefore ever wrong, only
 //! slower.
 //!
+//! If the image has [banks](lift_core::banking), computed targets are CPU
+//! addresses, and `blrt_resolve` adds the bank that is mapped there. The guest
+//! PC always includes the bank, so returning to a caller whose bank has been
+//! switched out is noticed like any other unexpected return.
+//!
 //! The runtime must provide the `blrt_*` functions declared in the prelude and
 //! one function per architecture intrinsic the program uses.
 
@@ -212,6 +217,10 @@ impl<'a> Emitter<'a> {
         let pc = self.desc(l.pc);
         let (ty, pc) = (pc.ty, pc.offset);
         let mut o = self.banner();
+        if self.image.banking.is_some() {
+            o += "; Add the current bank to a CPU address.\n";
+            o += "declare i64 @blrt_resolve(ptr, i64)\n";
+        }
         o += "; Give the platform control because the cycle budget ran out.\n";
         o += "declare void @blrt_tick(ptr)\n";
         o += "; Run from the guest PC until it reaches the given return address.\n";
@@ -279,7 +288,10 @@ refuse:
 
     /// Blocks where the platform may take over: the function's start and loop
     /// headers, which together bound the time between checks.
-    fn tick_points(f: &Function) -> BTreeSet<CodeAddr> {
+    fn tick_points(&self, f: &Function) -> BTreeSet<CodeAddr> {
+        if self.arch.layout().tick_every_block {
+            return f.blocks.keys().copied().collect();
+        }
         let mut out = BTreeSet::from([f.at]);
         for b in f.blocks.values() {
             out.extend(b.successors().into_iter().filter(|s| *s <= b.at && f.blocks.contains_key(s)));
@@ -287,8 +299,19 @@ refuse:
         out
     }
 
+    /// Where the dispatcher may enter: also wherever a tick may have diverted
+    /// execution, to continue afterwards.
+    fn entry_points(&self, f: &Function) -> BTreeSet<CodeAddr> {
+        let mut out = f.entry_points();
+        if self.arch.layout().tick_every_block {
+            out.extend(f.blocks.keys());
+        }
+        out
+    }
+
     fn function(&self, f: &'a Function) -> Unit<'_> {
-        let ticks = Self::tick_points(f);
+        let ticks = self.tick_points(f);
+        let entries = self.entry_points(f);
         let mut b = Body {
             f,
             out: String::new(),
@@ -306,9 +329,8 @@ refuse:
             let d = self.desc(r);
             line!(b, "  %{0} = alloca {1}\n  %{0}.p = getelementptr i8, ptr %cpu, i64 {2}", d.name, d.ty, d.offset);
         }
-        let live = f.entry_points().iter().fold(Set::default(), |s, a| s.union(b.sync.live_in[a]));
+        let live = entries.iter().fold(Set::default(), |s, a| s.union(b.sync.live_in[a]));
         self.reload(&mut b, live);
-        let entries = f.entry_points();
         if entries.len() == 1 {
             line!(b, "  br label %{}", label(f.at));
         } else {
@@ -457,17 +479,19 @@ refuse:
             }
             Flow::IndirectCall { target, mode, ret } => {
                 self.flush(b);
-                self.set_pc_dynamic(b, *target, *mode);
+                let target = self.with_bank(b, *target);
+                self.set_pc_dynamic(b, &target, *mode);
                 line!(b, "  call void @blrt_call_indirect(ptr %cpu, i64 {})", key(*ret));
                 let ok = self.at_address(b, *ret);
                 self.resume(b, &ok, *ret);
             }
             Flow::Indirect { target, mode, known } => {
                 let local: Vec<_> = known.iter().filter(|a| b.f.blocks.contains_key(a)).collect();
+                let target = self.with_bank(b, *target);
                 if !local.is_empty() {
                     let k = b.name();
-                    let (t, m) = (b.typed(*target), b.typed(*mode));
-                    if target.ty() == Ty::I64 {
+                    let (t, m) = (target.clone(), b.typed(*mode));
+                    if target.starts_with("i64") {
                         line!(b, "  {k}.t = or {t}, 0");
                     } else {
                         line!(b, "  {k}.t = zext {t} to i64");
@@ -480,7 +504,7 @@ refuse:
                     line!(b, "  ]\n{}.other:", &k[1..]);
                 }
                 self.flush(b);
-                self.set_pc_dynamic(b, *target, *mode);
+                self.set_pc_dynamic(b, &target, *mode);
                 line!(b, "  ret void");
             }
             Flow::Syscall { name, args, next } => {
@@ -500,10 +524,20 @@ refuse:
         }
     }
 
-    fn set_pc_dynamic(&self, b: &mut Body, target: Val, mode: Val) {
-        let m = b.name();
-        let (t, mode) = (b.typed(target), b.typed(mode));
-        line!(b, "  {m} = zext {mode} to i8\n  call void @bl_set_pc(ptr %cpu, {t}, i8 {m})");
+    /// A computed target as a typed operand holding an image address.
+    fn with_bank(&self, b: &mut Body, target: Val) -> String {
+        if self.image.banking.is_none() {
+            return b.typed(target);
+        }
+        let (a, v, ty) = (self.address(b, target), b.name(), target.ty());
+        line!(b, "  {v}.w = call i64 @blrt_resolve(ptr %cpu, i64 {a})\n  {v} = trunc i64 {v}.w to {ty}");
+        format!("{ty} {v}")
+    }
+
+    /// `target` is a typed operand.
+    fn set_pc_dynamic(&self, b: &mut Body, target: &str, mode: Val) {
+        let (m, mode) = (b.name(), b.typed(mode));
+        line!(b, "  {m} = zext {mode} to i8\n  call void @bl_set_pc(ptr %cpu, {target}, i8 {m})");
     }
 
     fn call_extern(&self, b: &mut Body, name: &'static str, args: &[Val], ret: Option<(String, Ty)>) {
@@ -597,6 +631,10 @@ refuse:
                     let a = self.address(b, *addr);
                     let (bits, ty, v) = (val.ty().bits(), val.ty(), b.val(*val));
                     line!(b, "  call void @blrt_store{bits}(ptr %cpu, i64 {a}, {ty} zeroext {v})");
+                }
+                Stmt::Spend(n) => {
+                    let (v, n) = (b.name(), b.val(*n));
+                    line!(b, "  {v} = call i1 @bl_spend(ptr %cpu, i32 {n})");
                 }
                 Stmt::Intrinsic(name, args) => self.intrinsic(b, i, name, args, None),
             }

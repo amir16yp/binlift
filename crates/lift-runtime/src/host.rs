@@ -1,5 +1,7 @@
-//! Display and input, independent of guest and graphics library.
+//! Display, sound and input, independent of guest and graphics library.
 
+use crate::settings::Controller;
+use crate::sound::{Sample, Wav};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -53,11 +55,14 @@ impl Input {
     }
 }
 
-/// A graphics and input library.
+/// A graphics, sound and input library.
 pub trait Backend {
     /// Show a frame, wait until the next one is due, and report the input.
     /// `None` means the user asked to quit.
     fn present(&mut self, frame: Frame) -> Option<Input>;
+    /// Queue the sound of a frame, at [`crate::sound::RATE`]. Must not wait
+    /// until it has been played.
+    fn play(&mut self, _samples: &[Sample]) {}
 }
 
 /// Runs at full speed without a window.
@@ -79,10 +84,18 @@ pub struct Config {
     pub frames: Option<u64>,
     /// Write the last frame here as a binary PPM.
     pub screenshot: Option<PathBuf>,
+    /// Record the sound here.
+    pub wav: Option<PathBuf>,
+    /// Do not play the sound.
+    pub mute: bool,
     /// Buttons held from the given frame on, for scripted runs.
     pub hold: Vec<(u64, Button)>,
     /// Where the guest keeps its save data.
     pub save: Option<PathBuf>,
+    /// Settings file; by default `settings.json` next to the program.
+    pub settings: Option<PathBuf>,
+    /// Start in the settings menu.
+    pub configure: bool,
     pub verbose: bool,
 }
 
@@ -90,8 +103,12 @@ pub const USAGE: &str = "options:
   --headless           run without a window, as fast as possible
   --frames N           quit after N frames
   --screenshot FILE    write the final frame as a PPM image
+  --wav FILE           record the sound
+  --mute               do not play the sound
   --hold BUTTON[@N]    hold a button (from frame N on)
   --save FILE          save data file
+  --settings FILE      settings file, instead of settings.json next to the program
+  --configure          start in the settings menu
   --verbose            report runtime diagnostics";
 
 impl Config {
@@ -105,7 +122,11 @@ impl Config {
                 "--verbose" => c.verbose = true,
                 "--frames" => c.frames = Some(value()?.parse().map_err(|_| "--frames needs a number")?),
                 "--screenshot" => c.screenshot = Some(value()?.into()),
+                "--wav" => c.wav = Some(value()?.into()),
+                "--mute" => c.mute = true,
                 "--save" => c.save = Some(value()?.into()),
+                "--settings" => c.settings = Some(value()?.into()),
+                "--configure" => c.configure = true,
                 "--hold" => {
                     let v = value()?;
                     let (name, from) = v.split_once('@').unwrap_or((&v, "0"));
@@ -124,22 +145,40 @@ pub struct Host {
     pub config: Config,
     backend: Box<dyn Backend>,
     pub frame: u64,
+    wav: Option<Wav>,
 }
 
 impl Host {
     /// Pick a backend: a window unless headless or built without one.
-    pub fn open(config: Config, width: usize, height: usize) -> Result<Host, String> {
+    pub fn open(config: Config, controller: Controller, width: usize, height: usize) -> Result<Host, String> {
         #[cfg(feature = "minifb")]
         if !config.headless {
-            let window = crate::Window::open(&config.title, width, height, config.fps)?;
+            let beside = || std::env::current_exe().unwrap_or_default().with_file_name("settings.json");
+            let path = config.settings.clone().unwrap_or_else(beside);
+            let window = crate::Window::open(&config, path, controller, width, height)?;
             return Ok(Host::with_backend(config, Box::new(window)));
         }
-        let _ = (width, height);
+        let _ = (controller, width, height);
         Ok(Host::with_backend(config, Box::new(Headless)))
     }
 
     pub fn with_backend(config: Config, backend: Box<dyn Backend>) -> Host {
-        Host { config, backend, frame: 0 }
+        let wav = config.wav.as_ref().and_then(|p| {
+            let created = Wav::create(p);
+            created.map_err(|e| eprintln!("cannot write {}: {e}", p.display())).ok()
+        });
+        Host { config, backend, frame: 0, wav }
+    }
+
+    /// Called by the guest after each frame, with the sound since the last.
+    pub fn play(&mut self, samples: &[Sample]) {
+        if let Some(Err(e)) = self.wav.as_mut().map(|w| w.write(samples)) {
+            eprintln!("cannot record the sound: {e}");
+            self.wav = None;
+        }
+        if !self.config.mute {
+            self.backend.play(samples);
+        }
     }
 
     /// Called by the guest once per frame. `None` tells it to stop.
@@ -162,6 +201,14 @@ impl Host {
             }
         }
         Some(input)
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        if let Some(Err(e)) = self.wav.take().map(Wav::finish) {
+            eprintln!("cannot record the sound: {e}");
+        }
     }
 }
 

@@ -106,6 +106,19 @@ int main(void) {
         IO32(0x0d8) = 0x06000000 + 480 * (u32)y;
         IO32(0x0dc) = 0x84000000 | 120;
     }
+    // One note on each side: a square wave of 439.8 Hz on the left, and on the
+    // right samples at 16384 Hz with a period of four.
+    static const signed char samples[4] __attribute__((aligned(4))) = {64, 64, -64, -64};
+    IO16(0x084) = 0x80;
+    IO16(0x080) = 0x2077;
+    IO16(0x082) = 0x0d06;
+    IO16(0x068) = 0xf080;
+    IO16(0x06c) = 0x8000 | (2048 - 298);
+    IO32(0x0bc) = (u32)samples;
+    IO32(0x0c0) = 0x040000a0;
+    IO32(0x0c4) = 0xb7400000;
+    IO16(0x104) = (u16)-1024;
+    IO16(0x106) = 0x80;
     vblank_wait();
     emit("done", 1);
     // Hold A to turn the screen red.

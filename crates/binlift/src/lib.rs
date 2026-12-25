@@ -1,8 +1,11 @@
 //! The pipeline: detect, load, discover, optionally transform, emit, build.
 
 pub mod build;
+mod interpret;
 pub mod output;
 pub mod registry;
+
+pub use interpret::interpret;
 
 use anyhow::{bail, Context as _, Result};
 use lift_analysis::transform::Context;

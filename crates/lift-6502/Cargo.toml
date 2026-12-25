@@ -1,0 +1,11 @@
+[package]
+name = "lift-6502"
+description = "The NMOS 6502 family: decoder, semantics with exact timing, and a small assembler"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lift-core.workspace = true
+
+[lints]
+workspace = true

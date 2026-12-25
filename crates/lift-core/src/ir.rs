@@ -184,7 +184,13 @@ impl Expr {
 pub enum Stmt {
     Let(u32, Ty, Expr),
     SetReg(RegId, Val),
-    Store { addr: Val, val: Val },
+    Store {
+        addr: Val,
+        val: Val,
+    },
+    /// Let this many cycles (`I32`) pass. For machines where the exact time of
+    /// an access matters; the others are charged through `Platform::cycles`.
+    Spend(Val),
     Intrinsic(&'static str, Vec<Val>),
 }
 
@@ -225,6 +231,9 @@ pub enum Flow {
     },
     /// Computed jump, including returns. `known` lists targets recovered by
     /// analysis; it is a hint, so an incomplete list is still correct.
+    ///
+    /// With a [banked](crate::Banking) image, `target` is an address as the CPU
+    /// sees it, and the runtime finds the bank. `known` has image addresses.
     Indirect {
         target: Val,
         mode: Val,

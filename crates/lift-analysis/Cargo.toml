@@ -8,6 +8,7 @@ edition.workspace = true
 lift-core.workspace = true
 
 [dev-dependencies]
+lift-6502.workspace = true
 lift-arm7tdmi.workspace = true
 
 [lints]

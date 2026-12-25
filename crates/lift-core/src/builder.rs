@@ -109,6 +109,11 @@ impl Builder {
     pub fn store(&mut self, addr: Val, val: Val) {
         self.stmts.push(Stmt::Store { addr, val });
     }
+    pub fn spend(&mut self, cycles: Val) {
+        if cycles.as_const() != Some(0) {
+            self.stmts.push(Stmt::Spend(cycles));
+        }
+    }
     pub fn intrinsic(&mut self, name: &'static str, args: Vec<Val>) {
         self.stmts.push(Stmt::Intrinsic(name, args));
     }

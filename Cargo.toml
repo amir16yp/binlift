@@ -10,11 +10,17 @@ edition = "2021"
 lift-core = { path = "crates/lift-core" }
 lift-arm = { path = "crates/lift-arm" }
 lift-arm7tdmi = { path = "crates/lift-arm7tdmi" }
+lift-6502 = { path = "crates/lift-6502" }
 lift-formats = { path = "crates/lift-formats" }
+lift-atari = { path = "crates/lift-atari" }
+lift-nes = { path = "crates/lift-nes" }
 lift-gba = { path = "crates/lift-gba" }
 lift-analysis = { path = "crates/lift-analysis" }
 lift-llvm = { path = "crates/lift-llvm" }
 lift-runtime = { path = "crates/lift-runtime" }
+atari-runtime = { path = "crates/atari-runtime" }
+mos6502-machine = { path = "crates/mos6502-machine" }
+nes-runtime = { path = "crates/nes-runtime" }
 gba-runtime = { path = "crates/gba-runtime" }
 
 # The runtime interprets un-lifted code; keep that usable in dev builds.

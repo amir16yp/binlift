@@ -56,17 +56,35 @@ fn build_rom(name: &str, flags: &[&str]) -> Rom {
 
 /// Console output and last frame of a run without input.
 fn play(program: &Path, dir: &Path) -> (String, Vec<u8>) {
-    let shot = dir.join("frame.ppm");
+    let (shot, wav) = (dir.join("frame.ppm"), dir.join("sound.wav"));
     let args = ["--headless", "--frames", "200", "--screenshot"];
-    let log = run(Command::new(program).args(args).arg(&shot));
+    let log = run(Command::new(program).args(args).arg(&shot).arg("--wav").arg(&wav));
+    check_sound(&wav);
     (log, std::fs::read(shot).unwrap())
 }
 
+/// The program plays 439.8 Hz on the left and 4096 Hz on the right.
+fn check_sound(wav: &Path) {
+    let bytes = std::fs::read(wav).unwrap();
+    let last = &bytes[bytes.len() - 4 * 48_000..];
+    let pitch = [0, 2].map(|at| {
+        let side: Vec<i16> = last.chunks_exact(4).map(|c| i16::from_le_bytes([c[at], c[at + 1]])).collect();
+        side.windows(2).filter(|w| w[0] < 0 && w[1] >= 0).count()
+    });
+    assert!(pitch[0].abs_diff(440) <= 1 && pitch[1].abs_diff(4096) <= 2, "{pitch:?}");
+}
+
 fn interpret(rom: &Rom) -> (Vec<String>, u64) {
-    let config = lift_runtime::Config { headless: true, frames: Some(200), ..Default::default() };
+    let wav = rom.dir.join("interpreted.wav");
+    let config =
+        lift_runtime::Config { headless: true, frames: Some(200), wav: Some(wav.clone()), ..Default::default() };
     let mut g = gba_runtime::Gba::interpret(&rom.bytes, config).unwrap();
     g.run();
-    (g.log.clone(), g.interpreted)
+    let result = (g.log.clone(), g.interpreted);
+    // The recording is complete once the machine is gone.
+    drop(g);
+    check_sound(&wav);
+    result
 }
 
 fn check(name: &str, flags: &[&str], undo: &str) {

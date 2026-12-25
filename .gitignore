@@ -1,5 +1,9 @@
 /target
 /out
 *.gba
+*.nes
+*.a26
+*.a52
+*.a78
 *.sav
 /testrecomps

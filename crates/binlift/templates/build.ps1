@@ -1,20 +1,37 @@
 # Recompiles this program. Needs only clang 19 or newer (set $env:CLANG if it
 # is not on the PATH). Unchanged modules are not compiled again.
-param(
-    [string]$Output = "$PSScriptRoot\@NAME@.exe",
-    [string]$Opt = "2",
-    [int]$Jobs = [Math]::Max(1, [int]($env:NUMBER_OF_PROCESSORS / 2))
-)
+#
+# usage: build.cmd [-o OUTPUT] [-j JOBS] [CLANG_FLAGS...]
+#
+# The flags follow the default -O2 when compiling and linking, so -O3 replaces
+# it and -g adds to it. Prefer build.cmd: when this file is called directly,
+# PowerShell splits unquoted flags at some characters, such as "." and ",".
 $ErrorActionPreference = "Stop"
+$output = "$PSScriptRoot\@NAME@.exe"
+$jobs = [Math]::Max(1, [int]($env:NUMBER_OF_PROCESSORS / 2))
+$flags = @("-O2")
+for ($i = 0; $i -lt $args.Count; $i++) {
+    # Case matters: -O is an optimisation flag.
+    if ($args[$i] -cin "-o", "-j") {
+        if ($i + 1 -ge $args.Count) { throw "$($args[$i]) needs a value" }
+        if ($args[$i] -ceq "-o") { $output = $args[++$i] } else { $jobs = [Math]::Max(1, [int]$args[++$i]) }
+    } else { $flags += [string]$args[$i] }
+}
 $clang = if ($env:CLANG) { $env:CLANG } else { "clang" }
 $root = $PSScriptRoot
 $runtime = "$root\runtime\@RUNTIME@"
 if (-not (Test-Path -LiteralPath $runtime)) { throw "missing $runtime" }
 
-$obj = "$root\obj\O$Opt"
-New-Item -ItemType Directory -Force $obj | Out-Null
-
 function Quote([string]$s) { '"' + $s + '"' }
+
+# Each set of flags has its own objects. A response file passes the flags on
+# without the shell interpreting them.
+$text = ($flags | ForEach-Object { (Quote ($_ -replace '([\\"])', '\$1')) + "`n" }) -join ""
+$hash = [Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($text))
+$obj = "$root\obj\" + [BitConverter]::ToString($hash, 0, 6).Replace("-", "").ToLower()
+New-Item -ItemType Directory -Force $obj | Out-Null
+$rsp = "$obj\flags.rsp"
+[IO.File]::WriteAllText($rsp, $text)
 
 $sources = @(Get-Item -LiteralPath "$root\main.ll", "$root\data.c") + @(Get-ChildItem -LiteralPath "$root\code" -Filter *.ll)
 $objects = @()
@@ -31,11 +48,11 @@ foreach ($s in $sources) {
     $objects += $o
     # The data file has further inputs, so always rebuild it.
     if ($s.Extension -eq ".ll" -and (Test-Path -LiteralPath $o) -and (Get-Item -LiteralPath $o).LastWriteTime -gt $s.LastWriteTime) { continue }
-    while ($script:running.Count -ge $Jobs) { Wait-One }
+    while ($script:running.Count -ge $jobs) { Wait-One }
     if ($script:failed) { break }
-    $flags = if ($s.Extension -eq ".c") { "-std=c23" } else { "-Wno-override-module" }
+    $fixed = if ($s.Extension -eq ".c") { "-std=c23" } else { "-Wno-override-module" }
     # Compile to a temporary name, so an interrupted build leaves no bad object.
-    $line = "/d /s /c `"$(Quote $clang) -O$Opt $flags -c $(Quote $s.FullName) -o $(Quote "$o.tmp") && move /y $(Quote "$o.tmp") $(Quote $o) >nul`""
+    $line = "/d /s /c `"$(Quote $clang) $(Quote "@$rsp") $fixed -Wno-unused-command-line-argument -c $(Quote $s.FullName) -o $(Quote "$o.tmp") && move /y $(Quote "$o.tmp") $(Quote $o) >nul`""
     $p = Start-Process -FilePath $env:ComSpec -ArgumentList $line -NoNewWindow -PassThru
     $null = $p.Handle # keeps the exit code available
     $script:running += $p
@@ -46,6 +63,6 @@ if ($script:failed) { Write-Host "compilation failed"; exit 1 }
 # A response file avoids the command line length limit.
 $list = "$obj\link.rsp"
 [IO.File]::WriteAllLines($list, [string[]]@($objects + $runtime | ForEach-Object { Quote ($_ -replace '\\', '/') }))
-& $clang "@$list" -o $Output @LIBS@
+& $clang "@$rsp" -Wno-unused-command-line-argument "@$list" -o $output @LIBS@
 if ($LASTEXITCODE -ne 0) { Write-Host "linking failed"; exit 1 }
-Write-Host "built $Output"
+Write-Host "built $output"

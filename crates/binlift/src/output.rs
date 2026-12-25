@@ -60,16 +60,17 @@ fn pieces(l: &Lifted) -> Vec<(Range<u64>, &'static str)> {
     let mut out = Vec::new();
     for s in &l.image.segments {
         let mut at = s.addr;
+        let rest = if s.executable { "code" } else { "data" };
         let inside = |d: &&Range<u64>| s.range().contains(&d.start) && d.end - d.start >= MIN_PIECE;
         for d in l.data.iter().filter(inside) {
             if d.start > at {
-                out.push((at..d.start, "code"));
+                out.push((at..d.start, rest));
             }
             out.push((d.clone(), "data"));
             at = d.end;
         }
         if at < s.range().end {
-            out.push((at..s.range().end, "code"));
+            out.push((at..s.range().end, rest));
         }
     }
     out

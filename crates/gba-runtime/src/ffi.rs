@@ -3,7 +3,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 use crate::machine::Gba;
-use crate::{FPS, HEIGHT, WIDTH};
+use crate::{CONTROLLER, FPS, HEIGHT, WIDTH};
 use lift_runtime::abi::{Program, RawProgram};
 use lift_runtime::{Config, Host};
 
@@ -86,7 +86,7 @@ fn start(program: Program) -> Result<(), String> {
     if config.save.is_none() && !config.headless {
         config.save = Some(exe.with_extension("sav"));
     }
-    Gba::new(program, Host::open(config, WIDTH, HEIGHT)?).run();
+    Gba::new(program, Host::open(config, CONTROLLER, WIDTH, HEIGHT)?).run();
     Ok(())
 }
 

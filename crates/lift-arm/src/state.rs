@@ -227,4 +227,5 @@ pub const LAYOUT: StateLayout = StateLayout {
     mode: Some(T),
     budget_offset: offset_of!(ArmState, budget) as u32,
     depth_offset: offset_of!(ArmState, depth) as u32,
+    tick_every_block: false,
 };

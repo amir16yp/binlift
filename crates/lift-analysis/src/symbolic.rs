@@ -5,13 +5,18 @@
 //! values for it, keep those consistent with the branches taken on the way
 //! (the bounds check), and read the jump table from the image. This needs no
 //! knowledge of how a particular compiler lays out its tables.
+//!
+//! 8-bit CPUs assemble a pointer byte by byte in memory before they jump to it,
+//! so bytes stored on the path are tracked too. Two addresses are taken to be
+//! the same if they are the same expression.
 
 use lift_core::*;
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 
-type Id = usize;
+pub type Id = usize;
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Node {
     Const(u64),
     Leaf(Ty),
@@ -42,6 +47,8 @@ pub struct Step<'a> {
 
 pub struct Resolved {
     pub targets: Vec<CodeAddr>,
+    /// Table entries in windows whose contents are unknown, as CPU addresses.
+    pub elsewhere: Vec<u64>,
     /// Table bytes read to compute them.
     pub table: Vec<Range<u64>>,
     /// The target does not depend on anything unknown.
@@ -60,19 +67,68 @@ pub struct Path<'a> {
     image: &'a Image,
     /// Operands always precede their users.
     nodes: Vec<Node>,
+    /// Finds equal nodes, except leaves, which are all different.
+    ids: HashMap<Node, Id>,
     regs: HashMap<RegId, Id>,
+    /// Bytes stored on the path, by address.
+    bytes: HashMap<Id, Id>,
+    /// The instruction being executed.
+    from: CodeAddr,
     /// Conditions known to hold (true) or fail (false) on this path.
     conds: Vec<(Id, bool)>,
 }
 
 impl<'a> Path<'a> {
     pub fn new(arch: &'a dyn Architecture, image: &'a Image) -> Self {
-        Path { arch, image, nodes: vec![], regs: HashMap::new(), conds: vec![] }
+        let from = CodeAddr::new(0, 0);
+        Path {
+            arch,
+            image,
+            nodes: vec![],
+            ids: HashMap::new(),
+            regs: HashMap::new(),
+            bytes: HashMap::new(),
+            from,
+            conds: vec![],
+        }
     }
 
     fn push(&mut self, n: Node) -> Id {
+        let n = self.simplify(n);
+        if !matches!(n, Node::Leaf(_)) {
+            if let Some(&id) = self.ids.get(&n) {
+                return id;
+            }
+            self.ids.insert(n, self.nodes.len());
+        }
         self.nodes.push(n);
         self.nodes.len() - 1
+    }
+
+    /// Collect constant offsets, so that a stack pointer that moved down and up
+    /// again compares equal.
+    fn simplify(&mut self, n: Node) -> Node {
+        let Node::Bin(op @ (BinOp::Add | BinOp::Sub), ty, x, c) = n else { return n };
+        let Some(mut c) = self.constant(c) else { return n };
+        if op == BinOp::Sub {
+            c = BinOp::Sub.eval(ty, 0, c);
+        }
+        let mut x = x;
+        if let Node::Bin(BinOp::Add, _, y, d) = self.nodes[x] {
+            if let Some(d) = self.constant(d) {
+                (x, c) = (y, BinOp::Add.eval(ty, c, d));
+            }
+        }
+        let c = self.push(Node::Const(c));
+        Node::Bin(BinOp::Add, ty, x, c)
+    }
+
+    /// `x + 0` is `x`.
+    fn same(&self, id: Id) -> Id {
+        match self.nodes[id] {
+            Node::Bin(BinOp::Add, _, x, c) if self.constant(c) == Some(0) => x,
+            _ => id,
+        }
     }
 
     fn constant(&self, id: Id) -> Option<u64> {
@@ -82,7 +138,7 @@ impl<'a> Path<'a> {
         }
     }
 
-    fn reg(&mut self, r: RegId) -> Id {
+    pub fn reg(&mut self, r: RegId) -> Id {
         if let Some(&id) = self.regs.get(&r) {
             return id;
         }
@@ -126,9 +182,15 @@ impl<'a> Path<'a> {
             Expr::Cast(op, a) => Node::Cast(*op, a.ty(), ty, self.val(tmps, *a)),
             Expr::Load(a) => {
                 let a = self.val(tmps, *a);
+                if let (Ty::I8, Some(&v)) = (ty, self.bytes.get(&a)) {
+                    return v;
+                }
                 // A load based on a read-only address may be a table lookup.
                 // Any other is an opaque input, such as a spilled variable.
-                let in_table = |c| self.image.segment(c).is_some_and(|s| s.read_only);
+                let in_table = |c| {
+                    let a = self.image.resolve(self.from, c);
+                    a.and_then(|a| self.image.segment(a)).is_some_and(|s| s.read_only)
+                };
                 if self.cone(a).iter().any(|&i| self.constant(i).is_some_and(in_table)) {
                     Node::Load(a, ty)
                 } else {
@@ -140,18 +202,17 @@ impl<'a> Path<'a> {
         // Fold as we go so constant addresses stay visible.
         let inputs = node.inputs();
         let foldable = !matches!(node, Node::Leaf(_)) && inputs.iter().all(|&i| self.constant(i).is_some());
+        let node = match foldable.then(|| self.eval_node(node, |i| self.constant(i))) {
+            Some(Some(c)) => Node::Const(c),
+            Some(None) => Node::Leaf(ty),
+            None => node,
+        };
         let id = self.push(node);
-        if foldable {
-            match self.eval_node(id, |i| self.constant(i)) {
-                Some(c) => self.nodes[id] = Node::Const(c),
-                None => self.nodes[id] = Node::Leaf(ty),
-            }
-        }
-        id
+        self.same(id)
     }
 
-    fn eval_node(&self, id: Id, v: impl Fn(Id) -> Option<u64>) -> Option<u64> {
-        Some(match self.nodes[id] {
+    fn eval_node(&self, node: Node, v: impl Fn(Id) -> Option<u64>) -> Option<u64> {
+        Some(match node {
             Node::Const(c) => c,
             Node::Leaf(_) => return None,
             Node::Bin(op, ty, a, b) => op.eval(ty, v(a)?, v(b)?),
@@ -161,7 +222,7 @@ impl<'a> Path<'a> {
             Node::Load(a, ty) => {
                 // Same alignment rule as the bus.
                 let a = v(a)? & !(ty.bytes() as u64 - 1);
-                self.image.read_const(a, ty)?
+                self.image.read_const_from(self.from, a, ty)?
             }
         })
     }
@@ -181,14 +242,27 @@ impl<'a> Path<'a> {
                     }
                     self.regs.insert(*r, id);
                 }
-                Stmt::Store { .. } => {}
-                Stmt::Intrinsic(..) => self.regs.clear(),
+                Stmt::Store { addr, val } => {
+                    let (a, v) = (self.val(tmps, *addr), self.val(tmps, *val));
+                    match (val.ty(), guard) {
+                        (Ty::I8, None) => _ = self.bytes.insert(a, v),
+                        (Ty::I8, Some(_)) => _ = self.bytes.remove(&a),
+                        // May overlap any of them.
+                        _ => self.bytes.clear(),
+                    }
+                }
+                Stmt::Spend(_) => {}
+                Stmt::Intrinsic(..) => {
+                    self.regs.clear();
+                    self.bytes.clear();
+                }
             }
         }
     }
 
     pub fn run(&mut self, step: &Step) {
         let i = step.insn;
+        self.from = i.at;
         let mut tmps = HashMap::new();
         self.stmts(&mut tmps, &i.pre, None);
         let cond = i.cond.map(|c| self.val(&tmps, c));
@@ -207,6 +281,7 @@ impl<'a> Path<'a> {
         let (Flow::Indirect { target, mode, .. } | Flow::IndirectCall { target, mode, .. }) = &i.flow else {
             return None;
         };
+        self.from = i.at;
         let mut tmps = HashMap::new();
         self.stmts(&mut tmps, &i.pre, None);
         if let Some(c) = i.cond {
@@ -217,8 +292,14 @@ impl<'a> Path<'a> {
         let (target, mode) = (self.val(&tmps, *target), self.val(&tmps, *mode));
 
         if let (Some(a), Some(m)) = (self.constant(target), self.constant(mode)) {
+            let a = self.image.resolve(i.at, a)?;
             let targets = vec![CodeAddr::new(a, m as u8)];
-            return self.image.is_executable(a).then_some(Resolved { targets, table: vec![], constant: true });
+            return self.image.is_executable(a).then_some(Resolved {
+                targets,
+                elsewhere: vec![],
+                table: vec![],
+                constant: true,
+            });
         }
 
         let cone: BTreeSet<Id> = self.cone(target).union(&self.cone(mode)).copied().collect();
@@ -234,7 +315,7 @@ impl<'a> Path<'a> {
         let mut bounded = true;
         for x in 0..window {
             for n in 0..self.nodes.len() {
-                values[n] = if n == leaf { Some(x) } else { self.eval_node(n, |i| values[i]) };
+                values[n] = if n == leaf { Some(x) } else { self.eval_node(self.nodes[n], |i| values[i]) };
             }
             let excluded = self.conds.iter().any(|&(c, want)| values[c].is_some_and(|v| (v != 0) != want));
             if excluded {
@@ -243,12 +324,14 @@ impl<'a> Path<'a> {
             let reads: Vec<Range<u64>> = loads
                 .iter()
                 .filter_map(|&l| match self.nodes[l] {
-                    Node::Load(a, ty) => values[a].map(|a| a..a + ty.bytes() as u64),
+                    Node::Load(a, ty) => {
+                        let a = self.image.resolve(i.at, values[a]?)?;
+                        Some(a..a + ty.bytes() as u64)
+                    }
                     _ => None,
                 })
                 .collect();
-            let t = values[target].zip(values[mode]).map(|(a, m)| CodeAddr::new(a, m as u8));
-            let t = t.filter(|t| self.plausible(i.at, *t));
+            let t = values[target].zip(values[mode]).and_then(|(a, m)| self.locate(i.at, a, m as u8));
             // Without a table this is either a checked computed branch, whose
             // targets are all good, or an ordinary return or call.
             if loads.is_empty() && (t.is_none() || x == window - 1) {
@@ -258,10 +341,27 @@ impl<'a> Path<'a> {
             feasible.push((t, reads));
         }
 
-        let mut out = Resolved { targets: vec![], table: vec![], constant: false };
+        let mut out = Resolved { targets: vec![], elsewhere: vec![], table: vec![], constant: false };
+        let bytewise = loads.len() > 1 && loads.iter().all(|&l| matches!(self.nodes[l], Node::Load(_, Ty::I8)));
+        let mut columns = Columns::default();
         for (t, reads) in feasible {
+            if bytewise {
+                match columns.next(&reads) {
+                    Row::New => {}
+                    Row::Skip => continue,
+                    Row::End if bounded => return None,
+                    Row::End => break,
+                }
+            }
             match t {
-                Some(t) => {
+                Some(Err(cpu)) => {
+                    if !bounded && out.elsewhere.len() >= MAX_UNBOUNDED {
+                        break;
+                    }
+                    out.table.extend(reads);
+                    out.elsewhere.push(cpu);
+                }
+                Some(Ok(t)) => {
                     // An unbounded table ends at the latest where the code it
                     // points to begins.
                     let overlaps = |r: &Range<u64>| out.targets.iter().any(|t| r.contains(&t.addr));
@@ -280,12 +380,61 @@ impl<'a> Path<'a> {
         }
         out.table = program::merge(out.table);
         // One lone entry of an unbounded "table" is no evidence at all.
-        (out.targets.len() >= if bounded { 1 } else { 2 }).then_some(out)
+        (out.targets.len() + out.elsewhere.len() >= if bounded { 1 } else { 2 }).then_some(out)
+    }
+
+    /// The code at a computed address: `Ok` if there is only one possibility,
+    /// or else `Err` with the address. `None` if there cannot be code.
+    fn locate(&self, from: CodeAddr, a: u64, mode: u8) -> Option<Result<CodeAddr, u64>> {
+        let all: Vec<_> = self.image.candidates(from, a).into_iter().map(|a| CodeAddr::new(a, mode)).collect();
+        if !all.iter().any(|&t| self.plausible(from, t)) {
+            return None;
+        }
+        Some(self.image.resolve(from, a).map(|a| CodeAddr::new(a, mode)).ok_or(a))
     }
 
     fn plausible(&self, from: CodeAddr, t: CodeAddr) -> bool {
         self.image.is_executable(t.addr)
-            && t.addr.abs_diff(from.addr) < MAX_DISTANCE
+            && (self.image.banking.is_some() || t.addr.abs_diff(from.addr) < MAX_DISTANCE)
+            && !self.arch.is_unlikely(self.image, t)
             && self.arch.lift(self.image, t).is_some_and(|i| !self.arch.is_undefined(&i))
+    }
+}
+
+/// Follows a table whose entries are read as separate bytes. The bytes are
+/// either next to each other or in tables of their own.
+#[derive(Default)]
+struct Columns {
+    first: Vec<u64>,
+    /// Address read, and by which load.
+    seen: HashMap<u64, usize>,
+}
+
+enum Row {
+    New,
+    /// A repetition, or it straddles two entries.
+    Skip,
+    /// One table ran into the next.
+    End,
+}
+
+impl Columns {
+    fn next(&mut self, reads: &[Range<u64>]) -> Row {
+        let row: Vec<u64> = reads.iter().map(|r| r.start).collect();
+        if self.first.is_empty() {
+            self.first = row.clone();
+        }
+        let adjacent = self.first.iter().any(|a| self.first.iter().any(|b| a.abs_diff(*b) == 1));
+        if adjacent && row.iter().zip(&self.first).any(|(a, b)| a.abs_diff(*b) % self.first.len() as u64 != 0) {
+            return Row::Skip;
+        }
+        if row.iter().enumerate().all(|(n, a)| self.seen.get(a) == Some(&n)) {
+            return Row::Skip;
+        }
+        if row.iter().enumerate().any(|(n, a)| self.seen.get(a).is_some_and(|m| *m != n)) {
+            return Row::End;
+        }
+        self.seen.extend(row.into_iter().enumerate().map(|(n, a)| (a, n)));
+        Row::New
     }
 }

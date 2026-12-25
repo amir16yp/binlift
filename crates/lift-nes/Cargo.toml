@@ -1,0 +1,12 @@
+[package]
+name = "lift-nes"
+description = "NES cartridges: iNES files, mappers and their memory maps"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lift-6502.workspace = true
+lift-core.workspace = true
+
+[lints]
+workspace = true

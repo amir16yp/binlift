@@ -38,11 +38,12 @@ impl Transform for LiteralPools {
     fn run(&self, p: &mut Program, cx: &Context) -> usize {
         let mut n = 0;
         for i in insns(p) {
+            let at = i.at;
             for s in i.pre.iter_mut().chain(&mut i.body) {
                 if let Stmt::Let(_, ty, e) = s {
                     if let Expr::Load(Val::Const(a, _)) = e {
                         let aligned = *a & !(ty.bytes() as u64 - 1);
-                        if let Some(v) = cx.image.read_const(aligned, *ty) {
+                        if let Some(v) = cx.image.read_const_from(at, aligned, *ty) {
                             *e = Expr::Copy(Val::Const(v, *ty));
                             n += 1;
                         }
@@ -90,6 +91,7 @@ fn map_stmt(s: &mut Stmt, f: &mut impl FnMut(Val) -> Val) {
         Stmt::Let(_, _, e) => map_expr(e, f),
         Stmt::SetReg(_, v) => *v = f(*v),
         Stmt::Store { addr, val } => (*addr, *val) = (f(*addr), f(*val)),
+        Stmt::Spend(n) => *n = f(*n),
         Stmt::Intrinsic(_, v) => v.iter_mut().for_each(|a| *a = f(*a)),
     }
 }
@@ -155,7 +157,7 @@ impl CallVeneers {
         let harmless = |s: &Stmt| match s {
             // `bx lr` alone is an empty function, not a veneer.
             Stmt::Let(_, _, Expr::Reg(r)) => Some(*r) != link,
-            Stmt::Let(_, ty, Expr::Load(Val::Const(a, _))) => image.read_const(*a, *ty).is_some(),
+            Stmt::Let(_, ty, Expr::Load(Val::Const(a, _))) => image.read_const_from(f.at, *a, *ty).is_some(),
             Stmt::Let(_, _, e) => !e.has_effect(),
             Stmt::SetReg(..) => true,
             _ => false,
@@ -241,7 +243,7 @@ impl Constants {
                         _ => regs.remove(r),
                     };
                 }
-                Stmt::Store { .. } => {}
+                Stmt::Store { .. } | Stmt::Spend(_) => {}
                 Stmt::Intrinsic(..) => regs.clear(),
             }
             true
@@ -257,7 +259,7 @@ impl Transform for Constants {
     fn describe(&self) -> &'static str {
         "propagate constants through registers and make fixed branches direct"
     }
-    fn run(&self, p: &mut Program, _: &Context) -> usize {
+    fn run(&self, p: &mut Program, cx: &Context) -> usize {
         let mut n = 0;
         for b in p.functions.values_mut().flat_map(|f| f.blocks.values_mut()) {
             let mut regs = Known::new();
@@ -281,7 +283,9 @@ impl Transform for Constants {
                     Val::Tmp(t, _) => tmps.get(&t).copied().unwrap_or(v),
                     v => v,
                 });
-                let fixed = |t: &Val, m: &Val| Some(CodeAddr::new(t.as_const()?, m.as_const()? as u8));
+                let at = i.at;
+                let fixed =
+                    |t: &Val, m: &Val| Some(CodeAddr::new(cx.image.resolve(at, t.as_const()?)?, m.as_const()? as u8));
                 let direct = match &i.flow {
                     Flow::Indirect { target, mode, .. } => fixed(target, mode).map(Flow::Jump),
                     Flow::IndirectCall { target, mode, ret } => {

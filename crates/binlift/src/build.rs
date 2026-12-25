@@ -69,13 +69,11 @@ pub fn build(dir: &Path, output: &Path, opt_level: &str) -> Result<()> {
     let mut c = if cfg!(windows) {
         let mut c = Command::new("powershell");
         c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(dir.join("build.ps1"));
-        c.arg("-Output").arg(output).args(["-Opt", opt_level]);
         c
     } else {
-        let mut c = Command::new(dir.join("build.sh"));
-        c.arg(output).arg(opt_level);
-        c
+        Command::new(dir.join("build.sh"))
     };
+    c.arg("-o").arg(output).arg(format!("-O{opt_level}"));
     let out = c.output().context("cannot run the build script")?;
     if !out.status.success() {
         bail!("build failed:\n{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));

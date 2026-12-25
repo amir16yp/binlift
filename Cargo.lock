@@ -59,6 +59,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
+name = "atari-runtime"
+version = "0.1.0"
+dependencies = [
+ "lift-atari",
+ "lift-runtime",
+ "mos6502-machine",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -69,15 +78,21 @@ name = "binlift"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "atari-runtime",
  "clap",
  "gba-runtime",
+ "lift-6502",
  "lift-analysis",
  "lift-arm7tdmi",
+ "lift-atari",
  "lift-core",
  "lift-formats",
  "lift-gba",
  "lift-llvm",
+ "lift-nes",
  "lift-runtime",
+ "mos6502-machine",
+ "nes-runtime",
  "serde",
  "serde_json",
 ]
@@ -396,9 +411,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "lift-6502"
+version = "0.1.0"
+dependencies = [
+ "lift-core",
+]
+
+[[package]]
 name = "lift-analysis"
 version = "0.1.0"
 dependencies = [
+ "lift-6502",
  "lift-arm7tdmi",
  "lift-core",
 ]
@@ -415,6 +438,14 @@ name = "lift-arm7tdmi"
 version = "0.1.0"
 dependencies = [
  "lift-arm",
+ "lift-core",
+]
+
+[[package]]
+name = "lift-atari"
+version = "0.1.0"
+dependencies = [
+ "lift-6502",
  "lift-core",
 ]
 
@@ -444,10 +475,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "lift-nes"
+version = "0.1.0"
+dependencies = [
+ "lift-6502",
+ "lift-core",
+]
+
+[[package]]
 name = "lift-runtime"
 version = "0.1.0"
 dependencies = [
  "minifb",
+ "serde_json",
 ]
 
 [[package]]
@@ -498,6 +538,34 @@ dependencies = [
  "web-sys",
  "winapi",
  "x11-dl",
+]
+
+[[package]]
+name = "mos6502-machine"
+version = "0.1.0"
+dependencies = [
+ "lift-6502",
+ "lift-core",
+ "lift-runtime",
+]
+
+[[package]]
+name = "mos6502-runtime"
+version = "0.1.0"
+dependencies = [
+ "atari-runtime",
+ "lift-runtime",
+ "mos6502-machine",
+ "nes-runtime",
+]
+
+[[package]]
+name = "nes-runtime"
+version = "0.1.0"
+dependencies = [
+ "lift-nes",
+ "lift-runtime",
+ "mos6502-machine",
 ]
 
 [[package]]

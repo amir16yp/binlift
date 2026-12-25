@@ -28,6 +28,7 @@ fn image(bytes: Vec<u8>, mode: u8) -> Image {
         title: String::new(),
         segments: vec![Segment { name: "rom".into(), addr: BASE as u64, bytes, executable: true, read_only: true }],
         volatile: vec![],
+        banking: None,
         entry: CodeAddr::new(BASE as u64, mode),
         functions: vec![],
     }

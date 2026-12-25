@@ -2,6 +2,7 @@
 
 use crate::machine::Gba;
 use crate::ppu::Picture;
+use crate::sound::{self, Sound};
 use crate::{HEIGHT, WIDTH};
 use lift_runtime::{Button, Frame, Input};
 
@@ -9,7 +10,6 @@ const DISPSTAT: u32 = 0x004;
 const VCOUNT: u32 = 0x006;
 const BG2X: u32 = 0x028;
 const BG3Y_H: u32 = 0x03e;
-const FIFO: std::ops::Range<u32> = 0x0a0..0x0a8;
 const DMA0: u32 = 0x0b0;
 const TIMER0: u32 = 0x100;
 const SIOCNT: u32 = 0x128;
@@ -95,6 +95,8 @@ enum DmaStart {
     Now,
     VBlank,
     HBlank,
+    /// A sound channel, by its FIFO's address, needs samples.
+    Fifo(u32),
 }
 
 pub struct Io {
@@ -102,6 +104,7 @@ pub struct Io {
     pub regs: [u16; 0x200],
     timers: [Timer; 4],
     dma: [Dma; 4],
+    sound: Sound,
     line_cycle: u32,
     /// Cycles granted to the CPU at the last reschedule.
     slice: i32,
@@ -114,6 +117,7 @@ impl Io {
             regs: [0; 0x200],
             timers: Default::default(),
             dma: Default::default(),
+            sound: Sound::new(),
             line_cycle: 0,
             slice: 0,
             keys: 0x3ff,
@@ -123,7 +127,6 @@ impl Io {
         io.regs[0x26 / 2] = 0x100;
         io.regs[0x30 / 2] = 0x100;
         io.regs[0x36 / 2] = 0x100;
-        io.regs[0x88 / 2] = 0x200;
         io.regs[0x300 / 2] = 1;
         io
     }
@@ -203,6 +206,7 @@ impl Gba {
         while cycles > 0 {
             let n = cycles.min(self.io.next_event());
             cycles -= n;
+            self.io.sound.advance(n as u64);
             self.advance_timers(n);
             self.io.line_cycle += n;
             if self.io.line_cycle == HBLANK_AT {
@@ -233,6 +237,16 @@ impl Gba {
             carry = t.count(ticks);
             if carry > 0 && t.control & 0x40 != 0 {
                 self.io.raise(IRQ_TIMER0 << i);
+            }
+            if i < 2 {
+                // More than one at a time only happens if the timer runs
+                // faster than any sound.
+                for _ in 0..carry.min(32) {
+                    let hungry = self.io.sound.timer(i);
+                    for n in (0..2).filter(|n| hungry >> n & 1 != 0) {
+                        self.start_dma(DmaStart::Fifo(0x0400_0000 + sound::FIFO + 4 * n));
+                    }
+                }
             }
         }
     }
@@ -283,6 +297,9 @@ impl Gba {
             Some(input) => self.io.set_input(input),
             None => self.stop = true,
         }
+        self.samples.clear();
+        self.io.sound.take(&mut self.samples);
+        self.host.play(&self.samples);
     }
 
     fn start_dma(&mut self, when: DmaStart) {
@@ -292,7 +309,9 @@ impl Gba {
                 0 => DmaStart::Now,
                 1 => DmaStart::VBlank,
                 2 => DmaStart::HBlank,
-                // Sound FIFO and video capture.
+                // The two channels in the middle feed the sound unit. For the
+                // last one this means video capture.
+                _ if ch == 1 || ch == 2 => DmaStart::Fifo(self.io.dma[ch].dst & !3),
                 _ => continue,
             };
             if c & 0x8000 != 0 && start == when {
@@ -303,6 +322,9 @@ impl Gba {
 
     fn run_dma(&mut self, ch: usize, control: u16) {
         let base = DMA0 + 12 * ch as u32;
+        if control >> 12 & 3 == 3 {
+            return self.run_fifo_dma(ch, control);
+        }
         let max = if ch == 3 { 0x1_0000 } else { 0x4000 };
         let count = match self.io.get(base + 8) as u32 & (max - 1) {
             0 => max,
@@ -339,13 +361,36 @@ impl Gba {
         }
     }
 
+    /// Four words, whatever the registers say about size and destination.
+    fn run_fifo_dma(&mut self, ch: usize, control: u16) {
+        let Dma { mut src, dst } = self.io.dma[ch];
+        for _ in 0..4 {
+            let v = self.load32(src);
+            for b in v.to_le_bytes() {
+                self.io.sound.write(dst & 0xfc, b);
+            }
+            src = match control >> 7 & 3 {
+                1 => src.wrapping_sub(4),
+                2 => src,
+                _ => src.wrapping_add(4),
+            };
+        }
+        self.io.dma[ch].src = src;
+        if control & 0x200 == 0 {
+            self.io.set(DMA0 + 12 * ch as u32 + 10, control & !0x8000);
+        }
+        if control & 0x4000 != 0 {
+            self.io.raise(IRQ_DMA0 << ch);
+        }
+    }
+
     pub(crate) fn io_read(&mut self, a: u32) -> u16 {
         let r = a & 0xff_ffff;
         if r >= 0x400 {
             return if a == DEBUG_ENABLE && self.debug_on { 0x1dea } else { 0 };
         }
         match r {
-            DISPSTAT | VCOUNT | IF | 0x100..=0x10e => {
+            DISPSTAT | VCOUNT | IF | 0x084 | 0x100..=0x10e => {
                 self.sync();
                 self.reschedule();
             }
@@ -354,8 +399,11 @@ impl Gba {
         match r {
             0x100..=0x10e if r & 2 == 0 => self.io.timers[(r as usize - 0x100) / 4].counter,
             KEYINPUT => self.io.keys,
+            _ if sound::REGISTERS.contains(&r) => {
+                u16::from_le_bytes([self.io.sound.read(r), self.io.sound.read(r + 1)])
+            }
             // Write-only registers.
-            0x010..=0x046 | 0x04c | 0x054 | 0x0a0..=0x0a6 => 0,
+            0x010..=0x046 | 0x04c | 0x054 => 0,
             0x0b0..=0x0de if (r - DMA0) % 12 != 10 => 0,
             _ => self.io.get(r),
         }
@@ -376,6 +424,13 @@ impl Gba {
         if r >= 0x400 {
             return;
         }
+        if sound::REGISTERS.contains(&r) {
+            // Writing half of a register must not start a note in the other.
+            self.sync();
+            self.io.sound.write(r, v);
+            self.reschedule();
+            return;
+        }
         let shift = 8 * (r & 1);
         let old = match r & !1 {
             // Writing ones acknowledges; leave the other byte alone.
@@ -392,8 +447,8 @@ impl Gba {
             return self.debug_write(a, v);
         }
         match r {
-            // Everything up to the sound registers only affects drawing.
-            0x000 | 0x008..=0x026 | 0x040..=0x0ae if !FIFO.contains(&r) => return self.io.set(r, v),
+            // These only affect drawing.
+            0x000 | 0x008..=0x026 | 0x040..=0x05e => return self.io.set(r, v),
             BG2X..=BG3Y_H => {
                 self.io.set(r, v);
                 if matches!(r, 0x028..=0x02e | 0x038..=0x03e) {
@@ -451,8 +506,12 @@ impl Gba {
                     self.io.raise(IRQ_SERIAL);
                 }
             }
-            _ if !FIFO.contains(&r) => self.io.set(r, v),
-            _ => {}
+            _ if sound::REGISTERS.contains(&r) => {
+                let [low, high] = v.to_le_bytes();
+                self.io.sound.write(r, low);
+                self.io.sound.write(r + 1, high);
+            }
+            _ => self.io.set(r, v),
         }
         self.reschedule();
     }

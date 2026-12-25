@@ -17,3 +17,5 @@ pub use transform::{Transform, TRANSFORMS};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_6502;

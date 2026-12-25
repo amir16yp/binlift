@@ -1,0 +1,13 @@
+[package]
+name = "atari-runtime"
+description = "The Atari 2600, 5200 and 7800 around the CPU"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lift-atari.workspace = true
+lift-runtime.workspace = true
+mos6502-machine.workspace = true
+
+[lints]
+workspace = true

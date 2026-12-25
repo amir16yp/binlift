@@ -57,6 +57,7 @@ impl BinaryFormat for GbaRom {
                 read_only: true,
             }],
             volatile: vec![],
+            banking: None,
             entry: CodeAddr::new(ROM, 0),
             functions: vec![],
         };

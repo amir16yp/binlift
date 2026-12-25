@@ -1,0 +1,13 @@
+[package]
+name = "nes-runtime"
+description = "The NES around the CPU: PPU, mappers, interrupts, controllers"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lift-nes.workspace = true
+lift-runtime.workspace = true
+mos6502-machine.workspace = true
+
+[lints]
+workspace = true

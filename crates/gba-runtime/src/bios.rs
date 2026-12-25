@@ -115,7 +115,8 @@ pub fn call(g: &mut Gba, n: u8) {
             let semitones = 180.0 - r1 as f64 - r2 as f64 / 256.0;
             g.cpu.r[0] = (base / 2f64.powf(semitones / 12.0)) as u32;
         }
-        // Sound driver and bias calls have nothing to act on without sound.
+        // The bias does not matter here. Few games use the sound driver in the
+        // BIOS; most bring their own copy, which needs no help.
         0x19..=0x1e | 0x28..=0x2a => {}
         // MultiBoot: report failure, as with no console attached.
         0x25 => g.cpu.r[0] = 1,
@@ -168,6 +169,9 @@ fn ram_reset(g: &mut Gba, flags: u32) {
             g.io_write16(0x0400_0000 + a, 0x100);
         }
     }
+    // Whatever the flags, the screen is left blank. Games rely on it to write
+    // to video registers at once instead of waiting for the next frame.
+    g.io_write16(0x0400_0000, 0x80);
 }
 
 fn div(g: &mut Gba, n: i32, d: i32) {

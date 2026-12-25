@@ -5,14 +5,20 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+atari-runtime.workspace = true
 gba-runtime.workspace = true
 lift-analysis.workspace = true
+lift-6502.workspace = true
 lift-arm7tdmi.workspace = true
+lift-atari.workspace = true
 lift-core.workspace = true
 lift-formats.workspace = true
 lift-gba.workspace = true
 lift-llvm.workspace = true
+lift-nes.workspace = true
 lift-runtime.workspace = true
+mos6502-machine.workspace = true
+nes-runtime.workspace = true
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }

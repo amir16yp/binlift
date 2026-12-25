@@ -1,5 +1,6 @@
 //! Extension points.
 
+use crate::banking::Switch;
 use crate::image::{Image, Isa};
 use crate::ir::{CodeAddr, Lifted, RegId, Ty};
 use std::ops::Range;
@@ -39,21 +40,44 @@ pub struct StateLayout {
     pub budget_offset: u32,
     /// 32-bit host call depth, used to bound native stack use.
     pub depth_offset: u32,
+    /// Let the platform take over before every block instead of only at loops
+    /// and calls, so interrupts are never late by more than a few instructions.
+    pub tick_every_block: bool,
 }
 
 /// Source of instruction bytes: an [`Image`] when lifting, live memory when
 /// interpreting.
 pub trait CodeSource {
+    fn fetch8(&self, addr: u64) -> Option<u8> {
+        self.fetch16(addr).map(|v| v as u8)
+    }
     fn fetch16(&self, addr: u64) -> Option<u16>;
     fn fetch32(&self, addr: u64) -> Option<u32>;
+    /// See [`Image::resolve`]. Live memory has no need for banks: whoever
+    /// interprets from it looks up the bank before each instruction.
+    fn resolve(&self, _from: CodeAddr, addr: u64) -> Option<u64> {
+        Some(addr)
+    }
+    fn switch(&self) -> Option<Switch> {
+        None
+    }
 }
 
 impl CodeSource for Image {
+    fn fetch8(&self, addr: u64) -> Option<u8> {
+        self.is_executable(addr).then(|| self.read(addr, Ty::I8)).flatten().map(|v| v as u8)
+    }
     fn fetch16(&self, addr: u64) -> Option<u16> {
         self.is_executable(addr).then(|| self.read(addr, Ty::I16)).flatten().map(|v| v as u16)
     }
     fn fetch32(&self, addr: u64) -> Option<u32> {
         self.is_executable(addr).then(|| self.read(addr, Ty::I32)).flatten().map(|v| v as u32)
+    }
+    fn resolve(&self, from: CodeAddr, addr: u64) -> Option<u64> {
+        Image::resolve(self, from, addr)
+    }
+    fn switch(&self) -> Option<Switch> {
+        self.banking.as_ref()?.switch
     }
 }
 
@@ -64,11 +88,19 @@ pub trait Architecture: Sync {
     fn layout(&self) -> StateLayout;
     /// Register that receives return addresses, if any.
     fn link_register(&self) -> Option<RegId>;
+    /// Register that points to return addresses, if calls push them.
+    fn stack_register(&self) -> Option<RegId> {
+        None
+    }
     /// Lift one instruction. `None` only if the bytes cannot be fetched;
     /// undefined encodings lift to a trap.
     fn lift(&self, code: &dyn CodeSource, at: CodeAddr) -> Option<Lifted>;
     fn disassemble(&self, code: &dyn CodeSource, at: CodeAddr) -> String;
     fn is_undefined(&self, insn: &Lifted) -> bool;
+    /// Valid, but so rare that a guessed address holding it is probably data.
+    fn is_unlikely(&self, _code: &dyn CodeSource, _at: CodeAddr) -> bool {
+        false
+    }
     /// Interpret a data word as a code pointer.
     fn code_pointer(&self, value: u64) -> CodeAddr;
     /// Cheap test for a compiler-generated function prologue.

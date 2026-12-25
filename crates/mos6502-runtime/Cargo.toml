@@ -1,0 +1,18 @@
+[package]
+name = "mos6502-runtime"
+description = "Library that recompiled 6502 programs are linked with"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+# Not an rlib: it exports the same symbols as the other runtimes.
+crate-type = ["staticlib"]
+
+[dependencies]
+atari-runtime.workspace = true
+lift-runtime.workspace = true
+mos6502-machine.workspace = true
+nes-runtime.workspace = true
+
+[lints]
+workspace = true
