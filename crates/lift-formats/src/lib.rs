@@ -1,11 +1,13 @@
 //! Platform-independent executable containers.
 //!
-//! ELF32 can be loaded. PE, Mach-O, NDS and WebAssembly are identified along
+//! ELF and PE can be loaded. Mach-O, NDS and WebAssembly are identified along
 //! with their instruction set, but have no loader yet.
 
 mod elf;
+pub mod pe;
 
 pub use elf::Elf;
+pub use pe::PeFile;
 
 use lift_core::{BinaryFormat, Detection, Image, Isa};
 
@@ -15,6 +17,9 @@ pub(crate) fn u16le(b: &[u8], o: usize) -> Option<u16> {
 pub(crate) fn u32le(b: &[u8], o: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(o..o.checked_add(4)?)?.try_into().ok()?))
 }
+pub(crate) fn u64le(b: &[u8], o: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(b.get(o..o.checked_add(8)?)?.try_into().ok()?))
+}
 
 /// A container that is recognised but not loadable.
 pub struct Sniffer {
@@ -22,8 +27,7 @@ pub struct Sniffer {
     probe: fn(&[u8]) -> Option<Isa>,
 }
 
-pub static SNIFFERS: [Sniffer; 4] = [
-    Sniffer { format: "PE", probe: probe_pe },
+pub static SNIFFERS: [Sniffer; 3] = [
     Sniffer { format: "Mach-O", probe: probe_macho },
     Sniffer { format: "Nintendo DS ROM", probe: probe_nds },
     Sniffer { format: "WebAssembly", probe: |b| b.starts_with(b"\0asm").then_some(Isa::Wasm) },
@@ -37,20 +41,6 @@ impl BinaryFormat for Sniffer {
     fn load(&self, _: &[u8]) -> Result<Image, String> {
         Err(format!("{} files are recognised, but there is no loader for them yet", self.format))
     }
-}
-
-fn probe_pe(b: &[u8]) -> Option<Isa> {
-    let pe = u32le(b, 0x3c)? as usize;
-    if !b.starts_with(b"MZ") || b.get(pe..pe.checked_add(4)?)? != b"PE\0\0" {
-        return None;
-    }
-    Some(match u16le(b, pe + 4)? {
-        0x14c => Isa::X86,
-        0x8664 => Isa::X86_64,
-        0x1c0 | 0x1c2 | 0x1c4 => Isa::Arm,
-        0xaa64 => Isa::Aarch64,
-        m => Isa::Unknown(m as u32),
-    })
 }
 
 fn probe_macho(b: &[u8]) -> Option<Isa> {
@@ -84,17 +74,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sniffs_pe_and_rejects_noise() {
+    fn rejects_noise() {
         let mut pe = vec![0u8; 0x100];
         pe[..2].copy_from_slice(b"MZ");
-        pe[0x3c] = 0x80;
-        pe[0x80..0x86].copy_from_slice(b"PE\0\0\x64\x86");
-        assert_eq!(probe_pe(&pe), Some(Isa::X86_64));
         pe[0x3c..0x40].fill(0xff);
-        for s in &SNIFFERS {
-            assert!(s.detect(&pe).is_none(), "{}", s.format);
-            assert!(s.detect(&[]).is_none());
-            assert!(s.detect(&vec![0; 0x400]).is_none());
+        for b in [&pe[..], &[], &[0; 0x400]] {
+            assert!(PeFile.detect(b).is_none());
+            for s in &SNIFFERS {
+                assert!(s.detect(b).is_none(), "{}", s.format);
+            }
         }
     }
 }

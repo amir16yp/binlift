@@ -1,8 +1,13 @@
-//! The pipeline: detect, load, discover, optionally transform, emit, build.
+//! The pipeline: detect, load, observe if necessary, discover, optionally transform, emit, build.
 
 pub mod build;
+pub mod disc;
+mod facts;
 mod interpret;
+mod nasm;
+mod observe;
 pub mod output;
+pub mod rebuild;
 pub mod registry;
 
 pub use interpret::interpret;
@@ -10,7 +15,7 @@ pub use interpret::interpret;
 use anyhow::{bail, Context as _, Result};
 use lift_analysis::transform::Context;
 use lift_analysis::{discover, Options, Transform, TRANSFORMS};
-use lift_core::{Architecture, Asset, Image, Platform, Program};
+use lift_core::{Architecture, Asset, Image, Platform, PlatformId, Program};
 use std::ops::Range;
 
 /// Everything known about a lifted executable.
@@ -21,6 +26,8 @@ pub struct Lifted {
     pub program: Program,
     /// Name and number of rewritten sites of each transform that ran.
     pub applied: Vec<(&'static str, usize)>,
+    /// What transforms found, by transform.
+    pub reports: Vec<(&'static str, String)>,
     /// Parts of the image not identified as code or its tables.
     pub data: Vec<Range<u64>>,
     pub assets: Vec<Asset>,
@@ -29,7 +36,7 @@ pub struct Lifted {
 /// Parse a transform list: `all`, or names separated by commas.
 pub fn select_transforms(spec: &str) -> Result<Vec<&'static dyn Transform>> {
     if spec == "all" {
-        return Ok(TRANSFORMS.to_vec());
+        return Ok(TRANSFORMS.iter().copied().filter(|t| !t.experimental()).collect());
     }
     let mut out = Vec::new();
     for name in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -43,18 +50,41 @@ pub fn select_transforms(spec: &str) -> Result<Vec<&'static dyn Transform>> {
 }
 
 pub fn lift(bytes: &[u8], options: &Options, transforms: &[&'static dyn Transform]) -> Result<Lifted> {
-    let image = registry::load(bytes)?;
+    lift_with(bytes, options, transforms, None)
+}
+
+/// [lift], naming the PDB of a Windows program whose own record of it is
+/// out of date.
+pub fn lift_with(
+    bytes: &[u8],
+    options: &Options,
+    transforms: &[&'static dyn Transform],
+    pdb: Option<&std::path::Path>,
+) -> Result<Lifted> {
+    let mut image = registry::load(bytes)?;
     let Some(arch) = registry::architecture(image.isa) else {
         bail!("no instruction set crate for {} yet", image.isa);
     };
     let platform = registry::platform(image.platform);
-    let mut program = discover(arch, platform, &image, options);
+    let mut options = options.clone();
+    if image.platform == PlatformId::Lynx {
+        options.entries.extend(observe::add_code(&mut image, arch, platform, &options)?);
+    }
+    let mut program = discover(arch, platform, &image, &options);
     let data = data_ranges(&image, &program);
     let assets = platform.extract_assets(&image, &data);
 
-    let cx = Context { arch, image: &image };
+    // Only the pointer analysis uses these, and gathering them takes a while.
+    let facts = transforms
+        .iter()
+        .any(|t| t.name() == "find-pointers")
+        .then(|| facts::gather(bytes, pdb))
+        .flatten()
+        .unwrap_or_default();
+    let cx = Context { arch, image: &image, facts: &facts };
     let applied = transforms.iter().map(|t| (t.name(), t.run(&mut program, &cx))).collect();
-    Ok(Lifted { image, arch, platform, program, applied, data, assets })
+    let reports = transforms.iter().filter_map(|t| Some((t.name(), t.report(&program, &cx)?))).collect();
+    Ok(Lifted { image, arch, platform, program, applied, reports, data, assets })
 }
 
 fn data_ranges(image: &Image, p: &Program) -> Vec<Range<u64>> {

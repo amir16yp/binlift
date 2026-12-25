@@ -1,4 +1,4 @@
-//! The opcode matrix.
+//! The opcode matrices.
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -18,13 +18,28 @@ pub enum Mode {
     /// `(zp),Y`
     Izy,
     Rel,
+    /// `(zp)`
+    Izp,
+    /// `JMP (abs,X)`
+    Iax,
+    /// A zero page address and a branch target.
+    Zpr,
+    /// An immediate byte, then an address.
+    ImmZp,
+    ImmZpx,
+    ImmAbs,
+    ImmAbx,
+    /// Source, destination and length of a block.
+    Blk,
 }
 
 impl Mode {
     pub const fn operand_bytes(self) -> u32 {
         match self {
             Mode::Imp | Mode::Acc => 0,
-            Mode::Abs | Mode::Abx | Mode::Aby | Mode::Ind => 2,
+            Mode::Abs | Mode::Abx | Mode::Aby | Mode::Ind | Mode::Iax | Mode::Zpr | Mode::ImmZp | Mode::ImmZpx => 2,
+            Mode::ImmAbs | Mode::ImmAbx => 3,
+            Mode::Blk => 6,
             _ => 1,
         }
     }
@@ -36,30 +51,93 @@ pub enum Op {
     Adc, And, Asl, Bcc, Bcs, Beq, Bit, Bmi, Bne, Bpl, Brk, Bvc, Bvs, Clc, Cld, Cli, Clv, Cmp, Cpx, Cpy,
     Dec, Dex, Dey, Eor, Inc, Inx, Iny, Jmp, Jsr, Lda, Ldx, Ldy, Lsr, Nop, Ora, Pha, Php, Pla, Plp, Rol,
     Ror, Rti, Rts, Sbc, Sec, Sed, Sei, Sta, Stx, Sty, Tax, Tay, Tsx, Txa, Txs, Tya,
+    // 65C02.
+    Bra, Phx, Phy, Plx, Ply, Stz, Trb, Tsb,
+    // HuC6280. `Swap` is its SAX, which has nothing to do with the NMOS one.
+    Bbr, Bbs, Bsr, Cla, Clx, Cly, Csh, Csl, Rmb, Say, Set, Smb, St0, St1, St2, Swap, Sxy,
+    Tai, Tam, Tdd, Tia, Tii, Tin, Tma, Tst,
     // Undocumented.
     Alr, Anc, Arr, Dcp, Isc, Jam, Las, Lax, Lxa, Rla, Rra, Sax, Sbx, Sha, Shs, Shx, Shy, Slo, Sre, Xaa,
 }
 
 impl Op {
     pub fn name(self) -> String {
-        format!("{self:?}").to_lowercase()
+        match self {
+            Op::Swap => "sax".into(),
+            _ => format!("{self:?}").to_lowercase(),
+        }
     }
     pub fn is_documented(self) -> bool {
         (self as u8) < Op::Alr as u8
     }
 }
 
-pub fn is_official(opcode: u8) -> bool {
-    match TABLE[opcode as usize].0 {
-        Op::Nop => opcode == 0xea,
-        Op::Sbc => opcode != 0xeb,
-        op => op.is_documented(),
+/// Operation and addressing mode of every opcode.
+pub type Table = [(Op, Mode); 256];
+
+const fn patch(mut t: Table, changes: &[(u8, Op, Mode)]) -> Table {
+    let mut n = 0;
+    while n < changes.len() {
+        t[changes[n].0 as usize] = (changes[n].1, changes[n].2);
+        n += 1;
     }
+    t
 }
 
-/// Operation and addressing mode of every opcode.
+/// The 65SC02: what is not defined does nothing.
+pub static CMOS: Table = SC02;
+
 #[rustfmt::skip]
-pub static TABLE: [(Op, Mode); 256] = {
+const SC02: Table = {
+    use Mode::*;
+    use Op::*;
+    let mut t = NMOS;
+    let mut n = 3;
+    while n < 256 {
+        t[n] = (Nop, Imp);
+        n += 4;
+    }
+    patch(t, &[
+        (0x02,Nop,Imm),(0x22,Nop,Imm),(0x42,Nop,Imm),(0x62,Nop,Imm),
+        (0x04,Tsb,Zp ),(0x0c,Tsb,Abs),(0x14,Trb,Zp ),(0x1c,Trb,Abs),
+        (0x12,Ora,Izp),(0x32,And,Izp),(0x52,Eor,Izp),(0x72,Adc,Izp),
+        (0x92,Sta,Izp),(0xb2,Lda,Izp),(0xd2,Cmp,Izp),(0xf2,Sbc,Izp),
+        (0x1a,Inc,Acc),(0x3a,Dec,Acc),(0x34,Bit,Zpx),(0x3c,Bit,Abx),(0x89,Bit,Imm),
+        (0x5a,Phy,Imp),(0x7a,Ply,Imp),(0xda,Phx,Imp),(0xfa,Plx,Imp),
+        (0x64,Stz,Zp ),(0x74,Stz,Zpx),(0x9c,Stz,Abs),(0x9e,Stz,Abx),
+        (0x7c,Jmp,Iax),(0x80,Bra,Rel),
+        (0x5c,Nop,Abs),(0xdc,Nop,Abs),(0xfc,Nop,Abs),
+    ])
+};
+
+#[rustfmt::skip]
+pub static HUC6280: Table = {
+    use Mode::*;
+    use Op::*;
+    let mut t = patch(SC02, &[
+        (0x02,Sxy,Imp),(0x22,Swap,Imp),(0x42,Say,Imp),(0x62,Cla,Imp),(0x82,Clx,Imp),(0xc2,Cly,Imp),
+        (0xe2,Nop,Imp),(0x5c,Nop,Imp),(0xdc,Nop,Imp),(0xfc,Nop,Imp),
+        (0x03,St0,Imm),(0x13,St1,Imm),(0x23,St2,Imm),(0x43,Tma,Imm),(0x53,Tam,Imm),
+        (0x44,Bsr,Rel),(0x54,Csl,Imp),(0xd4,Csh,Imp),(0xf4,Set,Imp),
+        (0x73,Tii,Blk),(0xc3,Tdd,Blk),(0xd3,Tin,Blk),(0xe3,Tia,Blk),(0xf3,Tai,Blk),
+        (0x83,Tst,ImmZp),(0x93,Tst,ImmAbs),(0xa3,Tst,ImmZpx),(0xb3,Tst,ImmAbx),
+    ]);
+    let mut n = 0;
+    while n < 8 {
+        t[n << 4 | 0x07] = (Rmb, Zp);
+        t[n << 4 | 0x87] = (Smb, Zp);
+        t[n << 4 | 0x0f] = (Bbr, Zpr);
+        t[n << 4 | 0x8f] = (Bbs, Zpr);
+        n += 1;
+    }
+    t
+};
+
+/// The NMOS 6502 with its undocumented instructions.
+pub static TABLE: Table = NMOS;
+
+#[rustfmt::skip]
+const NMOS: Table = {
     use Mode::*;
     use Op::*;
     [

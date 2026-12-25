@@ -8,11 +8,18 @@
 
 use binlift::build::build;
 use binlift::{interpret, lift, output, select_transforms};
-use lift_6502::asm::assemble;
+use lift_6502::asm::{assemble, assemble_for};
+use lift_6502::{HUC6280, WDC65SC02};
 use lift_analysis::Options;
 use lift_runtime::Config;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+macro_rules! guest_for {
+    ($cpu:expr, $name:literal) => {
+        assemble_for($cpu, include_str!(concat!("guest/6502/", $name))).unwrap().1
+    };
+}
 
 macro_rules! guest {
     ($name:literal) => {
@@ -77,6 +84,8 @@ struct Guest {
     dir: PathBuf,
     /// Recompiled without and with all transforms.
     programs: Vec<PathBuf>,
+    /// How many instructions may be interpreted.
+    interpreted: u64,
 }
 
 impl Guest {
@@ -98,7 +107,7 @@ impl Guest {
             build(&out, &exe, "1").unwrap();
             programs.push(exe);
         }
-        Guest { rom, dir, programs }
+        Guest { rom, dir, programs, interpreted: 0 }
     }
 
     /// The sound of a run, which must be the same however the program is run.
@@ -138,7 +147,9 @@ impl Guest {
                 Command::new(program).args(&args).args(["--verbose", "--screenshot"]).arg(&shot).output().unwrap();
             let log = String::from_utf8_lossy(&out.stderr).into_owned();
             assert!(out.status.success() && !log.contains("stopped"), "{log}");
-            assert!(log.contains(&format!("{frames} frames, 0 instructions interpreted")), "all code was found: {log}");
+            let line = log.lines().find_map(|l| l.strip_prefix(&format!("{frames} frames, "))).expect(&log);
+            let count: u64 = line.split_once(' ').unwrap().0.parse().unwrap();
+            assert!(count <= self.interpreted, "all code was found: {log}");
             let p = Picture::read(&shot);
             if let Some(n) = (0..p.bytes.len()).find(|&n| p.bytes[n] != expected.bytes[n]) {
                 panic!("{program:?} differs at {},{}", n / 3 % p.width, n / 3 / p.width);
@@ -262,4 +273,92 @@ fn atari7800_display_lists() {
     assert_ne!(g.play(10, &["2:b@3"]).at(80, top), red, "player 2");
     assert_eq!(g.play(10, &["2:a@3"]).at(80, top), red);
     assert!(matches!(g.listen(), [490 | 491, 490 | 491]), "{:?}", g.listen());
+}
+
+#[test]
+fn pc_engine_banks_sprites_and_interrupts() {
+    let banks =
+        [guest_for!(&HUC6280, "pce_bank0.s"), guest_for!(&HUC6280, "pce_bank1.s"), guest_for!(&HUC6280, "pce_bank2.s")];
+    let mut rom: Vec<u8> = vec![];
+    for mut b in banks {
+        b.resize(0x2000, 0xff);
+        rom.extend(b);
+    }
+    let g = Guest::new("pc_engine", "PC Engine HuCard", rom);
+    let p = g.play(20, &[]);
+    // Dots and lines are two pixels each.
+    let (white, red) = (0xffffff, 0xff0000);
+    for (n, want) in [0x77, 0x33, 0xa5].into_iter().enumerate() {
+        let got = (0..8).fold(0, |v, b| v << 1 | (p.at(128 + n * 128 + b * 16 + 8, 40) == white) as u32);
+        assert_eq!(got, want, "result {n}");
+    }
+    assert_eq!((p.runs(100, red), p.runs(131, red)), (vec![(200, 32)], vec![(200, 32)]));
+    assert_eq!((p.runs(99, red), p.runs(132, red)), (vec![], vec![]), "16 lines from 50 on");
+    assert_eq!((p.runs(199, white), p.runs(200, white)), (vec![(80, 16)], vec![(72, 16)]), "scrolled from line 100");
+    assert_eq!((p.at(0, 447), p.at(0, 448)), (0, 0x00ff00), "the border below 224 lines");
+    assert_eq!(g.play(4, &[]).at(0, 448), 0, "less than 100 timer interrupts");
+    assert_eq!(g.play(20, &["a@5"]).runs(100, red), [(280, 32)]);
+    assert_eq!(g.play(20, &["2:a@5"]).runs(100, red), [(360, 32)], "player 2");
+    assert!(matches!(g.listen(), [440 | 441, 440 | 441]), "{:?}", g.listen());
+}
+#[test]
+fn lynx_sprites_and_arithmetic() {
+    let code = guest_for!(&WDC65SC02, "lynx.s");
+    let mut rom = vec![0x80, 0x08, 0x04, 0x00];
+    rom.extend((code.len() as u16 + 10).to_be_bytes());
+    rom.extend(b"BS93");
+    rom.extend(code);
+    let g = Guest::new("lynx", "Atari Lynx ROM", rom);
+    let p = g.play(20, &[]);
+    let (white, red, blue, green) = (0xffffff, 0xff0000, 0x0000ff, 0x00ff00);
+    for (n, want) in [0xeb, 0x8e, 0xa5].into_iter().enumerate() {
+        let got = (0..8).fold(0, |v, b| v << 1 | (p.at(n * 32 + b * 2, 10) == white) as u32);
+        assert_eq!(got, want, "result {n}");
+    }
+    assert_eq!((p.runs(44, red), p.runs(59, red)), (vec![(40, 16)], vec![(40, 16)]));
+    assert_eq!((p.runs(43, red), p.runs(60, red)), (vec![], vec![]), "16 lines from 44 on");
+    assert_eq!(p.runs(50, blue), [(84, 8)]);
+    assert_eq!(p.runs(90, green), [(0, 160)], "after 100 timer interrupts");
+    assert_eq!(g.play(4, &[]).at(0, 90), 0, "less than 100");
+    let hit = g.play(20, &["right@5"]);
+    assert_eq!(hit.runs(50, red), [(80, 16)], "in front of the other sprite");
+    assert_eq!((hit.at(0, 50), hit.runs(50, blue)), (0, vec![]));
+    assert!(matches!(g.listen(), [440 | 441, 440 | 441]), "{:?}", g.listen());
+}
+
+/// The encrypted part of the loader of programs made with cc65, by Karri
+/// Kaksonen. It loads the second part, which is ours.
+#[rustfmt::skip]
+const LYNX_LOADER: [u8; 52] = [
+    0xff, 0x81, 0xca, 0x33, 0xbe, 0x80, 0xa2, 0xc4, 0x6d, 0x98, 0xfe, 0x8d, 0xbc, 0x66, 0xc0, 0x7a,
+    0x09, 0x50, 0x23, 0x28, 0x18, 0xc8, 0x06, 0x70, 0x58, 0x4f, 0x1b, 0xe1, 0xc7, 0x90, 0x08, 0xcd,
+    0x1a, 0x6e, 0x5a, 0x45, 0x32, 0xd7, 0x6d, 0xc6, 0x8a, 0xe5, 0xd8, 0x5c, 0xa0, 0xe8, 0x4f, 0x7a,
+    0x5f, 0x73, 0x8d, 0x22,
+];
+
+#[test]
+fn lynx_cartridge_with_overlays() {
+    let mut rom = b"LYNX\x00\x04\x00\x00\x01\x00Overlays".to_vec();
+    rom.resize(64, 0);
+    let mut page = LYNX_LOADER.to_vec();
+    page.extend(guest_for!(&WDC65SC02, "lynx_loader.s"));
+    page.resize(1024, 0xff);
+    rom.extend(page);
+    for code in [
+        guest_for!(&WDC65SC02, "lynx_main.s"),
+        guest_for!(&WDC65SC02, "lynx_one.s"),
+        guest_for!(&WDC65SC02, "lynx_two.s"),
+    ] {
+        assert_eq!(code.len(), 1024);
+        rom.extend(code);
+    }
+    let mut g = Guest::new("lynx_cart", "Atari Lynx ROM", rom);
+    // The instructions that change: one in the loader, for each byte, and one in
+    // the program, for each frame. Then two of the firmware.
+    g.interpreted = 1024 + 19 + 2;
+    let p = g.play(20, &[]);
+    for (n, want) in [0x33, 0xa5].into_iter().enumerate() {
+        let got = (0..8).fold(0, |v, b| v << 1 | (p.at(n * 32 + b * 2, 10) == 0xffffff) as u32);
+        assert_eq!(got, want, "result {n}");
+    }
 }

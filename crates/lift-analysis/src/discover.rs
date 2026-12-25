@@ -12,11 +12,14 @@ pub struct Options {
     pub entries: Vec<CodeAddr>,
     /// Treat data words that point at function prologues as entry points.
     pub scan_pointers: bool,
+    /// For programs that load their code while they run: the number of pictures
+    /// to watch them for.
+    pub observe: u64,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { entries: vec![], scan_pointers: true }
+        Options { entries: vec![], scan_pointers: true, observe: 1200 }
     }
 }
 
@@ -80,6 +83,11 @@ impl Walker<'_> {
                     break;
                 }
                 w.unlikely |= !doubt && self.arch.is_unlikely(self.image, at);
+                if let Some(a) = self.arch.address_taken(self.image, at) {
+                    if self.image.is_executable(a) {
+                        w.maybe.insert(CodeAddr::new(a, at.mode));
+                    }
+                }
                 self.other_banks(&mut w, &i);
                 self.resolve_indirect(&mut w, &mut i);
                 self.inline_switch_helper(&mut w, &mut i);
@@ -120,7 +128,7 @@ impl Walker<'_> {
     /// With a single window a program can only switch banks under its own feet,
     /// and continues at the same address in another one.
     fn switches_itself(&self) -> bool {
-        self.image.banking.as_ref().is_some_and(|b| b.windows.len() == 1)
+        self.image.banking.as_ref().is_some_and(|b| b.windows.len() == 1 && b.switch.is_some())
     }
 
     /// Transfers to a fixed CPU address where any of several banks may be.
@@ -275,7 +283,7 @@ fn build(at: CodeAddr, name: String, w: Walk) -> Function {
 /// They are entered by hardware only, so no call leads to them.
 fn installed_handlers(p: &Program, arch: &dyn Architecture, vectors: &[u64], image: &Image) -> Vec<CodeAddr> {
     let mut p = p.clone();
-    let cx = Context { arch, image };
+    let cx = Context { arch, image, facts: &Default::default() };
     LiteralPools.run(&mut p, &cx);
     Constants.run(&mut p, &cx);
     let insns = p.functions.values().flat_map(|f| f.blocks.values()).flat_map(|b| &b.insns);

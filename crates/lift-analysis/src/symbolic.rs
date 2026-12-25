@@ -62,6 +62,8 @@ const MAX_UNBOUNDED: usize = 256;
 /// Jump tables stay within the function; allow for very large ones.
 const MAX_DISTANCE: u64 = 0x1_0000;
 
+type Read = fn(&Image, CodeAddr, u64, Ty) -> Option<u64>;
+
 pub struct Path<'a> {
     arch: &'a dyn Architecture,
     image: &'a Image,
@@ -185,24 +187,21 @@ impl<'a> Path<'a> {
                 if let (Ty::I8, Some(&v)) = (ty, self.bytes.get(&a)) {
                     return v;
                 }
-                // A load based on a read-only address may be a table lookup.
-                // Any other is an opaque input, such as a spilled variable.
-                let in_table = |c| {
-                    let a = self.image.resolve(self.from, c);
-                    a.and_then(|a| self.image.segment(a)).is_some_and(|s| s.read_only)
-                };
+                // A load based on the address of a table may be a lookup. Any
+                // other is an opaque input, such as a spilled variable.
+                let in_table = |c| self.image.may_be_table(self.from, c);
                 if self.cone(a).iter().any(|&i| self.constant(i).is_some_and(in_table)) {
                     Node::Load(a, ty)
                 } else {
                     Node::Leaf(ty)
                 }
             }
-            Expr::Intrinsic(..) => Node::Leaf(ty),
+            Expr::Intrinsic(..) | Expr::Pure(..) => Node::Leaf(ty),
         };
         // Fold as we go so constant addresses stay visible.
         let inputs = node.inputs();
         let foldable = !matches!(node, Node::Leaf(_)) && inputs.iter().all(|&i| self.constant(i).is_some());
-        let node = match foldable.then(|| self.eval_node(node, |i| self.constant(i))) {
+        let node = match foldable.then(|| self.eval_node(node, |i| self.constant(i), Image::read_const_from)) {
             Some(Some(c)) => Node::Const(c),
             Some(None) => Node::Leaf(ty),
             None => node,
@@ -211,7 +210,7 @@ impl<'a> Path<'a> {
         self.same(id)
     }
 
-    fn eval_node(&self, node: Node, v: impl Fn(Id) -> Option<u64>) -> Option<u64> {
+    fn eval_node(&self, node: Node, v: impl Fn(Id) -> Option<u64>, read: Read) -> Option<u64> {
         Some(match node {
             Node::Const(c) => c,
             Node::Leaf(_) => return None,
@@ -220,9 +219,8 @@ impl<'a> Path<'a> {
             Node::Select(c, a, b) => v(if v(c)? != 0 { a } else { b })?,
             Node::Cast(op, from, to, a) => op.eval(from, to, v(a)?),
             Node::Load(a, ty) => {
-                // Same alignment rule as the bus.
-                let a = v(a)? & !(ty.bytes() as u64 - 1);
-                self.image.read_const_from(self.from, a, ty)?
+                let a = self.arch.bus_address(v(a)?, ty);
+                read(self.image, self.from, a, ty)?
             }
         })
     }
@@ -302,12 +300,23 @@ impl<'a> Path<'a> {
             });
         }
 
-        let cone: BTreeSet<Id> = self.cone(target).union(&self.cone(mode)).copied().collect();
+        let mut cone: BTreeSet<Id> = self.cone(target).union(&self.cone(mode)).copied().collect();
         let is_leaf = |i: &&Id| matches!(self.nodes[**i], Node::Leaf(_));
         let mut leaves = cone.iter().filter(is_leaf);
-        let (Some(&leaf), None) = (leaves.next(), leaves.next()) else { return None };
+        // The unknown to try values for.
+        let (leaf, leaf_ty, checked) = match (leaves.next(), leaves.next()) {
+            (Some(&leaf), None) => {
+                let Node::Leaf(ty) = self.nodes[leaf] else { unreachable!() };
+                (leaf, ty, false)
+            }
+            (Some(_), Some(_)) => {
+                let (at, ty, below) = self.checked_value(&[target, mode])?;
+                cone = below;
+                (at, ty, true)
+            }
+            _ => return None,
+        };
         let loads: Vec<Id> = cone.iter().copied().filter(|&i| matches!(self.nodes[i], Node::Load(..))).collect();
-        let Node::Leaf(leaf_ty) = self.nodes[leaf] else { unreachable!() };
 
         let window = MAX_INDEX.min(leaf_ty.mask().saturating_add(1));
         let mut values: Vec<Option<u64>> = vec![None; self.nodes.len()];
@@ -315,7 +324,8 @@ impl<'a> Path<'a> {
         let mut bounded = true;
         for x in 0..window {
             for n in 0..self.nodes.len() {
-                values[n] = if n == leaf { Some(x) } else { self.eval_node(self.nodes[n], |i| values[i]) };
+                let value = || self.eval_node(self.nodes[n], |i| values[i], Image::read_table_from);
+                values[n] = if n == leaf { Some(x) } else { value() };
             }
             let excluded = self.conds.iter().any(|&(c, want)| values[c].is_some_and(|v| (v != 0) != want));
             if excluded {
@@ -378,9 +388,53 @@ impl<'a> Path<'a> {
                 None => break,
             }
         }
+        // A value standing in for several unknowns is only trusted if its
+        // check really bounds it.
+        if checked && !bounded {
+            return None;
+        }
         out.table = program::merge(out.table);
         // One lone entry of an unbounded "table" is no evidence at all.
         (out.targets.len() + out.elsewhere.len() >= if bounded { 1 } else { 2 }).then_some(out)
+    }
+
+    /// A value that the path compares with a constant and that is all `roots`
+    /// depend on, such as a length adjusted for alignment before its bounds
+    /// check. Returns it, its type, and what the roots then consist of.
+    fn checked_value(&self, roots: &[Id]) -> Option<(Id, Ty, BTreeSet<Id>)> {
+        let mut checked: Vec<(Id, Ty)> = self
+            .conds
+            .iter()
+            .flat_map(|&(c, _)| self.cone(c))
+            .filter_map(|i| match self.nodes[i] {
+                Node::Cmp(_, ty, a, b) if self.constant(b).is_some() && self.constant(a).is_none() => Some((a, ty)),
+                _ => None,
+            })
+            .collect();
+        // Constant offsets are collected, so the check and the jump may hold
+        // different offsets from a common value.
+        for (value, ty) in checked.clone() {
+            if let Node::Bin(BinOp::Add, _, base, c) = self.nodes[value] {
+                if self.constant(c).is_some() {
+                    checked.push((base, ty));
+                }
+            }
+        }
+        // The latest one is the closest to the jump.
+        checked.sort_by_key(|c| std::cmp::Reverse(c.0));
+        checked.into_iter().find_map(|(value, ty)| {
+            let mut below = BTreeSet::new();
+            let mut work = roots.to_vec();
+            while let Some(i) = work.pop() {
+                if below.insert(i) && i != value {
+                    if matches!(self.nodes[i], Node::Leaf(_)) {
+                        return None;
+                    }
+                    work.extend(self.nodes[i].inputs());
+                }
+            }
+            below.contains(&value).then_some((value, ty, below))
+        })
     }
 
     /// The code at a computed address: `Ok` if there is only one possibility,

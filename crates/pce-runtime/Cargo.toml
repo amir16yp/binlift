@@ -1,0 +1,13 @@
+[package]
+name = "pce-runtime"
+description = "The PC Engine around the CPU: video, sound, timer, controllers"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lift-pce.workspace = true
+lift-runtime.workspace = true
+mos6502-machine.workspace = true
+
+[lints]
+workspace = true

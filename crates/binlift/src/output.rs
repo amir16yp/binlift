@@ -12,7 +12,7 @@
 //! build.*             recompiles everything; needs only clang
 //! ```
 
-use crate::{build, registry, Lifted};
+use crate::{build, rebuild, registry, Lifted};
 use anyhow::{Context, Result};
 use lift_llvm::DataPiece;
 use serde::{Deserialize, Serialize};
@@ -87,6 +87,9 @@ pub fn write(l: &Lifted, dir: &Path, runtime: Option<&Path>) -> Result<Manifest>
         }
     }
     fs::create_dir_all(&code).with_context(|| format!("cannot create {}", code.display()))?;
+    for (name, text) in &l.reports {
+        fs::write(dir.join(format!("{name}.txt")), text)?;
+    }
     fs::create_dir_all(data.join("decoded")).with_context(|| format!("cannot create {}", data.display()))?;
 
     let mut m = Manifest {
@@ -98,7 +101,9 @@ pub fn write(l: &Lifted, dir: &Path, runtime: Option<&Path>) -> Result<Manifest>
         pieces: vec![],
         assets: vec![],
     };
-    for (r, kind) in pieces(l) {
+    // A Windows program keeps its data in its own patched executable.
+    let windows = l.image.format == "PE";
+    for (r, kind) in pieces(l).into_iter().filter(|_| !windows) {
         let file = format!("data/{:08x}_{kind}.bin", r.start);
         let bytes = l.image.bytes(r.start, (r.end - r.start) as usize).context("piece outside the image")?;
         fs::write(dir.join(&file), bytes)?;
@@ -124,21 +129,26 @@ pub fn write(l: &Lifted, dir: &Path, runtime: Option<&Path>) -> Result<Manifest>
         });
     }
     fs::write(data.join("strings.txt"), strings)?;
-    let modules = l.llvm();
+    let mut modules = l.llvm();
+    if windows {
+        rebuild::adapt(&l.image, &mut modules);
+    }
     fs::write(dir.join("main.ll"), &modules[0])?;
     for (n, text) in modules[1..].iter().enumerate() {
         fs::write(code.join(format!("{n:03}.ll")), text)?;
     }
     fs::write(dir.join("manifest.json"), serde_json::to_string_pretty(&m)?)?;
     let piece = |p: &Piece| DataPiece { file: p.file.clone(), addr: p.addr, len: p.size };
-    fs::write(dir.join("data.c"), lift_llvm::data(&m.pieces.iter().map(piece).collect::<Vec<_>>()))?;
+    if !windows {
+        fs::write(dir.join("data.c"), lift_llvm::data(&m.pieces.iter().map(piece).collect::<Vec<_>>()))?;
+    }
     if let Some(name) = &m.runtime {
         build::install(dir, name, &program_name(&m.title), runtime)?;
     }
     Ok(m)
 }
 
-fn program_name(title: &str) -> String {
+pub fn program_name(title: &str) -> String {
     let clean = |c: char| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' };
     let name: String = title.chars().map(clean).collect();
     if name.is_empty() {

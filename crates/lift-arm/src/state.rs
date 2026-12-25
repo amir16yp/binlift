@@ -225,6 +225,7 @@ pub static REGISTERS: [RegDesc; 21] = [
 pub const LAYOUT: StateLayout = StateLayout {
     pc: RegId(15),
     mode: Some(T),
+    mode_shift: 0,
     budget_offset: offset_of!(ArmState, budget) as u32,
     depth_offset: offset_of!(ArmState, depth) as u32,
     tick_every_block: false,

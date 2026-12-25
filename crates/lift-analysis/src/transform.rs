@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 pub struct Context<'a> {
     pub arch: &'a dyn Architecture,
     pub image: &'a Image,
+    /// What the file says beyond its code, where that was gathered.
+    pub facts: &'a crate::pointers::Facts,
 }
 
 pub trait Transform: Sync {
@@ -17,9 +19,18 @@ pub trait Transform: Sync {
     fn describe(&self) -> &'static str;
     /// Rewrite the program and return how many sites changed.
     fn run(&self, p: &mut Program, cx: &Context) -> usize;
+    /// Experimental ones run only when asked for by name.
+    fn experimental(&self) -> bool {
+        false
+    }
+    /// Findings to write out beside the lifted program.
+    fn report(&self, _: &Program, _: &Context) -> Option<String> {
+        None
+    }
 }
 
-pub static TRANSFORMS: [&dyn Transform; 4] = [&LiteralPools, &CallVeneers, &Constants, &DeadCode];
+pub static TRANSFORMS: [&dyn Transform; 5] =
+    [&LiteralPools, &CallVeneers, &Constants, &DeadCode, &crate::pointers::FindPointers];
 
 fn insns(p: &mut Program) -> impl Iterator<Item = &mut Lifted> {
     p.functions.values_mut().flat_map(|f| f.blocks.values_mut()).flat_map(|b| &mut b.insns)
@@ -42,8 +53,8 @@ impl Transform for LiteralPools {
             for s in i.pre.iter_mut().chain(&mut i.body) {
                 if let Stmt::Let(_, ty, e) = s {
                     if let Expr::Load(Val::Const(a, _)) = e {
-                        let aligned = *a & !(ty.bytes() as u64 - 1);
-                        if let Some(v) = cx.image.read_const_from(at, aligned, *ty) {
+                        let a = cx.arch.bus_address(*a, *ty);
+                        if let Some(v) = cx.image.read_const_from(at, a, *ty) {
                             *e = Expr::Copy(Val::Const(v, *ty));
                             n += 1;
                         }
@@ -81,7 +92,7 @@ fn map_expr(e: &mut Expr, f: &mut impl FnMut(Val) -> Val) {
         Expr::Copy(a) | Expr::Cast(_, a) | Expr::Load(a) => *a = f(*a),
         Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) => (*a, *b) = (f(*a), f(*b)),
         Expr::Select(a, b, c) => (*a, *b, *c) = (f(*a), f(*b), f(*c)),
-        Expr::Intrinsic(_, v) => v.iter_mut().for_each(|a| *a = f(*a)),
+        Expr::Intrinsic(_, v) | Expr::Pure(_, v) => v.iter_mut().for_each(|a| *a = f(*a)),
     }
 }
 

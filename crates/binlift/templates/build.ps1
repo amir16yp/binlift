@@ -9,7 +9,7 @@
 $ErrorActionPreference = "Stop"
 $output = "$PSScriptRoot\@NAME@.exe"
 $jobs = [Math]::Max(1, [int]($env:NUMBER_OF_PROCESSORS / 2))
-$flags = @("-O2")
+$flags = @("-O2"@FIXED@)
 for ($i = 0; $i -lt $args.Count; $i++) {
     # Case matters: -O is an optimisation flag.
     if ($args[$i] -cin "-o", "-j") {
@@ -33,7 +33,7 @@ New-Item -ItemType Directory -Force $obj | Out-Null
 $rsp = "$obj\flags.rsp"
 [IO.File]::WriteAllText($rsp, $text)
 
-$sources = @(Get-Item -LiteralPath "$root\main.ll", "$root\data.c") + @(Get-ChildItem -LiteralPath "$root\code" -Filter *.ll)
+$sources = @(Get-Item -LiteralPath "$root\main.ll"@DATA@) + @(Get-ChildItem -LiteralPath "$root\code" -Filter *.ll)
 $objects = @()
 $script:running = @()
 $script:failed = $false
@@ -63,6 +63,6 @@ if ($script:failed) { Write-Host "compilation failed"; exit 1 }
 # A response file avoids the command line length limit.
 $list = "$obj\link.rsp"
 [IO.File]::WriteAllLines($list, [string[]]@($objects + $runtime | ForEach-Object { Quote ($_ -replace '\\', '/') }))
-& $clang "@$rsp" -Wno-unused-command-line-argument "@$list" -o $output @LIBS@
+@LINK@
 if ($LASTEXITCODE -ne 0) { Write-Host "linking failed"; exit 1 }
 Write-Host "built $output"

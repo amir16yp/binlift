@@ -39,7 +39,7 @@ impl Builder {
             (_, Some(x), Some(y)) => return Val::Const(op.eval(ty, x, y), ty),
             (BinOp::And, _, Some(0)) => return b,
             (BinOp::And, _, Some(m)) if m == ty.mask() => return a,
-            (BinOp::Mul | BinOp::And, ..) => {}
+            (BinOp::Mul | BinOp::And | BinOp::UDiv | BinOp::URem | BinOp::SDiv | BinOp::SRem, ..) => {}
             (_, _, Some(0)) => return a,
             (BinOp::Add | BinOp::Or | BinOp::Xor, Some(0), _) => return b,
             _ => {}
@@ -119,5 +119,9 @@ impl Builder {
     }
     pub fn intrinsic_val(&mut self, name: &'static str, args: Vec<Val>, ty: Ty) -> Val {
         self.emit(ty, Expr::Intrinsic(name, args))
+    }
+    /// See [`Expr::Pure`].
+    pub fn pure(&mut self, name: &'static str, args: Vec<Val>, ty: Ty) -> Val {
+        self.emit(ty, Expr::Pure(name, args))
     }
 }

@@ -1,0 +1,20 @@
+[package]
+name = "lift-x86"
+description = "x86 and x86-64, from the 8086 to the Pentium D"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+# The static library provides the helpers that lifted code calls.
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+lift-core.workspace = true
+
+[dev-dependencies]
+lift-analysis.workspace = true
+lift-formats.workspace = true
+lift-llvm.workspace = true
+
+[lints]
+workspace = true

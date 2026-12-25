@@ -1,8 +1,8 @@
 //! Instruction semantics.
 
-use crate::opcode::{Mode, Op, TABLE};
+use crate::opcode::{Mode, Op};
 use crate::state::*;
-use crate::{Mos6502, JAM, SYNC};
+use crate::{Family, Mos6502, BLOCK, JAM, PORTS, PORT_MAP, PORT_SPEED, PORT_VIDEO, SYNC};
 use lift_core::*;
 
 fn c8(v: u8) -> Val {
@@ -10,6 +10,9 @@ fn c8(v: u8) -> Val {
 }
 fn c16(v: u16) -> Val {
     Val::Const(v as u64, Ty::I16)
+}
+fn port(n: u16) -> Val {
+    Val::i32(PORTS + n as u32)
 }
 
 /// What an instruction does with its memory operand.
@@ -25,14 +28,72 @@ fn access(op: Op, mode: Mode) -> Access {
     use Op::*;
     match (op, mode) {
         (_, Mode::Imp | Mode::Acc | Mode::Imm | Mode::Rel | Mode::Ind) | (Jmp | Jsr, _) => Access::None,
-        (Sta | Stx | Sty | Sax | Sha | Shs | Shx | Shy, _) => Access::Write,
-        (Asl | Lsr | Rol | Ror | Inc | Dec | Slo | Rla | Sre | Rra | Dcp | Isc, _) => Access::Modify,
+        (Sta | Stx | Sty | Stz | Sax | Sha | Shs | Shx | Shy, _) => Access::Write,
+        (Asl | Lsr | Rol | Ror | Inc | Dec | Slo | Rla | Sre | Rra | Dcp | Isc | Trb | Tsb | Rmb | Smb, _) => {
+            Access::Modify
+        }
         _ => Access::Read,
     }
 }
 
-/// Cycles without page crossing penalties.
-fn cycles(op: Op, mode: Mode) -> u32 {
+/// Cycles without penalties for page crossing or decimal mode. Branches are
+/// not taken.
+fn cycles(cpu: &Mos6502, opcode: u8) -> u32 {
+    let (op, mode) = cpu.table[opcode as usize];
+    match cpu.family {
+        Family::Nmos => nmos_cycles(op, mode),
+        Family::Cmos => cmos_cycles(opcode, op, mode),
+        Family::Huc6280 => huc6280_cycles(op, mode),
+    }
+}
+
+fn cmos_cycles(opcode: u8, op: Op, mode: Mode) -> u32 {
+    use Op::*;
+    match (op, mode) {
+        (Nop, _) => match opcode {
+            0x44 => 3,
+            0x54 | 0xd4 | 0xf4 | 0xdc | 0xfc => 4,
+            0x5c => 8,
+            _ if opcode & 3 == 3 => 1,
+            _ => 2,
+        },
+        (Jmp, Mode::Ind | Mode::Iax) => 6,
+        (Asl | Lsr | Rol | Ror, Mode::Abx) => 6,
+        (Phx | Phy, _) => 3,
+        (Plx | Ply, _) => 4,
+        _ => nmos_cycles(op, mode),
+    }
+}
+
+fn huc6280_cycles(op: Op, mode: Mode) -> u32 {
+    use Op::*;
+    let base = match mode {
+        Mode::Zp | Mode::Zpx | Mode::Zpy => 4,
+        Mode::Abs | Mode::Abx | Mode::Aby => 5,
+        Mode::Izp | Mode::Izx | Mode::Izy => 7,
+        _ => 2,
+    };
+    match op {
+        Brk | Bsr => 8,
+        Jsr | Rts | Rti | Rmb | Smb => 7,
+        Jmp if mode == Mode::Abs => 4,
+        Jmp => 7,
+        Pha | Php | Phx | Phy | Swap | Say | Sxy | Csh | Csl => 3,
+        Pla | Plp | Plx | Ply | Tma => 4,
+        // Another one passes while the video chip is written to.
+        St0 | St1 | St2 => 4,
+        Tam => 5,
+        Bbr | Bbs => 6,
+        Tst if matches!(mode, Mode::ImmZp | Mode::ImmZpx) => 7,
+        Tst => 8,
+        // Each byte takes six more.
+        Tii | Tdd | Tin | Tia | Tai => 17,
+        _ if access(op, mode) == Access::Modify => base + 2,
+        _ => base,
+    }
+}
+
+fn nmos_cycles(op: Op, mode: Mode) -> u32 {
     use Op::*;
     match (op, mode) {
         (Brk, _) => return 7,
@@ -47,7 +108,7 @@ fn cycles(op: Op, mode: Mode) -> u32 {
         Mode::Zp => 3,
         Mode::Zpx | Mode::Zpy | Mode::Abs | Mode::Abx | Mode::Aby => 4,
         Mode::Izx => 6,
-        Mode::Izy => 5,
+        Mode::Izy | Mode::Izp => 5,
         _ => 2,
     };
     match access(op, mode) {
@@ -63,6 +124,9 @@ struct Lifter<'a> {
     cpu: &'a Mos6502,
     code: &'a dyn CodeSource,
     at: CodeAddr,
+    opcode: u8,
+    /// Set after `SET`: the address of the operand to use instead of A.
+    accumulator: Option<Val>,
 }
 
 /// The address of a memory operand.
@@ -75,8 +139,26 @@ struct Operand {
 }
 
 impl Lifter<'_> {
-    fn pc(&self) -> u16 {
-        self.at.addr as u16
+    fn accumulator(&mut self) -> Val {
+        match self.accumulator {
+            Some(a) => self.load(a),
+            None => self.r8(A),
+        }
+    }
+    fn set_accumulator(&mut self, v: Val) {
+        match self.accumulator {
+            Some(a) => self.b.store(a, v),
+            None => self.b.set(A, v),
+        }
+    }
+    /// An address in the zero page.
+    fn zero_page(&mut self, a: Val) -> Val {
+        let a = self.b.zext(a, Ty::I16);
+        self.b.or(a, c16(self.cpu.zero_page()))
+    }
+    /// The bit that is part of some opcodes, as a mask.
+    fn bit_mask(&self) -> u8 {
+        1 << (self.opcode >> 4 & 7)
     }
     fn r8(&mut self, r: RegId) -> Val {
         self.b.reg(r, Ty::I8)
@@ -110,7 +192,7 @@ impl Lifter<'_> {
     }
     fn stack(&mut self, s: Val) -> Val {
         let w = self.b.zext(s, Ty::I16);
-        self.b.or(w, c16(0x100))
+        self.b.or(w, c16(self.cpu.zero_page() | 0x100))
     }
 
     fn word(&mut self, lo: Val, hi: Val) -> Val {
@@ -123,7 +205,7 @@ impl Lifter<'_> {
     }
 
     fn pack_p(&mut self) -> Val {
-        let mut p = c8(0x30);
+        let mut p = c8(self.cpu.status_ones() | 0x10);
         for (r, bit) in [(N, 7), (V, 6), (D, 3), (Z, 1), (C, 0)] {
             let f = self.flag(r);
             let f = self.b.zext(f, Ty::I8);
@@ -162,10 +244,12 @@ impl Lifter<'_> {
         let zp = |l: &mut Self, r| {
             let i = l.r8(r);
             let a = l.b.add(c8(raw as u8), i);
-            Operand { addr: l.b.zext(a, Ty::I16), range: (0, 0xff), crossed: Val::i1(false) }
+            let base = l.cpu.zero_page();
+            Operand { addr: l.zero_page(a), range: (base, base + 0xff), crossed: Val::i1(false) }
         };
         match mode {
-            Mode::Zp | Mode::Abs => fixed(raw),
+            Mode::Zp => fixed(raw | self.cpu.zero_page()),
+            Mode::Abs => fixed(raw),
             Mode::Zpx => zp(self, X),
             Mode::Zpy => zp(self, Y),
             Mode::Abx => self.index(raw, X),
@@ -174,13 +258,17 @@ impl Lifter<'_> {
                 let x = self.r8(X);
                 let p = self.b.add(c8(raw as u8), x);
                 let q = self.b.add(p, c8(1));
-                let (p, q) = (self.b.zext(p, Ty::I16), self.b.zext(q, Ty::I16));
+                let (p, q) = (self.zero_page(p), self.zero_page(q));
                 let (lo, hi) = (self.load(p), self.load(q));
                 Operand { addr: self.word(lo, hi), range: (0, 0xffff), crossed: Val::i1(false) }
             }
-            Mode::Izy => {
-                let (lo, hi) = (self.load(c16(raw)), self.load(c16((raw + 1) & 0xff)));
+            Mode::Izp | Mode::Izy => {
+                let (p, q) = (self.zero_page(c8(raw as u8)), self.zero_page(c8((raw as u8).wrapping_add(1))));
+                let (lo, hi) = (self.load(p), self.load(q));
                 let base = self.word(lo, hi);
+                if mode == Mode::Izp {
+                    return Operand { addr: base, range: (0, 0xffff), crossed: Val::i1(false) };
+                }
                 let y = self.r8(Y);
                 let y = self.b.zext(y, Ty::I16);
                 let addr = self.b.add(base, y);
@@ -205,8 +293,18 @@ impl Lifter<'_> {
         self.b.set(V, v);
     }
 
+    /// In decimal mode, newer CPUs take another cycle to get N and Z right.
+    fn finish_decimal(&mut self, result: Val) {
+        if self.cpu.family != Family::Nmos {
+            self.set_nz(result);
+            let d = self.flag(D);
+            let extra = self.b.zext(d, Ty::I32);
+            self.b.spend(extra);
+        }
+    }
+
     fn adc(&mut self, m: Val) {
-        let (a, c) = (self.r8(A), self.flag(C));
+        let (a, c) = (self.accumulator(), self.flag(C));
         let (r, f) = self.b.add_with_carry(a, m, c);
         self.b.set(Z, f.zero);
         if !self.cpu.decimal {
@@ -241,21 +339,45 @@ impl Lifter<'_> {
         let carry = b.cmp(CmpOp::Ult, c16(0xff), sum);
         let dec = b.trunc(sum, Ty::I8);
         let d = b.reg(D, Ty::I1);
-        for (r, dec, bin) in [(A, dec, r), (N, n, f.negative), (V, v, f.overflow), (C, carry, f.carry)] {
+        for (r, dec, bin) in [(N, n, f.negative), (V, v, f.overflow), (C, carry, f.carry)] {
             let v = b.select(d, dec, bin);
             b.set(r, v);
         }
+        let r = b.select(d, dec, r);
+        self.set_accumulator(r);
+        self.finish_decimal(r);
     }
 
     fn sbc(&mut self, m: Val) {
         let (a, c) = (self.r8(A), self.flag(C));
         let inv = self.b.not(m);
-        let (r, f) = self.b.add_with_carry(a, inv, c);
+        let (mut r, f) = self.b.add_with_carry(a, inv, c);
         for (r, v) in [(N, f.negative), (Z, f.zero), (C, f.carry), (V, f.overflow)] {
             self.b.set(r, v);
         }
         if !self.cpu.decimal {
             self.b.set(A, r);
+            return;
+        }
+        if self.cpu.family != Family::Nmos {
+            let b = &mut self.b;
+            let (wa, wm, wc) = (b.zext(a, Ty::I16), b.zext(m, Ty::I16), b.zext(c, Ty::I16));
+            let less = b.sub(wc, c16(1));
+            let (la, lm) = (b.and(wa, c16(15)), b.and(wm, c16(15)));
+            let lo = b.sub(la, lm);
+            let lo = b.add(lo, less);
+            let all = b.sub(wa, wm);
+            let all = b.add(all, less);
+            for (part, by) in [(all, 0x60), (lo, 6)] {
+                let borrow = b.is_negative(part);
+                let by = b.select(borrow, c16(by), c16(0));
+                let by = b.trunc(by, Ty::I8);
+                let fixed = b.sub(r, by);
+                let d = b.reg(D, Ty::I1);
+                r = b.select(d, fixed, r);
+            }
+            b.set(A, r);
+            self.finish_decimal(r);
             return;
         }
         // All flags are those of the binary subtraction.
@@ -278,7 +400,7 @@ impl Lifter<'_> {
         let diff = b.select(borrow, fixed, diff);
         let dec = b.trunc(diff, Ty::I8);
         let d = b.reg(D, Ty::I1);
-        let r = b.select(d, dec, r);
+        r = b.select(d, dec, r);
         b.set(A, r);
     }
 
@@ -291,9 +413,22 @@ impl Lifter<'_> {
     }
 
     fn logic(&mut self, op: BinOp, m: Val) {
-        let a = self.r8(A);
+        let a = self.accumulator();
         let r = self.b.bin(op, a, m);
-        self.set_with_nz(A, r);
+        self.set_accumulator(r);
+        self.set_nz(r);
+    }
+
+    /// N, V and Z after testing the bits `mask` of `m`.
+    fn test_bits(&mut self, mask: Val, m: Val, only_zero: bool) {
+        let r = self.b.and(mask, m);
+        let z = self.b.is_zero(r);
+        self.b.set(Z, z);
+        if !only_zero {
+            let (n, v) = (self.b.bit(m, 7), self.b.bit(m, 6));
+            self.b.set(N, n);
+            self.set_v(v);
+        }
     }
 
     /// Shifts and rotates, setting N, Z and C.
@@ -344,6 +479,18 @@ impl Lifter<'_> {
                 self.sbc(r);
                 r
             }
+            Tsb | Trb => {
+                let a = self.r8(A);
+                self.test_bits(a, v, self.cpu.family == Family::Cmos);
+                if op == Tsb {
+                    self.b.or(v, a)
+                } else {
+                    let keep = self.b.not(a);
+                    self.b.and(v, keep)
+                }
+            }
+            Rmb => self.b.and(v, c8(!self.bit_mask())),
+            Smb => self.b.or(v, c8(self.bit_mask())),
             _ => unreachable!("{op:?} does not modify memory"),
         }
     }
@@ -355,6 +502,7 @@ impl Lifter<'_> {
             Sta => return self.r8(A),
             Stx => return self.r8(X),
             Sty => return self.r8(Y),
+            Stz => return c8(0),
             Shx => self.r8(X),
             Shy => self.r8(Y),
             _ => {
@@ -419,11 +567,8 @@ impl Lifter<'_> {
             }
             Bit => {
                 let a = self.r8(A);
-                let r = self.b.and(a, m);
-                let (n, v, z) = (self.b.bit(m, 7), self.b.bit(m, 6), self.b.is_zero(r));
-                self.b.set(N, n);
-                self.set_v(v);
-                self.b.set(Z, z);
+                let immediate = self.opcode == 0x89;
+                self.test_bits(a, m, immediate && self.cpu.family == Family::Cmos);
             }
             Anc => {
                 self.logic(BinOp::And, m);
@@ -490,23 +635,47 @@ impl Lifter<'_> {
                 let v = self.b.add(v, c8(if matches!(op, Inx | Iny) { 1 } else { 0xff }));
                 self.set_with_nz(r, v);
             }
-            Pha => {
-                let v = self.r8(A);
+            Pha | Phx | Phy => {
+                let v = self.r8(match op {
+                    Pha => A,
+                    Phx => X,
+                    _ => Y,
+                });
                 self.push(v);
             }
             Php => {
                 let p = self.pack_p();
                 self.push(p);
             }
-            Pla => {
+            Pla | Plx | Ply => {
                 let v = self.pull();
-                self.set_with_nz(A, v);
+                let r = match op {
+                    Pla => A,
+                    Plx => X,
+                    _ => Y,
+                };
+                self.set_with_nz(r, v);
             }
+            Cla => self.b.set(A, c8(0)),
+            Clx => self.b.set(X, c8(0)),
+            Cly => self.b.set(Y, c8(0)),
+            Swap | Say | Sxy => {
+                let (p, q) = match op {
+                    Swap => (A, X),
+                    Say => (A, Y),
+                    _ => (X, Y),
+                };
+                let (v, w) = (self.r8(p), self.r8(q));
+                self.b.set(p, w);
+                self.b.set(q, v);
+            }
+            Csh | Csl => self.b.store(port(PORT_SPEED), c8((op == Csh) as u8)),
             Plp => {
                 let p = self.pull();
                 self.unpack_p(p);
             }
-            Nop => {}
+            // Without an instruction that takes notice, SET has no effect.
+            Nop | Set => {}
             _ => unreachable!("{op:?} is not implied"),
         }
     }
@@ -526,49 +695,102 @@ fn branch(op: Op) -> Option<(RegId, bool)> {
     })
 }
 
-pub fn lift(cpu: &Mos6502, code: &dyn CodeSource, at: CodeAddr) -> Option<Lifted> {
-    let opcode = code.fetch8(at.addr)?;
-    let (op, mode) = TABLE[opcode as usize];
-    let raw = match mode.operand_bytes() {
-        0 => 0,
-        1 => code.fetch8(at.addr + 1)? as u16,
-        _ => u16::from_le_bytes([code.fetch8(at.addr + 1)?, code.fetch8(at.addr + 2)?]),
-    };
-    let size = 1 + mode.operand_bytes();
-    let next = at.offset(size as u64);
-    let mut l = Lifter { b: Builder::new(), cpu, code, at };
-    let total = Val::i32(cycles(op, mode));
+/// Whether the `SET` at `at` changes the meaning of what follows.
+pub fn uses_t(cpu: &Mos6502, code: &dyn CodeSource, at: CodeAddr) -> bool {
+    let next = code.fetch8(at.addr + 1).map(|o| cpu.table[o as usize].0);
+    matches!(next, Some(Op::Ora | Op::And | Op::Eor | Op::Adc))
+}
 
-    if let Some((flag, want)) = branch(op) {
-        l.b.spend(total);
-        let f = l.flag(flag);
+pub fn lift(cpu: &Mos6502, code: &dyn CodeSource, at: CodeAddr) -> Option<Lifted> {
+    let mut opcode = code.fetch8(at.addr)?;
+    let mut start = at.addr;
+    let mut total = cycles(cpu, opcode);
+    let set = cpu.table[opcode as usize].0 == Op::Set;
+    if set {
+        // Where the next instruction is in another bank, this cannot be told.
+        code.fetch8(start + 1)?;
+    }
+    let set = set && uses_t(cpu, code, at);
+    if set {
+        start += 1;
+        opcode = code.fetch8(start)?;
+        total += cycles(cpu, opcode) + 3;
+    }
+    let (op, mode) = cpu.table[opcode as usize];
+    let mut operand = [0; 6];
+    for n in 0..mode.operand_bytes() as usize {
+        operand[n] = code.fetch8(start + 1 + n as u64)?;
+    }
+    let word = |n: usize| u16::from_le_bytes([operand[n], operand[n + 1]]);
+    let raw = word(0);
+    let size = 1 + mode.operand_bytes() + set as u32;
+    let next = at.offset(size as u64);
+    let after = next.addr as u16;
+    let mut l = Lifter { b: Builder::new(), cpu, code, at, opcode, accumulator: None };
+    if set {
+        let x = l.r8(X);
+        l.accumulator = Some(l.zero_page(x));
+    }
+    // Branch targets are relative to the next instruction.
+    let to = after.wrapping_add(operand[mode.operand_bytes().saturating_sub(1) as usize] as i8 as u16);
+    let taken = Val::i32(match cpu.family {
+        Family::Huc6280 => 2,
+        _ if after >> 8 == to >> 8 => 1,
+        _ => 2,
+    });
+
+    l.b.spend(Val::i32(total));
+    let condition = match (branch(op), op) {
+        (Some((flag, want)), _) => Some((l.flag(flag), want)),
+        (_, Op::Bbr | Op::Bbs) => {
+            let a = l.zero_page(c8(operand[0]));
+            let v = l.load(a);
+            Some((l.b.bit(v, opcode as u32 >> 4 & 7), op == Op::Bbs))
+        }
+        _ => None,
+    };
+    if let Some((f, want)) = condition {
         let cond = if want { f } else { l.b.not(f) };
         let pre = l.b.take();
-        let from = l.pc().wrapping_add(2);
-        let to = from.wrapping_add(raw as i8 as u16);
-        l.b.spend(Val::i32(if from >> 8 == to >> 8 { 1 } else { 2 }));
+        l.b.spend(taken);
         let flow = l.jump(to);
         return Some(Lifted { at, size, pre, cond: Some(cond), body: l.b.take(), flow, tmps: l.b.tmps });
     }
 
-    l.b.spend(total);
     let mut pre = vec![];
     let mut cond = None;
     let mut flow = Flow::Next;
     match (op, mode) {
         (Op::Jam, _) => flow = Flow::Syscall { name: JAM, args: vec![Val::i32(opcode as u32)], next },
         (Op::Jmp, Mode::Abs) => flow = l.jump(raw),
-        (Op::Jmp, _) => {
-            // The pointer's high byte does not come from the next page.
-            let (lo, hi) = (l.load(c16(raw)), l.load(c16(raw & 0xff00 | raw.wrapping_add(1) & 0xff)));
+        (Op::Bra, _) => {
+            l.b.spend(taken);
+            flow = l.jump(to);
+        }
+        (Op::Jmp, Mode::Iax) => {
+            let x = l.r8(X);
+            let x = l.b.zext(x, Ty::I16);
+            let (p, q) = (l.b.add(c16(raw), x), l.b.add(c16(raw.wrapping_add(1)), x));
+            let (lo, hi) = (l.load(p), l.load(q));
             let to = l.word(lo, hi);
             flow = l.indirect(to);
         }
-        (Op::Jsr, _) => {
-            let ret = l.pc().wrapping_add(2);
+        (Op::Jmp, _) => {
+            // On the NMOS part, the pointer's high byte does not come from the
+            // next page.
+            let second = match cpu.family {
+                Family::Nmos => raw & 0xff00 | raw.wrapping_add(1) & 0xff,
+                _ => raw.wrapping_add(1),
+            };
+            let (lo, hi) = (l.load(c16(raw)), l.load(c16(second)));
+            let to = l.word(lo, hi);
+            flow = l.indirect(to);
+        }
+        (Op::Jsr | Op::Bsr, _) => {
+            let ret = after.wrapping_sub(1);
             l.push(c8((ret >> 8) as u8));
             l.push(c8(ret as u8));
-            flow = match l.jump(raw) {
+            flow = match l.jump(if op == Op::Bsr { to } else { raw }) {
                 Flow::Jump(target) => Flow::Call { target, ret: next },
                 Flow::Indirect { target, mode, .. } => Flow::IndirectCall { target, mode, ret: next },
                 _ => unreachable!(),
@@ -589,15 +811,52 @@ pub fn lift(cpu: &Mos6502, code: &dyn CodeSource, at: CodeAddr) -> Option<Lifted
         }
         (Op::Brk, _) => {
             // Skips a byte, which some programs use to identify the call.
-            let ret = l.pc().wrapping_add(2);
+            let ret = after.wrapping_add(1);
             l.push(c8((ret >> 8) as u8));
             l.push(c8(ret as u8));
             let p = l.pack_p();
             l.push(p);
             l.b.set(I, c8(1));
-            let (lo, hi) = (l.load(c16(0xfffe)), l.load(c16(0xffff)));
+            if cpu.interrupts_clear_decimal() {
+                l.b.set(D, Val::i1(false));
+            }
+            let vector = cpu.break_vector();
+            let (lo, hi) = (l.load(c16(vector)), l.load(c16(vector + 1)));
             let to = l.word(lo, hi);
             flow = l.indirect(to);
+        }
+        (Op::St0 | Op::St1 | Op::St2, _) => {
+            let n = match op {
+                Op::St0 => 0,
+                Op::St1 => 1,
+                _ => 2,
+            };
+            l.b.store(port(PORT_VIDEO + n), c8(operand[0]));
+        }
+        (Op::Tam, _) => {
+            let a = l.r8(A);
+            l.b.store(port(PORT_MAP + raw), a);
+            flow = Flow::Syscall { name: SYNC, args: vec![], next };
+        }
+        (Op::Tma, _) => {
+            let v = l.load(port(PORT_MAP + raw));
+            l.b.set(A, v);
+        }
+        (Op::Tst, _) => {
+            let (mode, raw) = match mode {
+                Mode::ImmZp => (Mode::Zp, operand[1] as u16),
+                Mode::ImmZpx => (Mode::Zpx, operand[1] as u16),
+                Mode::ImmAbs => (Mode::Abs, word(1)),
+                _ => (Mode::Abx, word(1)),
+            };
+            let o = l.operand(mode, raw);
+            let m = l.load(o.addr);
+            l.test_bits(c8(operand[0]), m, false);
+        }
+        (_, Mode::Blk) => {
+            let what = [opcode as u16, word(0), word(2), word(4)];
+            let what = what.iter().fold(0, |v, w| v << 16 | *w as u64);
+            flow = Flow::Syscall { name: BLOCK, args: vec![Val::Const(what, Ty::I64)], next };
         }
         (_, Mode::Imp) => l.implied(op),
         (_, Mode::Imm) => l.read(op, c8(raw as u8)),
@@ -609,7 +868,9 @@ pub fn lift(cpu: &Mos6502, code: &dyn CodeSource, at: CodeAddr) -> Option<Lifted
         _ => {
             let kind = access(op, mode);
             let o = l.operand(mode, raw);
-            if kind == Access::Read {
+            // The 65C02 shifts faster if it can.
+            let shifts = matches!(op, Op::Asl | Op::Lsr | Op::Rol | Op::Ror) && cpu.family == Family::Cmos;
+            if (kind == Access::Read || shifts) && cpu.family != Family::Huc6280 {
                 let extra = l.b.zext(o.crossed, Ty::I32);
                 l.b.spend(extra);
             }

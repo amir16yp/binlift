@@ -11,6 +11,7 @@ pub trait Host {
     fn set_reg(&mut self, r: RegId, v: u64);
     fn load(&mut self, addr: u64, ty: Ty) -> u64;
     fn store(&mut self, addr: u64, ty: Ty, v: u64);
+    /// Also evaluates [`Expr::Pure`].
     fn intrinsic(&mut self, name: &'static str, args: &[u64]) -> u64;
     /// See [`Stmt::Spend`].
     fn spend(&mut self, _cycles: u64) {}
@@ -56,7 +57,7 @@ impl Evaluator {
                         Expr::Select(c, a, b) => self.val(if self.val(*c) != 0 { *a } else { *b }),
                         Expr::Cast(op, a) => op.eval(a.ty(), *ty, self.val(*a)),
                         Expr::Load(a) => h.load(self.val(*a), *ty),
-                        Expr::Intrinsic(n, args) => {
+                        Expr::Intrinsic(n, args) | Expr::Pure(n, args) => {
                             let args: Vec<u64> = args.iter().map(|a| self.val(*a)).collect();
                             h.intrinsic(n, &args)
                         }

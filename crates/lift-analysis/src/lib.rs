@@ -17,5 +17,6 @@ pub use transform::{Transform, TRANSFORMS};
 
 #[cfg(test)]
 mod tests;
+pub mod pointers;
 #[cfg(test)]
 mod tests_6502;

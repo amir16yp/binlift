@@ -6,8 +6,8 @@
 //! though nothing is emulated in lock step.
 
 use lift_6502::state::State;
-use lift_6502::{JAM, SYNC};
-pub use lift_6502::{MOS6502, RP2A03};
+use lift_6502::{BLOCK, JAM, PORTS, SYNC};
+pub use lift_6502::{HUC6280, MOS6502, PORT_MAP, PORT_SPEED, PORT_VIDEO, RP2A03, WDC65SC02};
 use lift_core::eval::{Evaluator, Host as Guest, Next};
 use lift_core::{Architecture, CodeAddr, CodeSource, Lifted, RegId, Ty};
 use lift_runtime::abi::Program;
@@ -20,11 +20,21 @@ use std::rc::Rc;
 /// Pieces of the original image by address, as in [`Program::data`].
 pub type Data<'a> = [(u64, &'a [u8])];
 
-/// Everything on the other side of the CPU's pins. Times are in CPU cycles
-/// since power-on; an access happens at the end of the cycle `now`.
+/// Everything on the other side of the CPU's pins. Times are in clocks since
+/// power-on, which are CPU cycles unless [`Bus::clocks_per_cycle`] says
+/// otherwise; an access happens at the end of the cycle `now`.
 pub trait Bus {
     fn read(&mut self, a: u16, now: u64) -> u8;
     fn write(&mut self, a: u16, v: u8, now: u64);
+    /// Accesses to what is not in the address space; see [`lift_6502::PORTS`].
+    fn read_port(&mut self, _port: u16, _now: u64) -> u8 {
+        0
+    }
+    fn write_port(&mut self, _port: u16, _v: u8, _now: u64) {}
+    /// May only change when a port is written to.
+    fn clocks_per_cycle(&self) -> u32 {
+        1
+    }
     /// Memory that can hold code, without side effects.
     fn peek(&self, a: u16) -> Option<u8>;
     /// The image address of what is mapped at a CPU address.
@@ -33,12 +43,22 @@ pub trait Bus {
     fn sync(&mut self, now: u64);
     /// When [`Bus::sync`] must be called at the latest, given what is known now.
     fn next_event(&self) -> u64;
-    /// Cycles the CPU has been stopped for since the last call.
+    /// Clocks the CPU has been stopped for since the last call.
     fn take_stall(&mut self) -> u32;
     /// Whether an NMI has been requested since the last call.
     fn take_nmi(&mut self) -> bool;
     /// Level of the interrupt line.
     fn irq(&self) -> bool;
+    fn irq_vector(&self) -> u16 {
+        0xfffe
+    }
+    /// The CPU has been stopped until further notice. It is told by
+    /// [`Bus::sync`] turning this off again. Starts only with a write.
+    fn asleep(&self) -> bool {
+        false
+    }
+    /// The image addresses at which lifted code begins, before anything runs.
+    fn set_lifted(&mut self, _starts: &[u32]) {}
     /// A picture that was completed since the last call.
     fn take_frame(&mut self) -> Option<Frame<'_>>;
     /// Append the sound up to `now`, which is the time of the last sync.
@@ -48,6 +68,14 @@ pub trait Bus {
     fn save_data(&self) -> Option<&[u8]> {
         None
     }
+}
+
+/// Watches a program that is interpreted.
+pub trait Observer {
+    /// Before an instruction runs.
+    fn step(&mut self, bus: &dyn Bus, at: u16, insn: &Lifted);
+    /// After a picture was completed.
+    fn frame(&mut self, bus: &dyn Bus);
 }
 
 /// Builds a console with a cartridge and save data.
@@ -88,7 +116,7 @@ const STOPPED: u32 = 0xffff_fff0;
 
 struct Cached {
     at: u32,
-    bytes: [u8; 3],
+    bytes: [u8; 8],
     insn: Rc<Lifted>,
 }
 
@@ -100,6 +128,8 @@ pub struct Machine {
     pub bus: Box<dyn Bus>,
     /// The time at which the budget is used up.
     deadline: u64,
+    /// Clocks per cycle.
+    scale: u32,
     model: &'static lift_6502::Mos6502,
     host: Host,
     stop: bool,
@@ -112,6 +142,7 @@ pub struct Machine {
     /// Where execution left lifted code, and how many instructions were then
     /// interpreted before it returned.
     pub missed: HashMap<u32, u64>,
+    pub observer: Option<Box<dyn Observer>>,
 }
 
 struct Live<'a>(&'a dyn Bus);
@@ -135,10 +166,10 @@ impl Guest for Machine {
         self.cpu.set_reg(r, v)
     }
     fn load(&mut self, a: u64, _: Ty) -> u64 {
-        self.load(a as u16) as u64
+        self.load(a as u32) as u64
     }
     fn store(&mut self, a: u64, _: Ty, v: u64) {
-        self.store(a as u16, v as u8)
+        self.store(a as u32, v as u8)
     }
     fn intrinsic(&mut self, name: &'static str, _: &[u64]) -> u64 {
         unreachable!("unknown intrinsic {name}")
@@ -155,6 +186,7 @@ impl Machine {
             cpu: State { s: 0xfd, i: 1, pc: program.entry as u32, ..State::default() },
             bus: (console.insert)(&program.data, saved)?,
             deadline: 0,
+            scale: 1,
             model: console.cpu,
             host,
             stop: false,
@@ -164,13 +196,17 @@ impl Machine {
             sound: vec![],
             interpreted: 0,
             missed: HashMap::new(),
+            observer: None,
         });
+        m.scale = m.bus.clocks_per_cycle();
+        let starts: Vec<u32> = m.program.functions.iter().map(|f| f.key as u32).collect();
+        m.bus.set_lifted(&starts);
         m.reschedule();
         Ok(m)
     }
 
     fn now(&self) -> u64 {
-        self.deadline.wrapping_sub(self.cpu.budget as i64 as u64)
+        self.deadline.wrapping_sub((self.cpu.budget as i64 * self.scale as i64) as u64)
     }
 
     /// Choose the next time the hardware needs attention.
@@ -179,26 +215,66 @@ impl Machine {
         // While an interrupt is masked, look at the mask before every block.
         let event = if self.bus.irq() { now } else { self.bus.next_event().clamp(now, now + (1 << 20)) };
         // The budget is exhausted when it is negative, not when it is zero.
-        self.cpu.budget = (event - now) as i32 - 1;
-        self.deadline = event.wrapping_sub(1);
+        let cycles = (event - now).div_ceil(self.scale as u64) as i32 - 1;
+        self.cpu.budget = cycles;
+        self.deadline = now.wrapping_add((cycles as i64 * self.scale as i64) as u64);
     }
 
     fn after_access(&mut self) {
-        self.cpu.budget -= self.bus.take_stall() as i32;
+        self.deadline = self.deadline.wrapping_add(self.bus.take_stall() as u64);
         self.reschedule();
     }
 
-    pub fn load(&mut self, a: u16) -> u8 {
+    /// Addresses from [`PORTS`] on are ports.
+    pub fn load(&mut self, a: u32) -> u8 {
         let now = self.now();
-        let v = self.bus.read(a, now);
+        let v = if a < PORTS { self.bus.read(a as u16, now) } else { self.bus.read_port((a - PORTS) as u16, now) };
         self.after_access();
         v
     }
 
-    pub fn store(&mut self, a: u16, v: u8) {
+    pub fn store(&mut self, a: u32, v: u8) {
         let now = self.now();
-        self.bus.write(a, v, now);
+        if a < PORTS {
+            self.bus.write(a as u16, v, now);
+        } else {
+            self.bus.write_port((a - PORTS) as u16, v, now);
+            self.scale = self.bus.clocks_per_cycle();
+            // With another scale the budget stands for another time.
+            self.deadline = now.wrapping_add((self.cpu.budget as i64 * self.scale as i64) as u64);
+        }
         self.after_access();
+        while self.bus.asleep() && !self.stop {
+            let now = self.now();
+            let wait = self.bus.next_event().saturating_sub(now).max(1);
+            self.deadline = self.deadline.wrapping_add(wait);
+            self.catch_up();
+            self.reschedule();
+        }
+    }
+
+    /// Copy a block, as described at [`BLOCK`]. Nothing can interrupt it.
+    pub fn block(&mut self, what: u64) {
+        let [mut from, mut to, len] = [32, 16, 0].map(|n| (what >> n) as u16);
+        let (step_from, step_to) = match (what >> 48) as u8 {
+            0xc3 => (u16::MAX, u16::MAX),
+            0xd3 => (1, 0),
+            _ => (1, 1),
+        };
+        let (alternate_from, alternate_to) = ((what >> 48) as u8 == 0xf3, (what >> 48) as u8 == 0xe3);
+        for n in 0..if len == 0 { 0x1_0000 } else { len as u32 } {
+            let odd = n as u16 & 1;
+            self.cpu.budget -= 6;
+            let v = self.load(from.wrapping_add(if alternate_from { odd } else { 0 }) as u32);
+            self.store(to.wrapping_add(if alternate_to { odd } else { 0 }) as u32, v);
+            if !alternate_from {
+                from = from.wrapping_add(step_from);
+            }
+            if !alternate_to {
+                to = to.wrapping_add(step_to);
+            }
+        }
+        self.remap();
     }
 
     pub fn resolve(&self, a: u16) -> u32 {
@@ -212,7 +288,7 @@ impl Machine {
     }
 
     fn push(&mut self, v: u8) {
-        self.store(0x100 | self.cpu.s as u16, v);
+        self.store((self.model.zero_page() | 0x100 | self.cpu.s as u16) as u32, v);
         self.cpu.s = self.cpu.s.wrapping_sub(1);
     }
 
@@ -221,19 +297,21 @@ impl Machine {
         let pc = self.cpu.pc as u16;
         self.push((pc >> 8) as u8);
         self.push(pc as u8);
-        self.push(self.cpu.p());
+        self.push(self.cpu.p() & !0x20 | self.model.status_ones());
         self.cpu.i = 1;
-        let lo = self.load(vector);
-        let hi = self.load(vector + 1);
+        if self.model.interrupts_clear_decimal() {
+            self.cpu.d = 0;
+        }
+        let lo = self.load(vector as u32);
+        let hi = self.load(vector as u32 + 1);
         self.cpu.pc = self.bus.resolve(u16::from_le_bytes([lo, hi]));
     }
 
-    /// The budget ran out: let the hardware catch up and deliver interrupts.
-    /// May change the PC, which makes lifted callers unwind.
-    pub fn tick(&mut self) {
+    /// Bring the hardware up to date, and the host.
+    fn catch_up(&mut self) {
         let now = self.now();
         self.bus.sync(now);
-        self.cpu.budget -= self.bus.take_stall() as i32;
+        self.deadline = self.deadline.wrapping_add(self.bus.take_stall() as u64);
         if let Some(frame) = self.bus.take_frame() {
             match self.host.present(frame) {
                 Some(inputs) => self.bus.set_input(&inputs),
@@ -242,7 +320,16 @@ impl Machine {
             self.sound.clear();
             self.bus.take_sound(now, &mut self.sound);
             self.host.play(&self.sound);
+            if let Some(o) = &mut self.observer {
+                o.frame(&*self.bus);
+            }
         }
+    }
+
+    /// The budget ran out: let the hardware catch up and deliver interrupts.
+    /// May change the PC, which makes lifted callers unwind.
+    pub fn tick(&mut self) {
+        self.catch_up();
         if self.stop {
             self.cpu.pc = STOPPED;
             return;
@@ -250,8 +337,10 @@ impl Machine {
         if self.bus.take_nmi() {
             self.interrupt(0xfffa);
         } else if self.bus.irq() && self.cpu.i == 0 {
-            self.interrupt(0xfffe);
+            self.interrupt(self.bus.irq_vector());
         }
+        // Hardware may have changed what is mapped, too.
+        self.remap();
         self.reschedule();
     }
 
@@ -318,9 +407,11 @@ impl Machine {
         let Some(first) = self.bus.peek(a) else {
             return self.crash(&format!("execution left memory at {a:#06x}"));
         };
-        let rest = |n| self.bus.peek(a.wrapping_add(n)).unwrap_or(0);
-        // Compare the bytes, so code in RAM may change freely.
-        let bytes = [first, rest(1), rest(2)];
+        // Compare the bytes, so code in RAM may change freely. Only block
+        // transfers are longer than four.
+        let long = matches!(first, 0x73 | 0xc3 | 0xd3 | 0xe3 | 0xf3);
+        let more = |n: u16| if n > 3 && !long { None } else { self.bus.peek(a.wrapping_add(n)) };
+        let bytes = std::array::from_fn(|n| if n == 0 { first } else { more(n as u16).unwrap_or(0) });
         let slot = (at as usize ^ at as usize >> 16) % CACHE;
         let insn = match &self.cache[slot] {
             Some(c) if c.at == at && c.bytes == bytes => c.insn.clone(),
@@ -333,6 +424,9 @@ impl Machine {
                 insn
             }
         };
+        if let Some(o) = &mut self.observer {
+            o.step(&*self.bus, a, &insn);
+        }
         self.interpreted += 1;
         let mut eval = std::mem::take(&mut self.eval);
         let next = eval.step(&insn, self);
@@ -344,6 +438,7 @@ impl Machine {
                 match name {
                     SYNC => self.remap(),
                     JAM => self.jam(arg as u8),
+                    BLOCK => self.block(arg),
                     _ => unreachable!("unknown trap {name}"),
                 }
             }

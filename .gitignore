@@ -5,5 +5,7 @@
 *.a26
 *.a52
 *.a78
+*.lnx
+*.pce
 *.sav
 /testrecomps

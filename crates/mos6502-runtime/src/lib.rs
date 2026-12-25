@@ -18,11 +18,11 @@ unsafe fn machine<'a>(cpu: *mut Machine) -> &'a mut Machine {
 
 #[no_mangle]
 pub unsafe extern "C" fn blrt_load8(cpu: *mut Machine, a: u64) -> u8 {
-    machine(cpu).load(a as u16)
+    machine(cpu).load(a as u32)
 }
 #[no_mangle]
 pub unsafe extern "C" fn blrt_store8(cpu: *mut Machine, a: u64, v: u8) {
-    machine(cpu).store(a as u16, v)
+    machine(cpu).store(a as u32, v)
 }
 #[no_mangle]
 pub unsafe extern "C" fn blrt_tick(cpu: *mut Machine) {
@@ -41,12 +41,19 @@ pub unsafe extern "C" fn m6502_sync(cpu: *mut Machine) {
     machine(cpu).remap()
 }
 #[no_mangle]
+pub unsafe extern "C" fn m6502_block(cpu: *mut Machine, what: u64) {
+    machine(cpu).block(what)
+}
+#[no_mangle]
 pub unsafe extern "C" fn m6502_jam(cpu: *mut Machine, opcode: u32) {
     machine(cpu).jam(opcode as u8)
 }
 
 fn console(p: &Program) -> Option<&'static Console> {
-    nes_runtime::console(&p.data).or_else(|| atari_runtime::console(&p.data))
+    nes_runtime::console(&p.data)
+        .or_else(|| atari_runtime::console(&p.data))
+        .or_else(|| lynx_runtime::console(&p.data))
+        .or_else(|| pce_runtime::console(&p.data))
 }
 
 fn start(program: Program) -> Result<(), String> {

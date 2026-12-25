@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Context as _, Result};
 use binlift::build::build;
-use binlift::{interpret, lift, output, registry, select_transforms};
+use binlift::{disc, interpret, lift, lift_with, output, rebuild, registry, select_transforms};
 use clap::{Args, Parser, Subcommand};
 use lift_analysis::transform::Context;
 use lift_analysis::{identify, Options, TRANSFORMS};
@@ -50,6 +50,10 @@ enum Command {
 
 #[derive(Args)]
 struct LiftArgs {
+    /// PDB of a Windows program, for find-pointers. Found by itself if it is
+    /// still where the program says
+    #[arg(long)]
+    pdb: Option<PathBuf>,
     /// Compiler transforms to undo for readability: `all` or a comma-separated
     /// list (see `detect`). None by default; behaviour is the same either way
     #[arg(long, default_value = "")]
@@ -61,6 +65,11 @@ struct LiftArgs {
     /// Do not follow data words that look like function pointers
     #[arg(long)]
     no_pointer_scan: bool,
+    /// Pictures to watch a program for that loads its code while it runs, as
+    /// those for the Atari Lynx do. Code that it does not load in this time is
+    /// interpreted
+    #[arg(long, value_name = "N", default_value_t = Options::default().observe)]
+    observe: u64,
     /// Runtime library to use instead of the bundled one
     #[arg(long)]
     runtime: Option<PathBuf>,
@@ -74,16 +83,20 @@ fn read(path: &Path) -> Result<Vec<u8>> {
     std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))
 }
 
-fn run_lift(file: &Path, dir: &Path, args: &LiftArgs) -> Result<()> {
+/// `name` is what the program to build is called, unless the file names itself.
+fn run_lift(file: &Path, dir: &Path, name: &Path, args: &LiftArgs) -> Result<()> {
     let bytes = read(file)?;
     let arch = registry::architecture(registry::load(&bytes)?.isa);
     let entries = arch.map_or(vec![], |arch| args.entries.iter().map(|&e| arch.code_pointer(e)).collect());
-    let options = Options { entries, scan_pointers: !args.no_pointer_scan };
-    let mut l = lift(&bytes, &options, &select_transforms(&args.undo)?)?;
+    let options = Options { entries, scan_pointers: !args.no_pointer_scan, observe: args.observe };
+    let mut l = lift_with(&bytes, &options, &select_transforms(&args.undo)?, args.pdb.as_deref())?;
     if l.image.title.is_empty() {
-        l.image.title = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        l.image.title = name.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     }
     let m = output::write(&l, dir, args.runtime.as_deref())?;
+    if l.image.format == "PE" {
+        rebuild::install(dir, &l, &bytes, &output::program_name(&m.title), args.runtime.as_deref())?;
+    }
 
     let size = |v: &[std::ops::Range<u64>]| v.iter().map(|r| r.end - r.start).sum::<u64>();
     let decoded = l.assets.iter().filter(|a| a.decoded.is_some()).count();
@@ -101,7 +114,21 @@ fn run_lift(file: &Path, dir: &Path, args: &LiftArgs) -> Result<()> {
         l.assets.len() - decoded
     );
     for (name, sites) in &l.applied {
-        println!("  undid {name}: {sites} sites");
+        println!("  {name}: {sites} sites");
+    }
+    println!("wrote {}", dir.display());
+    Ok(())
+}
+
+fn run_disc(file: &Path, dir: &Path, name: &Path) -> Result<()> {
+    let name = name.file_stem().unwrap_or_default().to_string_lossy();
+    let r = disc::lift(&read(file)?, dir, &name, |source| println!("  {source}"))?;
+    println!("{}: {} binaries ({} with code followed), {} other files", r.kind, r.binaries, r.with_code, r.other_files);
+    if r.llvm > 0 {
+        println!("  {} 32 and 64-bit programs also as LLVM IR", r.llvm);
+    }
+    if r.cabinets > 0 {
+        println!("  {} cabinet files are kept packed; the binaries inside them are not lifted yet", r.cabinets);
     }
     println!("wrote {}", dir.display());
     Ok(())
@@ -127,7 +154,7 @@ fn run_detect(file: &Path) -> Result<()> {
     println!("transforms   (sites when each is applied alone)");
     let l = lift(&bytes, &Options::default(), &[])?;
     for t in TRANSFORMS {
-        let sites = t.run(&mut l.program.clone(), &Context { arch: l.arch, image: &l.image });
+        let sites = t.run(&mut l.program.clone(), &Context { arch: l.arch, image: &l.image, facts: &Default::default() });
         println!("  {:<14} {sites:>7}  {}", t.name(), t.describe());
     }
     Ok(())
@@ -136,15 +163,34 @@ fn run_detect(file: &Path) -> Result<()> {
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Detect { file } => run_detect(&file),
-        Command::Lift { file, output, lift } => run_lift(&file, &output, &lift),
+        Command::Lift { file, output, lift } => {
+            if !file.is_dir() && disc::detect(&read(&file)?) {
+                run_disc(&file, &output, &file)
+            } else {
+                run_lift(&file, &output, &file, &lift)
+            }
+        }
         Command::Build { input, output, opt_level, lift } => {
             let stem = input.file_stem().context("input has no file name")?;
             let output = output.unwrap_or_else(|| PathBuf::from(stem).with_extension(std::env::consts::EXE_EXTENSION));
+            if !input.is_dir() && disc::detect(&read(&input)?) {
+                // The input has the extension the output would get.
+                let output = if output.extension().is_some_and(|e| e == "exe") || output.extension().is_none() {
+                    PathBuf::from(format!("{}-rebuilt.iso", stem.to_string_lossy()))
+                } else {
+                    output
+                };
+                let dir = output.with_extension("lifted");
+                run_disc(&input, &dir, &output)?;
+                build(&dir, &output, &opt_level)?;
+                println!("built {}", output.display());
+                return Ok(());
+            }
             let dir = if input.is_dir() {
                 input
             } else {
                 let dir = output.with_extension("lifted");
-                run_lift(&input, &dir, &lift)?;
+                run_lift(&input, &dir, &output, &lift)?;
                 dir
             };
             build(&dir, &output, &opt_level)?;

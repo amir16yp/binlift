@@ -36,6 +36,9 @@ pub struct StateLayout {
     pub pc: RegId,
     /// Register holding the decoder mode, if the ISA has one.
     pub mode: Option<RegId>,
+    /// Where the mode goes when it is packed into one integer with an address:
+    /// at bits that no code address uses.
+    pub mode_shift: u32,
     /// Signed 32-bit count of cycles until the platform needs control.
     pub budget_offset: u32,
     /// 32-bit host call depth, used to bound native stack use.
@@ -65,7 +68,9 @@ pub trait CodeSource {
 
 impl CodeSource for Image {
     fn fetch8(&self, addr: u64) -> Option<u8> {
-        self.is_executable(addr).then(|| self.read(addr, Ty::I8)).flatten().map(|v| v as u8)
+        // In memory that never changes, holes only concern data.
+        let s = self.segment(addr).filter(|s| s.executable && (s.read_only || !self.is_volatile(addr, 1)))?;
+        s.bytes.get((addr - s.addr) as usize).copied()
     }
     fn fetch16(&self, addr: u64) -> Option<u16> {
         self.is_executable(addr).then(|| self.read(addr, Ty::I16)).flatten().map(|v| v as u16)
@@ -101,8 +106,18 @@ pub trait Architecture: Sync {
     fn is_unlikely(&self, _code: &dyn CodeSource, _at: CodeAddr) -> bool {
         false
     }
+    /// The address the bus uses for a load. By default the low bits are ignored,
+    /// as on CPUs that cannot access misaligned data.
+    fn bus_address(&self, addr: u64, ty: Ty) -> u64 {
+        addr & !(ty.bytes() as u64 - 1)
+    }
     /// Interpret a data word as a code pointer.
     fn code_pointer(&self, value: u64) -> CodeAddr;
+    /// An address the instruction computes without using it, which may be that
+    /// of a function called through a pointer later.
+    fn address_taken(&self, _code: &dyn CodeSource, _at: CodeAddr) -> Option<u64> {
+        None
+    }
     /// Cheap test for a compiler-generated function prologue.
     fn is_prologue(&self, code: &dyn CodeSource, at: CodeAddr) -> bool;
 }

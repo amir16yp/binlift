@@ -141,7 +141,7 @@ fn function_pointers_need_a_valid_target() {
 
 fn run(t: &str, p: &mut Program, image: &Image) -> usize {
     let t = TRANSFORMS.iter().find(|x| x.name() == t).unwrap();
-    t.run(p, &Context { arch: &ARM7TDMI, image })
+    t.run(p, &Context { arch: &ARM7TDMI, image, facts: &Default::default() })
 }
 
 #[test]

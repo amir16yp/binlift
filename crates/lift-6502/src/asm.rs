@@ -15,7 +15,8 @@
 //! is below 256 and already known when it is first seen. Undocumented
 //! instructions are available by the names in [`crate::opcode::Op`].
 
-use crate::opcode::{is_official, Mode, TABLE};
+use crate::opcode::Mode;
+use crate::{Mos6502, MOS6502};
 use std::collections::HashMap;
 
 type Symbols = HashMap<String, i64>;
@@ -68,11 +69,11 @@ fn operand(text: &str, wide: impl Fn(&str) -> bool) -> (Vec<Mode>, String) {
     } else if t.starts_with('#') {
         (vec![Mode::Imm], cut(1, 0))
     } else if l.starts_with('(') && l.ends_with(",x)") {
-        (vec![Mode::Izx], cut(1, 3))
+        (vec![Mode::Izx, Mode::Iax], cut(1, 3))
     } else if l.starts_with('(') && l.ends_with("),y") {
         (vec![Mode::Izy], cut(1, 3))
     } else if l.starts_with('(') && l.ends_with(')') {
-        (vec![Mode::Ind], cut(1, 1))
+        (vec![Mode::Izp, Mode::Ind], cut(1, 1))
     } else {
         let (short, long, e) = if l.ends_with(",x") {
             (Mode::Zpx, Mode::Abx, cut(0, 2))
@@ -85,10 +86,21 @@ fn operand(text: &str, wide: impl Fn(&str) -> bool) -> (Vec<Mode>, String) {
     }
 }
 
-fn find(name: &str, modes: &[Mode]) -> Option<(u8, Mode)> {
-    let ok = |n: usize, m: Mode| TABLE[n].1 == m && TABLE[n].0.name() == name;
-    let search = |m: Mode, official: bool| (0..256).find(|&n| ok(n, m) && (!official || is_official(n as u8)));
-    modes.iter().find_map(|&m| search(m, true).or_else(|| search(m, false)).map(|n| (n as u8, m)))
+fn find(cpu: &Mos6502, name: &str, modes: &[Mode]) -> Option<(u8, Mode)> {
+    let ok = |n: u8, m: Mode| cpu.table[n as usize].1 == m && cpu.mnemonic(n) == name;
+    let search = |m: Mode, official: bool| (0..=255).find(|&n| ok(n, m) && (!official || cpu.is_official(n)));
+    modes.iter().find_map(|&m| search(m, true).or_else(|| search(m, false)).map(|n| (n, m)))
+}
+
+/// The mode of `TST`, given that of its second operand.
+fn after_immediate(m: Mode) -> Option<Mode> {
+    Some(match m {
+        Mode::Zp => Mode::ImmZp,
+        Mode::Zpx => Mode::ImmZpx,
+        Mode::Abs => Mode::ImmAbs,
+        Mode::Abx => Mode::ImmAbx,
+        _ => return None,
+    })
 }
 
 /// Split at commas outside of quotes.
@@ -104,6 +116,11 @@ fn list(s: &str) -> Vec<&str> {
 
 /// Returns the address of the first byte, the bytes, and all symbols.
 pub fn assemble(source: &str) -> Result<(u16, Vec<u8>, Symbols), String> {
+    assemble_for(&MOS6502, source)
+}
+
+/// [`assemble`] for another member of the family.
+pub fn assemble_for(cpu: &Mos6502, source: &str) -> Result<(u16, Vec<u8>, Symbols), String> {
     let mut symbols = Symbols::new();
     // Instructions decided to use 16-bit addresses must do so in both passes.
     let mut wide_lines = std::collections::HashSet::new();
@@ -159,23 +176,49 @@ pub fn assemble(source: &str) -> Result<(u16, Vec<u8>, Symbols), String> {
                     out.resize(out.len() + value(a[0])? as usize, fill);
                 }
                 _ => {
+                    let name = &name.to_lowercase();
+                    let unknown = || fail("no such instruction or addressing mode".into());
+                    let relative = |e: &str, size: i64| {
+                        let d = value(e)? - pc - size;
+                        if pass == 1 && !(-128..128).contains(&d) {
+                            return Err(fail("branch out of range".into()));
+                        }
+                        Ok(d as u8)
+                    };
+                    // Instructions with several operands.
+                    let parts = list(args);
+                    if let ([from, to, len], Some((opcode, _))) = (&parts[..], find(cpu, name, &[Mode::Blk])) {
+                        out.push(opcode);
+                        for e in [from, to, len] {
+                            out.extend((value(e)? as u16).to_le_bytes());
+                        }
+                        continue;
+                    }
+                    if let ([zp, to], Some((opcode, _))) = (&parts[..], find(cpu, name, &[Mode::Zpr])) {
+                        out.extend([opcode, value(zp)? as u8, relative(to, 3)?]);
+                        continue;
+                    }
+                    let (first, args) = match args.split_once(',') {
+                        Some((i, rest)) if i.starts_with('#') => (Some(&i[1..]), rest),
+                        _ => (None, args),
+                    };
                     let is_wide = |e: &str| !matches!(eval(e, &symbols, pc), Ok(Some(0..=0xff)));
                     if pass == 0 && is_wide(&operand(args, |_| true).1) {
                         wide_lines.insert(number);
                     }
-                    let (modes, e) = operand(args, |_| wide_lines.contains(&number));
-                    let (opcode, mode) = find(&name.to_lowercase(), &modes)
-                        .ok_or_else(|| fail("no such instruction or addressing mode".into()))?;
+                    let (mut modes, e) = operand(args, |_| wide_lines.contains(&number));
+                    if first.is_some() {
+                        modes = modes.into_iter().filter_map(after_immediate).collect();
+                    }
+                    let (opcode, mode) = find(cpu, name, &modes).ok_or_else(unknown)?;
                     out.push(opcode);
+                    if let Some(i) = first {
+                        out.push(value(i)? as u8);
+                    }
                     match mode {
                         Mode::Imp | Mode::Acc => {}
-                        Mode::Rel => {
-                            let d = value(&e)? - pc - 2;
-                            if pass == 1 && !(-128..128).contains(&d) {
-                                return Err(fail("branch out of range".into()));
-                            }
-                            out.push(d as u8);
-                        }
+                        Mode::Rel => out.push(relative(&e, 2)?),
+                        Mode::ImmZp | Mode::ImmZpx => out.push(value(&e)? as u8),
                         m if m.operand_bytes() == 1 => out.push(value(&e)? as u8),
                         _ => out.extend((value(&e)? as u16).to_le_bytes()),
                     }

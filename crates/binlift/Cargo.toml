@@ -15,10 +15,15 @@ lift-core.workspace = true
 lift-formats.workspace = true
 lift-gba.workspace = true
 lift-llvm.workspace = true
+lift-lynx.workspace = true
 lift-nes.workspace = true
+lift-pce.workspace = true
 lift-runtime.workspace = true
+lift-x86.workspace = true
+lynx-runtime.workspace = true
 mos6502-machine.workspace = true
 nes-runtime.workspace = true
+pce-runtime.workspace = true
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }

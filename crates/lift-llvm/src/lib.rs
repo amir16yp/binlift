@@ -34,12 +34,6 @@ pub const ABI_VERSION: u32 = 1;
 /// Host call depth at which calls fall back to the dispatcher.
 const MAX_DEPTH: u32 = 1000;
 
-/// Address and mode packed into one integer. Architectures with decoder modes
-/// have at least two-byte alignment, so the low bit is free.
-pub fn key(a: CodeAddr) -> u64 {
-    a.addr | a.mode as u64
-}
-
 fn label(a: CodeAddr) -> String {
     format!("b_{a}")
 }
@@ -63,7 +57,7 @@ struct Unit<'a> {
     at: CodeAddr,
     text: String,
     calls: BTreeSet<CodeAddr>,
-    /// Intrinsic name to `return type/argument types`.
+    /// Intrinsic name to its declaration.
     externs: BTreeMap<&'static str, String>,
     entries: BTreeSet<CodeAddr>,
     name: &'a str,
@@ -120,6 +114,11 @@ impl<'a> Emitter<'a> {
         Emitter { arch, platform, image, program, symbols }
     }
 
+    /// Address and mode packed into one integer.
+    fn key(&self, a: CodeAddr) -> u64 {
+        a.addr | (a.mode as u64) << self.arch.layout().mode_shift
+    }
+
     fn desc(&self, r: RegId) -> &RegDesc {
         &self.arch.registers()[r.0 as usize]
     }
@@ -142,7 +141,7 @@ impl<'a> Emitter<'a> {
                 // A function's own entry takes precedence over the same
                 // address reached inside another one.
                 if *a == u.at || !self.symbols.contains_key(a) {
-                    table.entry(key(*a)).or_insert(u.name);
+                    table.entry(self.key(*a)).or_insert(u.name);
                 }
             }
         }
@@ -167,9 +166,8 @@ impl<'a> Emitter<'a> {
     fn module(&self, units: &[Unit]) -> String {
         let mut out = self.prelude();
         let externs: BTreeMap<_, _> = units.iter().flat_map(|u| &u.externs).collect();
-        for (name, signature) in externs {
-            let (ret, args) = signature.split_once('/').unwrap();
-            let _ = writeln!(out, "declare {ret} @{name}({args})");
+        for declaration in externs.values() {
+            let _ = writeln!(out, "{declaration}");
         }
         let here: BTreeSet<CodeAddr> = units.iter().map(|u| u.at).collect();
         let calls: BTreeSet<CodeAddr> = units.iter().flat_map(|u| u.calls.iter().copied()).collect();
@@ -199,7 +197,7 @@ impl<'a> Emitter<'a> {
         let _ = writeln!(
             out,
             "@bl_program = constant {{ i32, i32, i64, ptr, i64, ptr }} {{ i32 {ABI_VERSION}, i32 0, i64 {}, ptr @bl_functions, i64 {}, ptr @bl_data }}\n",
-            key(self.program.entry),
+            self.key(self.program.entry),
             table.len()
         );
         out += "define i32 @main(i32 %argc, ptr %argv) {\n  %r = call i32 @blrt_main(ptr @bl_program, i32 %argc, ptr %argv)\n  ret i32 %r\n}\n";
@@ -243,7 +241,12 @@ impl<'a> Emitter<'a> {
         let _ = writeln!(o, "  %a = {widen}");
         if let Some(m) = l.mode {
             let _ = writeln!(o, "  %mp = getelementptr i8, ptr %cpu, i64 {}", self.desc(m).offset);
-            o += "  %m = load i8, ptr %mp\n  %mw = zext i8 %m to i64\n  %k = or i64 %a, %mw\n  ret i64 %k\n}\n";
+            let _ = writeln!(
+                o,
+                "  %m = load i8, ptr %mp\n  %mw = zext i8 %m to i64\n  %ms = shl i64 %mw, {}",
+                l.mode_shift
+            );
+            o += "  %k = or i64 %a, %ms\n  ret i64 %k\n}\n";
         } else {
             o += "  ret i64 %a\n}\n";
         }
@@ -337,7 +340,7 @@ refuse:
             line!(b, "  %key = call i64 @bl_key(ptr %cpu)");
             line!(b, "  switch i64 %key, label %{} [", label(f.at));
             for &a in entries.iter().filter(|a| **a != f.at) {
-                line!(b, "    i64 {}, label %{}", key(a), label(a));
+                line!(b, "    i64 {}, label %{}", self.key(a), label(a));
             }
             line!(b, "  ]");
         }
@@ -410,7 +413,7 @@ refuse:
 
     fn at_address(&self, b: &mut Body, a: CodeAddr) -> String {
         let v = b.name();
-        line!(b, "  {v}.k = call i64 @bl_key(ptr %cpu)\n  {v} = icmp eq i64 {v}.k, {}", key(a));
+        line!(b, "  {v}.k = call i64 @bl_key(ptr %cpu)\n  {v} = icmp eq i64 {v}.k, {}", self.key(a));
         v
     }
 
@@ -467,11 +470,11 @@ refuse:
                     Some(s) => {
                         b.calls.insert(*target);
                         let ok = b.name();
-                        line!(b, "  {ok} = call i1 @bl_call(ptr %cpu, ptr @{s}, i64 {})", key(*ret));
+                        line!(b, "  {ok} = call i1 @bl_call(ptr %cpu, ptr @{s}, i64 {})", self.key(*ret));
                         ok
                     }
                     None => {
-                        line!(b, "  call void @blrt_call_indirect(ptr %cpu, i64 {})", key(*ret));
+                        line!(b, "  call void @blrt_call_indirect(ptr %cpu, i64 {})", self.key(*ret));
                         self.at_address(b, *ret)
                     }
                 };
@@ -481,7 +484,7 @@ refuse:
                 self.flush(b);
                 let target = self.with_bank(b, *target);
                 self.set_pc_dynamic(b, &target, *mode);
-                line!(b, "  call void @blrt_call_indirect(ptr %cpu, i64 {})", key(*ret));
+                line!(b, "  call void @blrt_call_indirect(ptr %cpu, i64 {})", self.key(*ret));
                 let ok = self.at_address(b, *ret);
                 self.resume(b, &ok, *ret);
             }
@@ -496,10 +499,14 @@ refuse:
                     } else {
                         line!(b, "  {k}.t = zext {t} to i64");
                     }
-                    line!(b, "  {k}.m = zext {m} to i64\n  {k} = or i64 {k}.t, {k}.m");
+                    let shift = self.arch.layout().mode_shift;
+                    line!(
+                        b,
+                        "  {k}.w = zext {m} to i64\n  {k}.m = shl i64 {k}.w, {shift}\n  {k} = or i64 {k}.t, {k}.m"
+                    );
                     line!(b, "  switch i64 {k}, label %{}.other [", &k[1..]);
                     for a in local {
-                        line!(b, "    i64 {}, label %{}", key(*a), label(*a));
+                        line!(b, "    i64 {}, label %{}", self.key(*a), label(*a));
                     }
                     line!(b, "  ]\n{}.other:", &k[1..]);
                 }
@@ -536,8 +543,13 @@ refuse:
 
     /// `target` is a typed operand.
     fn set_pc_dynamic(&self, b: &mut Body, target: &str, mode: Val) {
-        let (m, mode) = (b.name(), b.typed(mode));
-        line!(b, "  {m} = zext {mode} to i8\n  call void @bl_set_pc(ptr %cpu, {target}, i8 {m})");
+        let mut m = b.val(mode);
+        if mode.ty() != Ty::I8 {
+            let mode = b.typed(mode);
+            m = b.name();
+            line!(b, "  {m} = zext {mode} to i8");
+        }
+        line!(b, "  call void @bl_set_pc(ptr %cpu, {target}, i8 {m})");
     }
 
     fn call_extern(&self, b: &mut Body, name: &'static str, args: &[Val], ret: Option<(String, Ty)>) {
@@ -546,7 +558,14 @@ refuse:
         let ty = ret.as_ref().map_or("void".to_string(), |r| r.1.to_string());
         let assign = ret.map_or(String::new(), |r| format!("{} = ", r.0));
         line!(b, "  {assign}call {ty} @{name}(ptr %cpu{values})");
-        b.externs.insert(name, format!("{ty}/ptr{types}"));
+        b.externs.insert(name, format!("declare {ty} @{name}(ptr{types})"));
+    }
+
+    fn pure(&self, b: &mut Body, name: &'static str, args: &[Val], ret: &str, ty: Ty) {
+        let list = |f: &dyn Fn(&Val) -> String| args.iter().map(f).collect::<Vec<_>>().join(", ");
+        let (types, values) = (list(&|a| a.ty().to_string()), list(&|a| b.typed(*a)));
+        line!(b, "  {ret} = call {ty} @{name}({values})");
+        b.externs.insert(name, format!("declare {ty} @{name}({types}) nounwind willreturn memory(none)"));
     }
 
     /// Intrinsics see and may change the whole CPU state.
@@ -591,6 +610,10 @@ refuse:
                                 BinOp::Shl => "shl",
                                 BinOp::LShr => "lshr",
                                 BinOp::AShr => "ashr",
+                                BinOp::UDiv => "udiv",
+                                BinOp::URem => "urem",
+                                BinOp::SDiv => "sdiv",
+                                BinOp::SRem => "srem",
                             };
                             line!(b, "  {d} = {op} {}, {}", b.typed(*x), b.val(*y));
                         }
@@ -621,6 +644,7 @@ refuse:
                             line!(b, "  {d} = call zeroext {ty} @blrt_load{}(ptr %cpu, i64 {a})", ty.bits());
                         }
                         Expr::Intrinsic(name, args) => self.intrinsic(b, i, name, args, Some((d, *ty))),
+                        Expr::Pure(name, args) => self.pure(b, name, args, &d, *ty),
                     }
                 }
                 Stmt::SetReg(r, v) => {

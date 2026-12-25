@@ -11,8 +11,10 @@ crate-type = ["staticlib"]
 [dependencies]
 atari-runtime.workspace = true
 lift-runtime.workspace = true
+lynx-runtime.workspace = true
 mos6502-machine.workspace = true
 nes-runtime.workspace = true
+pce-runtime.workspace = true
 
 [lints]
 workspace = true

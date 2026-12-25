@@ -1,0 +1,14 @@
+[package]
+name = "lynx-runtime"
+description = "The Atari Lynx around the CPU: Mikey and Suzy"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lift-core.workspace = true
+lift-lynx.workspace = true
+lift-runtime.workspace = true
+mos6502-machine.workspace = true
+
+[lints]
+workspace = true

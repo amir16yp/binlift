@@ -75,7 +75,8 @@ impl Val {
 }
 
 /// Shift amounts must be below the operand width; lifters are responsible for
-/// widening or clamping where the guest allows more.
+/// widening or clamping where the guest allows more. Likewise divisors must not
+/// be zero, and signed divisions must not overflow.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum BinOp {
     Add,
@@ -87,11 +88,16 @@ pub enum BinOp {
     Shl,
     LShr,
     AShr,
+    UDiv,
+    URem,
+    SDiv,
+    SRem,
 }
 
 impl BinOp {
     pub fn eval(self, ty: Ty, a: u64, b: u64) -> u64 {
         let over = b >= ty.bits() as u64;
+        let (sa, sb) = (ty.sign_extend(a), ty.sign_extend(b));
         let r = match self {
             BinOp::Add => a.wrapping_add(b),
             BinOp::Sub => a.wrapping_sub(b),
@@ -102,7 +108,11 @@ impl BinOp {
             BinOp::Shl | BinOp::LShr if over => 0,
             BinOp::Shl => a << b,
             BinOp::LShr => a >> b,
-            BinOp::AShr => (ty.sign_extend(a) >> b.min(ty.bits() as u64 - 1)) as u64,
+            BinOp::AShr => (sa >> b.min(ty.bits() as u64 - 1)) as u64,
+            BinOp::UDiv => a.checked_div(b).unwrap_or(0),
+            BinOp::URem => a.checked_rem(b).unwrap_or(0),
+            BinOp::SDiv => sa.checked_div(sb).unwrap_or(0) as u64,
+            BinOp::SRem => sa.checked_rem(sb).unwrap_or(0) as u64,
         };
         r & ty.mask()
     }
@@ -162,6 +172,9 @@ pub enum Expr {
     Load(Val),
     /// Architecture helper that may read or write any guest register.
     Intrinsic(&'static str, Vec<Val>),
+    /// Architecture helper that only computes a value from its arguments. All
+    /// types involved are `I32` or `I64`.
+    Pure(&'static str, Vec<Val>),
 }
 
 impl Expr {
@@ -171,7 +184,7 @@ impl Expr {
             Expr::Copy(a) | Expr::Cast(_, a) | Expr::Load(a) => vec![*a],
             Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) => vec![*a, *b],
             Expr::Select(a, b, c) => vec![*a, *b, *c],
-            Expr::Intrinsic(_, v) => v.clone(),
+            Expr::Intrinsic(_, v) | Expr::Pure(_, v) => v.clone(),
         }
     }
     /// Loads count as effects: on real hardware reading I/O can matter.
@@ -194,8 +207,8 @@ pub enum Stmt {
     Intrinsic(&'static str, Vec<Val>),
 }
 
-/// A code address plus the decoder mode it runs in (ARM = 0, Thumb = 1; an ISA
-/// without modes always uses 0).
+/// A code address plus the decoder mode it runs in (ARM = 0, Thumb = 1; for x86
+/// see its crate; an ISA without modes always uses 0).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, PartialOrd, Ord)]
 pub struct CodeAddr {
     pub addr: u64,

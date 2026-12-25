@@ -1,0 +1,17 @@
+[package]
+name = "pe-runtime"
+description = "Runtime of lifted x86-64 Windows programs"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+# Linked into the DLL holding a program's lifted code; it cannot link alone.
+crate-type = ["staticlib"]
+test = false
+doctest = false
+
+[dependencies]
+lift-x86.workspace = true
+
+[lints]
+workspace = true

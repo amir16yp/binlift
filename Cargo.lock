@@ -89,10 +89,15 @@ dependencies = [
  "lift-formats",
  "lift-gba",
  "lift-llvm",
+ "lift-lynx",
  "lift-nes",
+ "lift-pce",
  "lift-runtime",
+ "lift-x86",
+ "lynx-runtime",
  "mos6502-machine",
  "nes-runtime",
+ "pce-runtime",
  "serde",
  "serde_json",
 ]
@@ -551,7 +556,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "lift-lynx"
+version = "0.1.0"
+dependencies = [
+ "lift-core",
+]
+
+[[package]]
 name = "lift-nes"
+version = "0.1.0"
+dependencies = [
+ "lift-6502",
+ "lift-core",
+]
+
+[[package]]
+name = "lift-pce"
 version = "0.1.0"
 dependencies = [
  "lift-6502",
@@ -568,6 +588,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lift-x86"
+version = "0.1.0"
+dependencies = [
+ "lift-analysis",
+ "lift-core",
+ "lift-formats",
+ "lift-llvm",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -578,6 +608,16 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "lynx-runtime"
+version = "0.1.0"
+dependencies = [
+ "lift-core",
+ "lift-lynx",
+ "lift-runtime",
+ "mos6502-machine",
+]
 
 [[package]]
 name = "memchr"
@@ -638,8 +678,10 @@ version = "0.1.0"
 dependencies = [
  "atari-runtime",
  "lift-runtime",
+ "lynx-runtime",
  "mos6502-machine",
  "nes-runtime",
+ "pce-runtime",
 ]
 
 [[package]]
@@ -716,6 +758,22 @@ dependencies = [
  "libc",
  "libredox",
  "sdl2",
+]
+
+[[package]]
+name = "pce-runtime"
+version = "0.1.0"
+dependencies = [
+ "lift-pce",
+ "lift-runtime",
+ "mos6502-machine",
+]
+
+[[package]]
+name = "pe-runtime"
+version = "0.1.0"
+dependencies = [
+ "lift-x86",
 ]
 
 [[package]]

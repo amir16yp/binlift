@@ -15,6 +15,12 @@ pub enum Isa {
     Mos6502,
     /// The 6502 in the NES, which lacks decimal mode.
     Rp2a03,
+    /// The 65C02 without the bit instructions, as in the Atari Lynx.
+    Wdc65sc02,
+    /// The 65C02 derivative in the PC Engine.
+    Huc6280,
+    /// 8086 to 80286 code: 16-bit, with segments.
+    X86_16,
     X86,
     X86_64,
     Mips,
@@ -32,6 +38,9 @@ impl fmt::Display for Isa {
             Isa::Aarch64 => "AArch64",
             Isa::Mos6502 => "MOS 6502",
             Isa::Rp2a03 => "Ricoh 2A03 (6502 without decimal mode)",
+            Isa::Wdc65sc02 => "65SC02",
+            Isa::Huc6280 => "Hudson HuC6280",
+            Isa::X86_16 => "x86 (16-bit)",
             Isa::X86 => "x86",
             Isa::X86_64 => "x86-64",
             Isa::Mips => "MIPS",
@@ -50,6 +59,8 @@ pub enum PlatformId {
     Atari2600,
     Atari5200,
     Atari7800,
+    Lynx,
+    PcEngine,
     Generic,
 }
 
@@ -82,7 +93,8 @@ pub struct Image {
     pub platform: PlatformId,
     pub title: String,
     pub segments: Vec<Segment>,
-    /// Holes in read-only segments that are really device registers.
+    /// Holes in segments whose contents mean nothing: device registers, or
+    /// bytes known to change. Sorted, without overlap.
     pub volatile: Vec<Range<u64>>,
     /// How CPU addresses relate to image addresses, if they are not the same.
     pub banking: Option<Banking>,
@@ -107,10 +119,15 @@ impl Image {
         Some(b.iter().rev().fold(0, |a, &x| a << 8 | x as u64))
     }
 
+    /// Whether any of `len` bytes is in a hole.
+    pub fn is_volatile(&self, addr: u64, len: u64) -> bool {
+        let n = self.volatile.partition_point(|v| v.end <= addr);
+        self.volatile.get(n).is_some_and(|v| v.start < addr + len)
+    }
+
     /// Like [`Image::read`], but only where the value is a true constant.
     pub fn read_const(&self, addr: u64, ty: Ty) -> Option<u64> {
-        let end = addr + ty.bytes() as u64;
-        if !self.segment(addr)?.read_only || self.volatile.iter().any(|v| addr < v.end && end > v.start) {
+        if !self.segment(addr)?.read_only || self.is_volatile(addr, ty.bytes() as u64) {
             return None;
         }
         self.read(addr, ty)
@@ -127,7 +144,33 @@ impl Image {
 
     /// [`Image::read_const`] at an address as code running at `from` sees it.
     pub fn read_const_from(&self, from: CodeAddr, addr: u64, ty: Ty) -> Option<u64> {
+        if self.banking.is_some() && addr > 0xffff {
+            // Not memory, but a port of the CPU.
+            return None;
+        }
         self.read_const(self.resolve(from, addr)?, ty)
+    }
+
+    /// Whether CPU address `addr` may be part of a jump table. Besides constant
+    /// memory, that is RAM that code was loaded to, but not the zero page and
+    /// the stack.
+    pub fn may_be_table(&self, from: CodeAddr, addr: u64) -> bool {
+        let segment = self.resolve(from, addr).and_then(|a| self.segment(a));
+        segment.is_some_and(|s| s.read_only || self.in_code_bank(s, addr))
+    }
+
+    /// An entry of a jump table as it was when the code was loaded. Good for
+    /// finding code, but unlike [`Image::read_const_from`] it may change.
+    pub fn read_table_from(&self, from: CodeAddr, addr: u64, ty: Ty) -> Option<u64> {
+        self.read_const_from(from, addr, ty).or_else(|| {
+            let a = self.resolve(from, addr)?;
+            let readable = self.in_code_bank(self.segment(a)?, addr) && !self.is_volatile(a, ty.bytes() as u64);
+            readable.then(|| self.read(a, ty)).flatten()
+        })
+    }
+
+    fn in_code_bank(&self, s: &Segment, cpu: u64) -> bool {
+        self.banking.is_some() && s.executable && (0x200..0x1_0000).contains(&cpu)
     }
 
     /// All code that CPU address `addr` might refer to, most likely first.

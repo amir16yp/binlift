@@ -1,0 +1,12 @@
+[package]
+name = "lift-pce"
+description = "PC Engine / TurboGrafx-16 HuCards and their memory map"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lift-6502.workspace = true
+lift-core.workspace = true
+
+[lints]
+workspace = true

@@ -26,19 +26,27 @@ impl Builder {
         self.cmp(CmpOp::Eq, v, Val::Const(0, v.ty()))
     }
 
-    /// `a + b + carry_in` for operands of at most 32 bits.
+    /// `a + b + carry_in`.
     pub fn add_with_carry(&mut self, a: Val, b: Val, carry_in: Val) -> (Val, Flags) {
         let ty = a.ty();
-        assert!(ty.bits() <= 32, "needs a wider type for the carry");
         let cin = self.zext(carry_in, ty);
         let sum = self.add(a, b);
         let r = self.add(sum, cin);
 
-        let (wa, wb) = (self.zext(a, Ty::I64), self.zext(b, Ty::I64));
-        let wc = self.zext(carry_in, Ty::I64);
-        let wide = self.add(wa, wb);
-        let wide = self.add(wide, wc);
-        let carry = self.bit(wide, ty.bits());
+        let carry = if ty == Ty::I64 {
+            // No wider type: there is a carry if both top bits are set, or
+            // either is and the sum's is not.
+            let (both, any, clear) = (self.and(a, b), self.or(a, b), self.not(r));
+            let lost = self.and(any, clear);
+            let c = self.or(both, lost);
+            self.is_negative(c)
+        } else {
+            let (wa, wb) = (self.zext(a, Ty::I64), self.zext(b, Ty::I64));
+            let wc = self.zext(carry_in, Ty::I64);
+            let wide = self.add(wa, wb);
+            let wide = self.add(wide, wc);
+            self.bit(wide, ty.bits())
+        };
 
         // Overflow: the operands agree in sign and the result does not.
         let (x, y) = (self.xor(a, r), self.xor(b, r));

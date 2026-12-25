@@ -100,6 +100,7 @@ pub static REGISTERS: [RegDesc; 11] = [
 pub const LAYOUT: StateLayout = StateLayout {
     pc: PC,
     mode: None,
+    mode_shift: 0,
     budget_offset: offset_of!(State, budget) as u32,
     depth_offset: offset_of!(State, depth) as u32,
     tick_every_block: true,

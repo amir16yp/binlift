@@ -1,0 +1,11 @@
+[package]
+name = "lift-lynx"
+description = "Atari Lynx cartridges and their loader"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lift-core.workspace = true
+
+[lints]
+workspace = true
