@@ -70,6 +70,10 @@ struct LiftArgs {
     /// interpreted
     #[arg(long, value_name = "N", default_value_t = Options::default().observe)]
     observe: u64,
+    /// Disc to watch it with, as a `.cue` file. For PC Engine CDs: the program to
+    /// lift is then the ROM of the System Card
+    #[arg(long, value_name = "FILE")]
+    disc: Option<PathBuf>,
     /// Runtime library to use instead of the bundled one
     #[arg(long)]
     runtime: Option<PathBuf>,
@@ -79,7 +83,14 @@ fn parse_hex(s: &str) -> Result<u64, std::num::ParseIntError> {
     u64::from_str_radix(s.trim_start_matches("0x"), 16)
 }
 
+/// A `.cue` sheet stands for the disc image it names.
 fn read(path: &Path) -> Result<Vec<u8>> {
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cue")) {
+        let pc_engine = lift_pce::disc::Disc::open(path).is_ok_and(|d| d.is_pc_engine());
+        let path = path.display();
+        anyhow::ensure!(!pc_engine, "this disc needs the System Card: give its ROM instead, and add --disc {path}");
+    }
+    let path = &lift_ps1::disc::image_path(path);
     std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))
 }
 
@@ -88,7 +99,8 @@ fn run_lift(file: &Path, dir: &Path, name: &Path, args: &LiftArgs) -> Result<()>
     let bytes = read(file)?;
     let arch = registry::architecture(registry::load(&bytes)?.isa);
     let entries = arch.map_or(vec![], |arch| args.entries.iter().map(|&e| arch.code_pointer(e)).collect());
-    let options = Options { entries, scan_pointers: !args.no_pointer_scan, observe: args.observe };
+    let options =
+        Options { entries, pointers: vec![], scan_pointers: !args.no_pointer_scan, observe: args.observe, disc: args.disc.clone() };
     let mut l = lift_with(&bytes, &options, &select_transforms(&args.undo)?, args.pdb.as_deref())?;
     if l.image.title.is_empty() {
         l.image.title = name.file_stem().unwrap_or_default().to_string_lossy().into_owned();
@@ -107,7 +119,14 @@ fn run_lift(file: &Path, dir: &Path, name: &Path, args: &LiftArgs) -> Result<()>
         size(&l.program.code_ranges()),
         l.program.jump_tables.len()
     );
-    println!(
+    if !l.overlays.is_empty() {
+        println!(
+            "  {} more functions, {} bytes of code, in {} pieces that are loaded later",
+            l.overlays.iter().map(|o| o.program.functions.len()).sum::<usize>(),
+            l.overlays.iter().map(|o| size(&o.program.code_ranges())).sum::<u64>(),
+            l.overlays.len()
+        );
+    }    println!(
         "  {} bytes of data in {} pieces, {decoded} compressed resources, {} strings",
         size(&l.data),
         m.pieces.iter().filter(|p| p.kind == "data").count(),
@@ -117,6 +136,11 @@ fn run_lift(file: &Path, dir: &Path, name: &Path, args: &LiftArgs) -> Result<()>
         println!("  {name}: {sites} sites");
     }
     println!("wrote {}", dir.display());
+    let disc = args.disc.as_deref().or((l.image.format == "PlayStation disc").then_some(file));
+    // Nothing to say of a disc the program will find by itself.
+    if let Some(disc) = disc.filter(|d| d.parent() != dir.parent()) {
+        println!("  run the program with --disc {}, or put the disc image beside it", disc.display());
+    }
     Ok(())
 }
 
@@ -154,7 +178,8 @@ fn run_detect(file: &Path) -> Result<()> {
     println!("transforms   (sites when each is applied alone)");
     let l = lift(&bytes, &Options::default(), &[])?;
     for t in TRANSFORMS {
-        let sites = t.run(&mut l.program.clone(), &Context { arch: l.arch, image: &l.image, facts: &Default::default() });
+        let sites =
+            t.run(&mut l.program.clone(), &Context { arch: l.arch, image: &l.image, facts: &Default::default() });
         println!("  {:<14} {sites:>7}  {}", t.name(), t.describe());
     }
     Ok(())
@@ -172,8 +197,23 @@ fn main() -> Result<()> {
         }
         Command::Build { input, output, opt_level, lift } => {
             let stem = input.file_stem().context("input has no file name")?;
-            let output = output.unwrap_or_else(|| PathBuf::from(stem).with_extension(std::env::consts::EXE_EXTENSION));
-            if !input.is_dir() && disc::detect(&read(&input)?) {
+            let output = match output {
+                Some(output) => output,
+                None => {
+                    let name = PathBuf::from(stem).with_extension(std::env::consts::EXE_EXTENSION);
+                    // A game on a disc finds the image beside it, so that is
+                    // where it goes.
+                    let game = !input.is_dir() && {
+                        let bytes = read(&input)?;
+                        lift_ps1::is_disc(&bytes)
+                    };
+                    if game {
+                        input.with_file_name(name)
+                    } else {
+                        name
+                    }
+                }
+            };            if !input.is_dir() && disc::detect(&read(&input)?) {
                 // The input has the extension the output would get.
                 let output = if output.extension().is_some_and(|e| e == "exe") || output.extension().is_none() {
                     PathBuf::from(format!("{}-rebuilt.iso", stem.to_string_lossy()))

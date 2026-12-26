@@ -1,0 +1,11 @@
+[package]
+name = "lift-65816"
+description = "The WDC 65C816, the CPU of the Super Nintendo"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lift-core.workspace = true
+
+[lints]
+workspace = true

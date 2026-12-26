@@ -4,8 +4,8 @@
 //! and then take a time estimated from the memory they touched, and "super
 //! clipping" (which only saves time) is ignored.
 
+use crate::cart::Cart;
 use crate::memory::Memory;
-use lift_lynx::{Boot, Cartridge};
 
 pub const WIDTH: i32 = 160;
 pub const HEIGHT: i32 = 102;
@@ -55,25 +55,6 @@ enum Kind {
     Packed,
 }
 
-struct Cart {
-    banks: [(Vec<u8>, usize); 2],
-    page: u8,
-    position: usize,
-    strobe: bool,
-}
-
-impl Cart {
-    fn read(&mut self, bank: usize) -> u8 {
-        let (bytes, size) = &self.banks[bank];
-        let at = self.page as usize * size + (self.position & size.saturating_sub(1));
-        let v = bytes.get(at).copied().unwrap_or(0xff);
-        if !self.strobe {
-            self.position = (self.position + 1) & 0x7ff;
-        }
-        v
-    }
-}
-
 pub struct Suzy {
     regs: [u16; COUNT],
     /// $FC52 to $FC6F, by the last digits of the address.
@@ -87,7 +68,7 @@ pub struct Suzy {
     pub go: bool,
     pub buttons: u8,
     pub pause: bool,
-    cart: Cart,
+    pub cart: Cart,
     /// Ticks used by the sprites drawn now.
     time: u32,
     /// The highest number this sprite has hit, and whether it was visible.
@@ -96,11 +77,7 @@ pub struct Suzy {
 }
 
 impl Suzy {
-    pub fn new(cart: Cartridge, boot: &Boot) -> Suzy {
-        let banks = match cart {
-            Cartridge::Rom { banks, .. } => banks,
-            Cartridge::Program { .. } => Default::default(),
-        };
+    pub fn new(cart: Cart) -> Suzy {
         let mut regs = [0; COUNT];
         (regs[HSIZOFF], regs[VSIZOFF]) = (0x7f, 0x7f);
         Suzy {
@@ -114,27 +91,11 @@ impl Suzy {
             go: false,
             buttons: 0,
             pause: false,
-            cart: Cart { banks, page: 0, position: boot.consumed, strobe: false },
+            cart,
             time: 0,
             collision: 0,
             visible: false,
         }
-    }
-
-    /// The address lines of the cartridge, which Mikey drives. Pages are
-    /// selected bit by bit.
-    pub fn strobe(&mut self, on: bool, data: bool) {
-        if on {
-            self.cart.position = 0;
-            if !self.cart.strobe {
-                self.cart.page = self.cart.page << 1 | data as u8;
-            }
-        }
-        self.cart.strobe = on;
-    }
-
-    pub fn select_page(&mut self, page: u8) {
-        (self.cart.page, self.cart.position) = (page, 0);
     }
 
     pub fn read(&mut self, a: u8) -> u8 {
@@ -166,6 +127,7 @@ impl Suzy {
             0x52..=0x6f => self.write_math(a as usize, v),
             0x91 => (self.go, self.everon) = (v & 1 != 0, v & 4 != 0),
             0x92 => self.control = v,
+            0xb2 | 0xb3 => self.cart.write(a as usize & 1, v),
             _ => {}
         }
     }
@@ -489,11 +451,12 @@ impl Suzy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lift_lynx::Cartridge;
 
     fn suzy() -> Suzy {
         let cart = Cartridge::Program { address: 0, bytes: vec![] };
         let boot = cart.boot().unwrap();
-        Suzy::new(cart, &boot)
+        Suzy::new(Cart::new(cart, &boot, None))
     }
 
     fn put(s: &mut Suzy, at: u8, v: &[u8]) {

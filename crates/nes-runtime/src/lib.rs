@@ -29,7 +29,8 @@ pub static CONSOLE: Console = Console {
     width: WIDTH,
     height: HEIGHT,
     fps: 60.0988,
-    insert: |data, saved| Ok(Box::new(Nes::new(data, saved)?)),
+    insert: |data, setup| Ok(Box::new(Nes::new(data, setup.saved)?)),
+    extras: &[],
     cpu: &RP2A03,
 };
 

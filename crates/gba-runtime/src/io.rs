@@ -350,6 +350,7 @@ impl Gba {
             src = src.wrapping_add(src_step);
             dst = dst.wrapping_add(dst_step);
         }
+        self.save.finish_transfer();
         let reload = control >> 5 & 3 == 3;
         self.io.dma[ch] = Dma { src, dst: if reload { self.io.get32(base + 4) & 0x0fff_ffff } else { dst } };
         let repeats = control & 0x200 != 0 && control >> 12 & 3 != 0;

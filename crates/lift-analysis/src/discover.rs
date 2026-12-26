@@ -10,16 +10,21 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub struct Options {
     /// Extra function entry points, for example from an execution trace.
     pub entries: Vec<CodeAddr>,
+    /// Addresses the file says the program holds, such as from relocations.
+    /// Those that analysis does not reach otherwise are taken for functions.
+    pub pointers: Vec<CodeAddr>,
     /// Treat data words that point at function prologues as entry points.
     pub scan_pointers: bool,
     /// For programs that load their code while they run: the number of pictures
     /// to watch them for.
     pub observe: u64,
+    /// The disc in the drive meanwhile.
+    pub disc: Option<std::path::PathBuf>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { entries: vec![], scan_pointers: true, observe: 1200 }
+        Options { entries: vec![], pointers: vec![], scan_pointers: true, observe: 7200, disc: None }
     }
 }
 
@@ -73,6 +78,9 @@ impl Walker<'_> {
                     w.leaders.insert(at);
                     break;
                 }
+                if self.arch.is_data(self.image, at) {
+                    break;
+                }
                 let Some(mut i) = self.arch.lift(self.image, at) else { break };
                 if let Some(f) = from {
                     w.prev.insert(at, f);
@@ -84,6 +92,11 @@ impl Walker<'_> {
                 }
                 w.unlikely |= !doubt && self.arch.is_unlikely(self.image, at);
                 if let Some(a) = self.arch.address_taken(self.image, at) {
+                    if self.image.is_executable(a) {
+                        w.maybe.insert(CodeAddr::new(a, at.mode));
+                    }
+                }
+                for a in self.arch.table_targets(self.image, at) {
                     if self.image.is_executable(a) {
                         w.maybe.insert(CodeAddr::new(a, at.mode));
                     }
@@ -249,7 +262,11 @@ impl Walker<'_> {
             s.bytes
                 .chunks_exact(4)
                 .enumerate()
-                .map(|(i, w)| (s.addr + 4 * i as u64, u32::from_le_bytes(w.try_into().unwrap())))
+                .map(|(i, w)| {
+                    let w = w.try_into().unwrap();
+                    let w = if self.image.big_endian() { u32::from_be_bytes(w) } else { u32::from_le_bytes(w) };
+                    (s.addr + 4 * i as u64, w)
+                })
         });
         let found: BTreeSet<CodeAddr> = words
             .filter(|(a, _)| !in_code(*a))
@@ -367,6 +384,18 @@ fn discover_from(arch: &dyn Architecture, image: &Image, opts: &Options) -> Prog
             }
         }
         covered = merge(covered);
+        let in_code = |a: u64| {
+            let n = covered.partition_point(|r| r.end <= a);
+            covered.get(n).is_some_and(|r| r.contains(&a))
+        };
+        for &c in &opts.pointers {
+            if !in_code(c.addr) && !functions.contains(&c) {
+                let t = walker.walk(c, &functions);
+                if !t.hit_undefined && !t.unlikely {
+                    work.push(c);
+                }
+            }
+        }
         if opts.scan_pointers {
             for c in walker.pointer_candidates(&covered) {
                 // Real code does not run into undefined instructions.

@@ -1,0 +1,11 @@
+[package]
+name = "lift-sm83"
+description = "The Sharp SM83 of the Game Boy: semantics with exact timing, and a small assembler"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lift-core.workspace = true
+
+[lints]
+workspace = true

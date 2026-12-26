@@ -1,0 +1,16 @@
+[package]
+name = "sm83-runtime"
+description = "Library that recompiled Game Boy programs are linked with"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+# Not an rlib: it exports the same symbols as the other runtimes.
+crate-type = ["staticlib"]
+
+[dependencies]
+gb-runtime.workspace = true
+lift-runtime.workspace = true
+
+[lints]
+workspace = true

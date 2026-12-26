@@ -49,6 +49,7 @@ impl Gba {
             4 => self.io_read(a & !1),
             // The save chip has an 8-bit bus: its byte appears on all lanes.
             14 | 15 => self.save.read(a) as u16 * 0x0101,
+            13 if self.save.on_serial_line(a, self.rom.len()) => self.save.read_bit() as u16,
             _ => u16::from_le_bytes(self.read_mem(a & !1)),
         }
     }
@@ -81,6 +82,7 @@ impl Gba {
         match a >> 24 {
             4 => self.io_write16(a & !1, v),
             14 | 15 => self.save.write(a, (v >> (8 * (a & 1))) as u8),
+            13 if self.save.on_serial_line(a, self.rom.len()) => self.save.write_bit(v & 1 != 0),
             _ => self.write_mem(a & !1, v.to_le_bytes()),
         }
     }

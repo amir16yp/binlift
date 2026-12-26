@@ -1,0 +1,11 @@
+[package]
+name = "lift-z80"
+description = "The Zilog Z80: semantics with timing per instruction, and a small assembler"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lift-core.workspace = true
+
+[lints]
+workspace = true

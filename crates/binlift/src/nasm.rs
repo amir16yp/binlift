@@ -110,10 +110,8 @@ fn discover(b: &Binary) -> Code {
                 matches!(i.op, Op::Ret | Op::RetFar | Op::Iret | Op::Jmp).then_some(o + i.len as usize)
             });
             let frames = b.bytes.windows(3).enumerate().filter(|w| w.1 == [0x55, 0x8b, 0xec]).map(|w| w.0);
-            let next: Vec<usize> = found
-                .chain(frames)
-                .filter(|&o| o < b.bytes.len() && !taken[o] && !tried[o])
-                .collect();
+            let next: Vec<usize> =
+                found.chain(frames).filter(|&o| o < b.bytes.len() && !taken[o] && !tried[o]).collect();
             for o in next {
                 tried[o] = true;
                 if looks_like_code(b, mode, o, &taken) {

@@ -16,7 +16,7 @@ const BUILD_CMD: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/templ
 
 /// Whether this is a CD image.
 pub fn detect(bytes: &[u8]) -> bool {
-    bytes.get(16 * SECTOR + 1..16 * SECTOR + 6) == Some(b"CD001")
+    bytes.get(16 * SECTOR + 1..16 * SECTOR + 6) == Some(b"CD001") && !lift_ps1::is_disc(bytes)
 }
 
 /// A file on the disc or the floppy, and where its bytes are in the image.
@@ -291,7 +291,12 @@ pub fn lift(bytes: &[u8], dir: &Path, name: &str, mut progress: impl FnMut(&str)
                 let s = nasm::write(binary, &heading, &dir.join(&source), &work, &mut spellings)?;
                 report.binaries += 1;
                 report.with_code += (s.instructions > 0) as usize;
-                listing += &format!("{source}: {kind}, {} instructions, {} of {} bytes", s.instructions, s.code_bytes, content.len());
+                listing += &format!(
+                    "{source}: {kind}, {} instructions, {} of {} bytes",
+                    s.instructions,
+                    s.code_bytes,
+                    content.len()
+                );
                 // 32 and 64-bit programs also go through LLVM. The image keeps
                 // using the assembly until their output can run on its system.
                 if *kind == "PE program" {

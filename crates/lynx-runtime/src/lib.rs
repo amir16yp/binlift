@@ -2,23 +2,27 @@
 //!
 //! Implemented: the sprite engine with scaling, tilting and collisions,
 //! arithmetic, all timers, the display, sound in stereo, reading cartridges,
-//! and pictures that need the console to be turned. Not implemented: the
-//! serial port, memory for saved games, and cartridges with more than two
-//! banks.
+//! pictures that need the console to be turned, all kinds of cartridges with
+//! their memory for saved games, and the serial port, if several consoles run
+//! at once.
 //!
 //! Where code comes from is explained in [`lift_lynx`]. The firmware is not
 //! needed.
 
+mod cart;
+mod eeprom;
 mod memory;
 mod mikey;
 mod suzy;
+mod uart;
 
+use cart::Cart;
 use lift_lynx::{Cartridge, Rotation, FILE, PATCHED};
 use lift_runtime::sound::Sample;
 use lift_runtime::{Button, Controller, Frame, Inputs};
 use memory::Memory;
 use mikey::{Mikey, CLOCK, FRAME};
-use mos6502_machine::{collect, Bus, Console, Data, WDC65SC02};
+use mos6502_machine::{collect, Bus, Cable, Console, Data, WDC65SC02};
 use suzy::{Suzy, HEIGHT, WIDTH};
 
 const LEVEL: Console = Console {
@@ -34,7 +38,8 @@ const LEVEL: Console = Console {
     width: WIDTH as usize,
     height: HEIGHT as usize,
     fps: CLOCK as f64 / FRAME as f64,
-    insert: |data, _| Ok(Box::new(Lynx::new(data)?)),
+    insert: |data, setup| Ok(Box::new(Lynx::new(data, setup.saved)?)),
+    extras: &[],
     cpu: &WDC65SC02,
 };
 
@@ -94,7 +99,7 @@ enum Place {
 }
 
 impl Lynx {
-    fn new(data: &Data) -> Result<Lynx, String> {
+    fn new(data: &Data, saved: Option<Vec<u8>>) -> Result<Lynx, String> {
         let cart = cartridge(data).ok_or("no Lynx cartridge")?;
         let boot = cart.boot()?;
         let rotation = rotation(&cart);
@@ -104,7 +109,7 @@ impl Lynx {
         Ok(Lynx {
             memory,
             mikey: Mikey::new(rotation),
-            suzy: Suzy::new(cart, &boot),
+            suzy: Suzy::new(Cart::new(cart, &boot, saved)),
             map: 0,
             rotation,
             drawn: 0,
@@ -152,7 +157,11 @@ impl Bus for Lynx {
             }
             Place::Mikey => {
                 self.mikey.sync(now, &self.memory);
-                self.mikey.read(a as u8, now)
+                let v = self.mikey.read(a as u8, now);
+                match self.suzy.cart.line().filter(|_| a as u8 == 0x8b && self.mikey.io_direction & 0x10 == 0) {
+                    Some(line) => v & !0x10 | (line as u8) << 4,
+                    None => v,
+                }
             }
         }
     }
@@ -164,21 +173,25 @@ impl Bus for Lynx {
             Place::Firmware => {}
             Place::Map => {
                 self.map = v;
-                self.memory.changed = true;
+                self.memory.overlays.changed = true;
             }
             Place::Suzy => self.suzy.write(a as u8, v),
             Place::Mikey => {
                 self.mikey.sync(now, &self.memory);
                 self.mikey.write(a as u8, v, now);
                 match a as u8 {
-                    0x87 => self.suzy.strobe(v & 1 != 0, self.mikey.io_data & 2 != 0),
+                    0x87 => self.suzy.cart.strobe(v & 1 != 0, self.mikey.io_data & 2 != 0),
                     0x91 => {
                         if self.suzy.go {
                             self.drawn = now + self.suzy.draw(&mut self.memory) as u64;
                         }
                         self.asleep = now < self.drawn && !self.irq();
                     }
-                    SELECT_PAGE => self.suzy.select_page(v),
+                    SELECT_PAGE => self.suzy.cart.select_page(v),
+                    0x8a | 0x8b => {
+                        let (data, direction) = (self.mikey.io_data, self.mikey.io_direction);
+                        self.suzy.cart.set_line(data & 0x10 != 0, direction & 0x10 != 0);
+                    }
                     _ => {}
                 }
             }
@@ -206,11 +219,11 @@ impl Bus for Lynx {
     fn sync(&mut self, now: u64) {
         self.mikey.sync(now, &self.memory);
         self.asleep &= now < self.drawn && !self.irq();
-        self.memory.changed = false;
+        self.memory.overlays.changed = false;
     }
 
     fn next_event(&self) -> u64 {
-        if self.memory.changed {
+        if self.memory.overlays.changed {
             // Lifted code has to find out before it goes on.
             return 0;
         }
@@ -224,13 +237,21 @@ impl Bus for Lynx {
         false
     }
     fn irq(&self) -> bool {
-        self.mikey.pending != 0
+        self.mikey.pending() != 0
     }
     fn asleep(&self) -> bool {
         self.asleep
     }
     fn set_lifted(&mut self, starts: &[u32]) {
         self.memory.set_lifted(starts);
+    }
+
+    fn save_data(&self) -> Option<&[u8]> {
+        self.suzy.cart.eeprom.as_ref().filter(|e| e.written).map(|e| &*e.bytes)
+    }
+    fn plug_in(&mut self, cable: Cable) -> Result<(), Cable> {
+        self.mikey.plug_in(cable);
+        Ok(())
     }
 
     fn take_frame(&mut self) -> Option<Frame<'_>> {
@@ -267,7 +288,7 @@ mod tests {
     use lift_runtime::Input;
 
     fn lynx() -> Lynx {
-        Lynx::new(&[(FILE, b"\x80\x08\x04\x00\x00\x0eBS93\xea\xea")]).unwrap()
+        Lynx::new(&[(FILE, b"\x80\x08\x04\x00\x00\x0eBS93\xea\xea")], None).unwrap()
     }
 
     #[test]

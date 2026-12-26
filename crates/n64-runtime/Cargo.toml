@@ -1,0 +1,16 @@
+[package]
+name = "n64-runtime"
+description = "Library that recompiled Nintendo 64 programs are linked with"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+# Not an rlib: it exports the same symbols as the other runtimes.
+crate-type = ["staticlib"]
+
+[dependencies]
+lift-runtime.workspace = true
+n64-machine.workspace = true
+
+[lints]
+workspace = true

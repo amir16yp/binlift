@@ -1,0 +1,11 @@
+[package]
+name = "lift-m68k"
+description = "The Motorola 68000, with a small assembler"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lift-core.workspace = true
+
+[lints]
+workspace = true

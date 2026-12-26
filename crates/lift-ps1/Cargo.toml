@@ -1,0 +1,11 @@
+[package]
+name = "lift-ps1"
+description = "PlayStation programs and discs: PS-X EXE, ISO 9660 and the platform"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lift-core.workspace = true
+
+[lints]
+workspace = true

@@ -3,6 +3,7 @@
 frame = $10
 page = $11
 bits = $12
+turn = $13
 screen = $c000
 sum = screen+1600
         .org $0200
@@ -55,7 +56,39 @@ count:  lda #0
         clc
         adc sum
         sta sum
+
+; Change where a call, a jump and two branches go.
+        inc turn
+        lda turn
+        and #1
+        tax
+        lda lows,x
+        sta call+1
+        lda highs,x
+        sta call+2
+        lda ends,x
+        sta leave+1
+        stx hop+1
+        stx skip+1
+call:   jsr five
+        clc
+hop:    bcc on                  ; over the next instruction, every other time
+on:     inc
+skip:   bra add_up
+add_up: inc
+        adc sum
+        sta sum
+leave:  jmp back
+back:   bra main
+more:   inc sum
         bra main
+five:   lda #5
+        rts
+nine:   lda #9
+        rts
+lows:   .byte <five,<nine
+highs:  .byte >five,>nine
+ends:   .byte <back,<more
 
 ; Load a page to $4000.
 load:   sta page

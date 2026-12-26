@@ -4,6 +4,8 @@
 //! any bank of the card, RAM or the hardware. In an image, a bank is where the
 //! code in it expects to be; see [`home`].
 
+pub mod disc;
+
 use lift_6502::opcode::{Mode, Op};
 use lift_6502::HUC6280;
 use lift_core::*;
@@ -15,6 +17,18 @@ pub const BANK: usize = 0x2000;
 /// First image bank that is not part of the card. The hardware's number of the
 /// bank is added to it.
 pub const OTHER_BANKS: u32 = 0x1000;
+/// Code that programs load to RAM is in the image, too. The hardware's number
+/// of the bank follows, and then five bits that count its versions. A version
+/// counts as mapped while all lifted code in it is unchanged.
+pub const CODE_BANKS: u32 = 0x4000;
+/// Image addresses (32 bits, little-endian) of bytes that the program changes
+/// although they are part of such code. They are never lifted.
+pub const PATCHED: u64 = 0x3000_0000;
+
+/// The hardware's number of the bank of RAM that an image bank is a version of.
+pub fn ram_bank(bank: u32) -> Option<u32> {
+    (CODE_BANKS..CODE_BANKS + (0x100 << 5)).contains(&bank).then(|| (bank - CODE_BANKS) >> 5)
+}
 
 /// Street Fighter II', the only card with more than 1M, has its own switch.
 const LARGE: usize = 0x28_0000;
@@ -27,6 +41,21 @@ pub struct Card {
     pub banks: usize,
     /// Writes to $1FF0-$1FF3 of the card select what its upper half shows.
     pub switched: bool,
+    /// For the SuperGrafx, as far as one can tell.
+    pub supergrafx: bool,
+}
+
+/// Whether the program uses hardware that only the SuperGrafx has: its second
+/// video chip and what combines the pictures. In any other program, some of
+/// these bytes may appear by accident, but not all of them.
+fn uses_second_chip(rom: &[u8]) -> bool {
+    let uses = |a: u8| {
+        // Stores, and block transfers with a source and length around it.
+        let store = |w: &[u8]| matches!(w[0], 0x8d | 0x9c | 0x8e | 0x8c) && w[1] == a && w[2] == 0;
+        let block = |w: &[u8]| matches!(w[0], 0xe3 | 0xd3) && w[3] == a && w[4] == 0;
+        rom.windows(5).any(|w| store(w) || block(w))
+    };
+    uses(8) && uses(0xe) && [0x10, 0x12, 0x13].into_iter().all(uses)
 }
 
 impl Card {
@@ -46,16 +75,21 @@ impl Card {
         if rom[BANK - 1] < 0xe0 && rom[BANK - 1].reverse_bits() >= 0xe0 {
             rom.iter_mut().for_each(|b| *b = b.reverse_bits());
         }
-        Ok((Card { banks: rom.len() / BANK, switched: rom.len() == LARGE }, rom))
+        let (banks, switched) = (rom.len() / BANK, rom.len() == LARGE);
+        Ok((Card { banks, switched, supergrafx: uses_second_chip(&rom) }, rom))
     }
 
     pub fn from_header(h: &[u8]) -> Option<Card> {
         let h = h.strip_prefix(MAGIC)?;
-        Some(Card { banks: u16::from_le_bytes([*h.first()?, *h.get(1)?]) as usize, switched: *h.get(2)? != 0 })
+        Some(Card {
+            banks: u16::from_le_bytes([*h.first()?, *h.get(1)?]) as usize,
+            switched: *h.get(2)? != 0,
+            supergrafx: h.get(3).is_some_and(|b| *b != 0),
+        })
     }
 
     fn header(&self) -> Vec<u8> {
-        [MAGIC, &(self.banks as u16).to_le_bytes(), &[self.switched as u8]].concat()
+        [MAGIC, &(self.banks as u16).to_le_bytes(), &[self.switched as u8, self.supergrafx as u8]].concat()
     }
 
     /// The bank of the ROM that is seen as bank `n` (below $80) of the machine.
@@ -239,12 +273,23 @@ mod tests {
     }
 
     #[test]
+    fn supergrafx_programs() {
+        let mut b = rom(2);
+        b[BANK..][..19]
+            .copy_from_slice(&[0x9c, 8, 0, 0x8d, 14, 0, 0x8d, 0x10, 0, 0xe3, 0, 0x40, 0x12, 0, 32, 0, 0x8e, 0x13, 0]);
+        let (card, _) = Card::parse(&b).unwrap();
+        assert!(card.supergrafx && Card::from_header(&card.header()) == Some(card));
+        b[BANK] = 0xad;
+        assert!(!Card::parse(&b).unwrap().0.supergrafx);
+    }
+
+    #[test]
     fn mirrors() {
-        let card = |banks| Card { banks, switched: false };
+        let card = |banks| Card { banks, switched: false, supergrafx: false };
         assert_eq!(card(0x10).rom_bank(0x23, 0), 3);
         assert_eq!([0x21, 0x41, 0x52].map(|n| card(0x30).rom_bank(n, 0)), [1, 0x21, 0x22]);
         assert_eq!([0x21, 0x41].map(|n| card(0x40).rom_bank(n, 0)), [0x21, 0x21]);
-        let large = Card { banks: LARGE / BANK, switched: true };
+        let large = Card { banks: LARGE / BANK, switched: true, supergrafx: false };
         assert_eq!([(0x3f, 3), (0x40, 0), (0x41, 3)].map(|(n, s)| large.rom_bank(n, s)), [0x3f, 0x40, 0x101]);
         assert_eq!(Card::from_header(&large.header()), Some(large));
     }

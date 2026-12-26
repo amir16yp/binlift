@@ -1,0 +1,16 @@
+[package]
+name = "megadrive-machine"
+description = "The Sega Mega Drive around the CPU: video, sound, controllers and dispatch to lifted code"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lift-core.workspace = true
+lift-m68k.workspace = true
+lift-z80.workspace = true
+lift-megadrive.workspace = true
+lift-runtime.workspace = true
+sms-runtime.workspace = true
+
+[lints]
+workspace = true

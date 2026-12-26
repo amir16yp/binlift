@@ -109,7 +109,13 @@ impl<'a> Path<'a> {
 
     /// Collect constant offsets, so that a stack pointer that moved down and up
     /// again compares equal.
-    fn simplify(&mut self, n: Node) -> Node {
+    fn simplify(&mut self, mut n: Node) -> Node {
+        // Constants go second, whichever way the program adds.
+        if let Node::Bin(BinOp::Add, ty, c, x) = n {
+            if self.constant(c).is_some() && self.constant(x).is_none() {
+                n = Node::Bin(BinOp::Add, ty, x, c);
+            }
+        }
         let Node::Bin(op @ (BinOp::Add | BinOp::Sub), ty, x, c) = n else { return n };
         let Some(mut c) = self.constant(c) else { return n };
         if op == BinOp::Sub {
@@ -125,9 +131,14 @@ impl<'a> Path<'a> {
         Node::Bin(BinOp::Add, ty, x, c)
     }
 
-    /// `x + 0` is `x`.
+    /// `x + 0` is `x`, and so is `x` widened and cut down again, as 64-bit
+    /// processors do with 32-bit values.
     fn same(&self, id: Id) -> Id {
         match self.nodes[id] {
+            Node::Cast(CastOp::Trunc, _, to, wide) => match self.nodes[wide] {
+                Node::Cast(CastOp::SExt | CastOp::ZExt, from, _, x) if from == to => x,
+                _ => id,
+            },
             Node::Bin(BinOp::Add, _, x, c) if self.constant(c) == Some(0) => x,
             _ => id,
         }

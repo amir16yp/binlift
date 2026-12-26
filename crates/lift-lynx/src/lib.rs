@@ -42,9 +42,37 @@ pub enum Cartridge {
         rotation: Rotation,
         /// The two chips and the size of their pages.
         banks: [(Vec<u8>, usize); 2],
+        /// What the program sees of them after switching, if it can do that.
+        others: Option<[Vec<u8>; 2]>,
+        eeprom: Option<Eeprom>,
     },
     /// A program that a development tool would send to RAM.
     Program { address: u16, bytes: Vec<u8> },
+}
+
+/// A memory chip of the 93Cx6 family, for saved games.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Eeprom {
+    /// Its size in bytes.
+    pub size: usize,
+    /// How many bits of address follow a command.
+    pub address_bits: u32,
+    /// Whether it is read and written in words, not bytes.
+    pub words: bool,
+}
+
+impl Eeprom {
+    /// From the byte in the header of a file.
+    fn new(v: u8) -> Option<Eeprom> {
+        let n = v as u32 & 7;
+        if !(1..=5).contains(&n) {
+            return None;
+        }
+        let words = v & 0x80 == 0;
+        // Two sizes at a time have the same commands.
+        let address_bits = [6, 8, 8, 10, 10][n as usize - 1] + !words as u32;
+        Some(Eeprom { size: 64 << n, address_bits, words })
+    }
 }
 
 /// What is in memory when the first instruction runs.
@@ -68,15 +96,28 @@ impl Cartridge {
             if sizes.iter().any(|s| *s != 0 && (!s.is_power_of_two() || *s > 2048)) || sizes[0] == 0 {
                 return Err(format!("unexpected page sizes {sizes:?}"));
             }
-            let (first, second) = file[64..].split_at((file.len() - 64).min(sizes[0] * 256));
+            let mut rest = &file[64..];
+            let mut chip = |size: usize| {
+                let (chip, more) = rest.split_at(rest.len().min(size * 256));
+                rest = more;
+                chip.to_vec()
+            };
+            let [first, second] = sizes.map(&mut chip);
+            let others = (file[59] & 1 != 0).then(|| sizes.map(&mut chip));
             let title = file[10..42].iter().take_while(|&&c| c != 0).map(|&c| c as char).collect::<String>();
             let rotation = match file[58] {
                 1 => Rotation::Left,
                 2 => Rotation::Right,
                 _ => Rotation::None,
             };
-            let banks = [(first.to_vec(), sizes[0]), (second.to_vec(), sizes[1])];
-            return Ok(Cartridge::Rom { title: title.trim().into(), rotation, banks });
+            let banks = [(first, sizes[0]), (second, sizes[1])];
+            return Ok(Cartridge::Rom {
+                title: title.trim().into(),
+                rotation,
+                banks,
+                others,
+                eeprom: Eeprom::new(file[60]),
+            });
         }
         if file.get(6..10) == Some(b"BS93") && file.len() > 10 {
             // Big-endian, unlike everything else.
@@ -94,7 +135,13 @@ impl Cartridge {
             && decrypt::loader(file).is_some()
         {
             let banks = [(file.to_vec(), file.len() / 256), (vec![], 0)];
-            return Ok(Cartridge::Rom { title: String::new(), rotation: Rotation::None, banks });
+            return Ok(Cartridge::Rom {
+                title: String::new(),
+                rotation: Rotation::None,
+                banks,
+                others: None,
+                eeprom: None,
+            });
         }
         Err("not a Lynx program".into())
     }
@@ -177,11 +224,15 @@ mod tests {
     fn kinds_of_files() {
         let mut lnx = b"LYNX\x00\x02\x00\x01\x01\x00Some Game".to_vec();
         lnx.resize(64, 0);
-        lnx[58] = 1;
-        lnx.extend(vec![7; 0x2_0000 + 5]);
-        let Cartridge::Rom { title, rotation, banks } = Cartridge::parse(&lnx).unwrap() else { panic!() };
+        (lnx[58], lnx[59], lnx[60]) = (1, 1, 0x81);
+        lnx.extend([vec![7; 0x2_0000], vec![8; 0x1_0000], vec![9; 0x2_0000], vec![10; 5]].concat());
+        let cart = Cartridge::parse(&lnx).unwrap();
+        let Cartridge::Rom { title, rotation, banks, others, eeprom } = cart else { panic!() };
+        assert_eq!(eeprom, Some(Eeprom { size: 128, address_bits: 7, words: false }));
+        assert_eq!(Eeprom::new(5), Some(Eeprom { size: 2048, address_bits: 10, words: true }));
+        assert_eq!(others.unwrap(), [vec![9; 0x2_0000], vec![10; 5]]);
         assert_eq!((title.as_str(), rotation), ("Some Game", Rotation::Left));
-        assert_eq!((banks[0].0.len(), banks[0].1, banks[1].0.len(), banks[1].1), (0x2_0000, 512, 5, 256));
+        assert_eq!((banks[0].0.len(), banks[0].1, banks[1].0.len(), banks[1].1), (0x2_0000, 512, 0x1_0000, 256));
         assert!(LynxRom.load(&lnx).unwrap_err().contains("loader"));
 
         let program = b"\x80\x08\x04\x00\x00\x0dBS93\xea\xea\xea";

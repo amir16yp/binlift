@@ -19,11 +19,22 @@ pub enum Isa {
     Wdc65sc02,
     /// The 65C02 derivative in the PC Engine.
     Huc6280,
+    /// The CPU of the Game Boy, related to the 8080 and Z80.
+    /// The CPU of the Super Nintendo, a 16-bit extension of the 6502.
+    W65c816,
+    Sm83,
+    Z80,
     /// 8086 to 80286 code: 16-bit, with segments.
     X86_16,
     X86,
     X86_64,
     Mips,
+    /// The MIPS CPU of the PSP, with its own instructions besides MIPS II.
+    Allegrex,
+    /// The 64-bit, big endian MIPS III CPU of the Nintendo 64.
+    Vr4300,
+    /// The big endian CPU of the Mega Drive.
+    M68000,
     PowerPc,
     RiscV,
     Wasm,
@@ -40,10 +51,16 @@ impl fmt::Display for Isa {
             Isa::Rp2a03 => "Ricoh 2A03 (6502 without decimal mode)",
             Isa::Wdc65sc02 => "65SC02",
             Isa::Huc6280 => "Hudson HuC6280",
+            Isa::W65c816 => "WDC 65C816",
+            Isa::Sm83 => "Sharp SM83",
+            Isa::Z80 => "Zilog Z80",
             Isa::X86_16 => "x86 (16-bit)",
             Isa::X86 => "x86",
             Isa::X86_64 => "x86-64",
-            Isa::Mips => "MIPS",
+            Isa::Mips => "MIPS I (R3000A)",
+            Isa::Allegrex => "MIPS (PSP Allegrex)",
+            Isa::Vr4300 => "MIPS III (VR4300)",
+            Isa::M68000 => "Motorola 68000",
             Isa::PowerPc => "PowerPC",
             Isa::RiscV => "RISC-V",
             Isa::Wasm => "WebAssembly",
@@ -61,6 +78,14 @@ pub enum PlatformId {
     Atari7800,
     Lynx,
     PcEngine,
+    /// Game Boy and Game Boy Color.
+    GameBoy,
+    Snes,
+    MasterSystem,
+    MegaDrive,
+    PlayStation,
+    Psp,
+    N64,
     Generic,
 }
 
@@ -116,7 +141,13 @@ impl Image {
 
     pub fn read(&self, addr: u64, ty: Ty) -> Option<u64> {
         let b = self.bytes(addr, ty.bytes() as usize)?;
-        Some(b.iter().rev().fold(0, |a, &x| a << 8 | x as u64))
+        let join = |a, &x: &u8| a << 8 | x as u64;
+        Some(if self.big_endian() { b.iter().fold(0, join) } else { b.iter().rev().fold(0, join) })
+    }
+
+    /// Whether the machine stores the most significant byte first.
+    pub fn big_endian(&self) -> bool {
+        matches!(self.isa, Isa::Vr4300 | Isa::M68000)
     }
 
     /// Whether any of `len` bytes is in a hole.
@@ -156,7 +187,7 @@ impl Image {
     /// the stack.
     pub fn may_be_table(&self, from: CodeAddr, addr: u64) -> bool {
         let segment = self.resolve(from, addr).and_then(|a| self.segment(a));
-        segment.is_some_and(|s| s.read_only || self.in_code_bank(s, addr))
+        segment.is_some_and(|s| s.read_only || self.in_code_ram(s, addr))
     }
 
     /// An entry of a jump table as it was when the code was loaded. Good for
@@ -164,13 +195,15 @@ impl Image {
     pub fn read_table_from(&self, from: CodeAddr, addr: u64, ty: Ty) -> Option<u64> {
         self.read_const_from(from, addr, ty).or_else(|| {
             let a = self.resolve(from, addr)?;
-            let readable = self.in_code_bank(self.segment(a)?, addr) && !self.is_volatile(a, ty.bytes() as u64);
+            let readable = self.in_code_ram(self.segment(a)?, addr) && !self.is_volatile(a, ty.bytes() as u64);
             readable.then(|| self.read(a, ty)).flatten()
         })
     }
 
-    fn in_code_bank(&self, s: &Segment, cpu: u64) -> bool {
-        self.banking.is_some() && s.executable && (0x200..0x1_0000).contains(&cpu)
+    /// Whether `s` holds code that was loaded to RAM, tables included.
+    fn in_code_ram(&self, s: &Segment, cpu: u64) -> bool {
+        let banked = self.banking.is_some() && (0x200..0x1_0000).contains(&cpu);
+        s.executable && (banked || matches!(self.platform, PlatformId::PlayStation | PlatformId::Psp | PlatformId::N64))
     }
 
     /// All code that CPU address `addr` might refer to, most likely first.

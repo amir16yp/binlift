@@ -1,0 +1,12 @@
+[package]
+name = "lift-snes"
+description = "Super Nintendo cartridges for the lifter"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lift-core.workspace = true
+lift-65816.workspace = true
+
+[lints]
+workspace = true

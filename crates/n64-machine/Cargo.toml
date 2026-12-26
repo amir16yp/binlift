@@ -1,0 +1,15 @@
+[package]
+name = "n64-machine"
+description = "The Nintendo 64 around the CPU: memory, video, sound, DMA, controllers, saves"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lift-core.workspace = true
+lift-gpu.workspace = true
+lift-mips.workspace = true
+lift-n64.workspace = true
+lift-runtime.workspace = true
+
+[lints]
+workspace = true

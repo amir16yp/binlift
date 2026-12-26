@@ -86,16 +86,24 @@ struct Guest {
     programs: Vec<PathBuf>,
     /// How many instructions may be interpreted.
     interpreted: u64,
+    /// More arguments for the runtime.
+    options: Vec<String>,
+    /// Whether each program keeps what it saves.
+    saves: bool,
 }
 
 impl Guest {
     fn new(name: &str, format: &str, rom: Vec<u8>) -> Guest {
+        Guest::with(name, format, rom, &Options::default())
+    }
+
+    fn with(name: &str, format: &str, rom: Vec<u8>, options: &Options) -> Guest {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("rom.bin"), &rom).unwrap();
         let mut programs = vec![];
         for undo in ["", "all"] {
-            let l = lift(&rom, &Options::default(), &select_transforms(undo).unwrap()).unwrap();
+            let l = lift(&rom, options, &select_transforms(undo).unwrap()).unwrap();
             assert_eq!(l.image.format, format);
             if Command::new("clang").arg("--version").output().is_err() {
                 eprintln!("only interpreted: needs clang");
@@ -107,12 +115,13 @@ impl Guest {
             build(&out, &exe, "1").unwrap();
             programs.push(exe);
         }
-        Guest { rom, dir, programs, interpreted: 0 }
+        Guest { rom, dir, programs, interpreted: 0, options: vec![], saves: false }
     }
 
     /// The sound of a run, which must be the same however the program is run.
     fn listen(&self) -> [usize; 2] {
-        let args = ["--headless", "--frames", "90"].map(String::from);
+        let mut args = ["--headless", "--frames", "90"].map(String::from).to_vec();
+        args.extend(self.options.iter().cloned());
         let wav = self.dir.join("interpreted.wav");
         let config = Config { wav: Some(wav.clone()), ..Config::parse(args.clone()).unwrap() };
         interpret(&self.rom, config).unwrap();
@@ -137,14 +146,21 @@ impl Guest {
         for h in hold {
             args.extend(["--hold".to_string(), h.to_string()]);
         }
+        args.extend(self.options.iter().cloned());
+        let save = |program: &Path| self.saves.then(|| program.with_extension("sav"));
         let mut config = Config::parse(args.clone()).unwrap();
         config.screenshot = Some(shot.clone());
+        config.save = save(&shot);
         interpret(&self.rom, config).unwrap();
         let expected = Picture::read(&shot);
         for program in &self.programs {
             let shot = program.with_extension("ppm");
-            let out =
-                Command::new(program).args(&args).args(["--verbose", "--screenshot"]).arg(&shot).output().unwrap();
+            let mut command = Command::new(program);
+            command.args(&args).args(["--verbose", "--screenshot"]).arg(&shot);
+            if let Some(path) = save(program) {
+                command.arg("--save").arg(path);
+            }
+            let out = command.output().unwrap();
             let log = String::from_utf8_lossy(&out.stderr).into_owned();
             assert!(out.status.success() && !log.contains("stopped"), "{log}");
             let line = log.lines().find_map(|l| l.strip_prefix(&format!("{frames} frames, "))).expect(&log);
@@ -157,6 +173,11 @@ impl Guest {
         }
         expected
     }
+}
+
+/// Pixels as the bits of a byte, one every `step`.
+fn byte(p: &Picture, x: usize, y: usize, step: usize) -> u32 {
+    (0..8).fold(0, |v, b| v << 1 | (p.at(x + b * step, y) == 0xffffff) as u32)
 }
 
 fn nes(mapper: u8, banks: &[Vec<u8>]) -> Vec<u8> {
@@ -353,12 +374,168 @@ fn lynx_cartridge_with_overlays() {
         rom.extend(code);
     }
     let mut g = Guest::new("lynx_cart", "Atari Lynx ROM", rom);
-    // The instructions that change: one in the loader, for each byte, and one in
-    // the program, for each frame. Then two of the firmware.
-    g.interpreted = 1024 + 19 + 2;
+    // The loader and the program change operands, which lifted code reads. Only
+    // two instructions of the firmware are left.
+    g.interpreted = 2;
     let p = g.play(20, &[]);
     for (n, want) in [0x33, 0xa5].into_iter().enumerate() {
         let got = (0..8).fold(0, |v, b| v << 1 | (p.at(n * 32 + b * 2, 10) == 0xffffff) as u32);
         assert_eq!(got, want, "result {n}");
     }
+}
+
+#[test]
+fn lynx_consoles_on_a_cable() {
+    let code = guest_for!(&WDC65SC02, "lynx_link.s");
+    let mut rom = vec![0x80, 0x08, 0x04, 0x00];
+    rom.extend((code.len() as u16 + 10).to_be_bytes());
+    rom.extend(b"BS93");
+    rom.extend(code);
+    let mut g = Guest::new("lynx_link", "Atari Lynx ROM", rom);
+    g.options = ["--link", "2"].map(String::from).to_vec();
+    let p = g.play(12, &["right@5", "2:a@5"]);
+    assert_eq!((p.width, p.bytes.len()), (320, 320 * 102 * 3), "side by side");
+    assert_eq!([0, 160].map(|x| byte(&p, x, 10, 2)), [1, 0x10], "each shows the other's");
+    let p = g.play(12, &["right@5"]);
+    assert_eq!([0, 160].map(|x| byte(&p, x, 10, 2)), [0, 0x10]);
+}
+
+#[test]
+fn lynx_cartridge_with_eeprom() {
+    let mut rom = b"LYNX\x00\x04\x00\x00\x01\x00".to_vec();
+    rom.resize(64, 0);
+    rom[60] = 1;
+    let mut page = LYNX_LOADER.to_vec();
+    page.extend(guest_for!(&WDC65SC02, "lynx_loader.s"));
+    page.resize(1024, 0xff);
+    rom.extend(page);
+    rom.extend(guest_for!(&WDC65SC02, "lynx_save.s"));
+    let mut g = Guest::new("lynx_save", "Atari Lynx ROM", rom);
+    for name in ["interpreted", "program", "programall"] {
+        let _ = std::fs::remove_file(g.dir.join(name).with_extension("sav"));
+    }
+    g.interpreted = 1024 + 2;
+    assert_eq!(byte(&g.play(4, &[]), 0, 10, 2), 2, "as it was empty");
+    g.saves = true;
+    for run in 1..4 {
+        assert_eq!(byte(&g.play(4, &[]), 0, 10, 2), 3 * run - 1, "run {run}");
+    }
+}
+
+#[test]
+fn pc_engine_disc_with_music_and_overlays() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("pce_disc");
+    std::fs::create_dir_all(&dir).unwrap();
+    // Three seconds of 441 Hz, and then the data.
+    let mut disc: Vec<u8> = vec![];
+    for n in 0..3 * 44_100 {
+        let v: i16 = if n / 50 % 2 == 0 { 12_000 } else { -12_000 };
+        disc.extend([v.to_le_bytes(), v.to_le_bytes()].concat());
+    }
+    let sector = |mut b: Vec<u8>| {
+        b.resize(2048, 0);
+        b
+    };
+    for s in [
+        vec![],
+        b"PC Engine CD-ROM SYSTEM".to_vec(),
+        guest_for!(&HUC6280, "pce_disc1.s"),
+        guest_for!(&HUC6280, "pce_disc2.s"),
+    ] {
+        disc.extend(sector(s));
+    }
+    std::fs::write(dir.join("disc.bin"), disc).unwrap();
+    let cue = dir.join("disc.cue");
+    let sheet = "FILE \"disc.bin\" BINARY\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n  \
+        TRACK 02 MODE1/2048\n    INDEX 01 00:03:00\n";
+    std::fs::write(&cue, sheet).unwrap();
+
+    let options = Options { disc: Some(cue.clone()), observe: 100, ..Options::default() };
+    let mut g = Guest::with("pc_engine_cd", "PC Engine HuCard", guest_for!(&HUC6280, "pce_card.s"), &options);
+    g.options = vec!["--disc".into(), cue.display().to_string()];
+    let p = g.play(40, &[]);
+    assert_eq!([128, 256].map(|x| byte(&p, x + 8, 40, 16)), [0x33, 0xa5]);
+    assert!(matches!(g.listen(), [440..=442, 440..=442]), "{:?}", g.listen());
+}
+
+#[test]
+fn supergrafx_with_saves_and_six_buttons() {
+    let mut g = Guest::new("supergrafx", "PC Engine HuCard", guest_for!(&HUC6280, "supergrafx.s"));
+    for name in ["interpreted", "program", "programall"] {
+        let _ = std::fs::remove_file(g.dir.join(name).with_extension("sav"));
+    }
+    g.options = ["--with", "supergrafx", "--with", "six-buttons"].map(String::from).to_vec();
+    g.saves = true;
+    let p = g.play(10, &["y@4", "a@4"]);
+    assert_eq!([128, 256].map(|x| byte(&p, x + 8, 40, 16)), [1, 0b1101]);
+    assert_eq!((p.at(136, 40), p.at(136, 56)), (0xff0000, 0), "the bar is behind");
+    let p = g.play(10, &["l@4", "r@4"]);
+    assert_eq!([128, 256].map(|x| byte(&p, x + 8, 40, 16)), [2, 0b0011]);
+}
+
+/// Assemble a cartridge and give its header a checksum.
+fn game_boy(source: &str) -> Vec<u8> {
+    let mut rom = lift_sm83::asm::assemble(source).unwrap().0;
+    // Whole powers of two, as cartridges have.
+    rom.resize(rom.len().next_power_of_two(), 0xff);
+    rom[0x14d] = rom[0x134..0x14d].iter().fold(0u8, |s, &x| s.wrapping_sub(x).wrapping_sub(1));
+    rom
+}
+
+#[test]
+fn game_boy_banks_interrupts_sprites_and_sound() {
+    let rom = game_boy(include_str!("guest/sm83/gameboy.s"));
+    let mut g = Guest::new("game_boy", "Game Boy ROM", rom);
+    // The routine for sprite DMA runs from high RAM.
+    g.interpreted = 100;
+    g.saves = true;
+    for program in &g.programs {
+        let _ = std::fs::remove_file(program.with_extension("sav"));
+    }
+    let _ = std::fs::remove_file(g.dir.join("interpreted.sav"));
+    let p = g.play(40, &["a", "start"]);
+    assert_eq!((p.width, p.bytes.len()), (160, 160 * 144 * 3));
+    let row = |n: usize| byte(&p, 4, n * 8 + 4, 8) ^ 0xff;
+    let want = [0x5a, 0xa5, 0x47, 0xc3, 10, 12, 0xd6, 1];
+    assert_eq!(std::array::from_fn::<_, 8, _>(row), want);
+    assert_eq!(p.runs(100, 0x000000), [(120, 8)], "the sprite");
+    assert_eq!(p.runs(130, 0x000000), [(80, 80)], "the window");
+    assert_eq!(g.listen(), [880, 440]);
+}
+
+#[test]
+fn game_boy_color_palettes_banks_and_speed() {
+    let g = Guest::new("game_boy_color", "Game Boy Color ROM", game_boy(include_str!("guest/sm83/gbc.s")));
+    let p = g.play(20, &[]);
+    let row = |n: usize| byte(&p, 4, n * 8 + 4, 8) ^ 0xff;
+    assert_eq!(std::array::from_fn::<_, 4, _>(row), [0x11, 0x21, 0xfe, 12]);
+    let (red, green, blue) = (0xff0000, 0x00ff00, 0x0000ff);
+    assert_eq!(p.runs(4, red), [(24, 8), (56, 8)]);
+    assert_eq!(p.runs(12, green), [(16, 8), (56, 8)]);
+    assert_eq!(p.runs(100, blue), [(120, 8)], "the sprite");
+}
+
+#[test]
+fn master_system_banks_interrupts_sprites_and_sound() {
+    let rom = lift_z80::asm::assemble(include_str!("guest/z80/sms.s")).unwrap().0;
+    assert_eq!(rom.len(), 0x1_0000);
+    let mut g = Guest::new("master_system", "Master System ROM", rom);
+    // The routine copied to RAM.
+    g.interpreted = 100;
+    g.saves = true;
+    for name in ["interpreted", "program", "programall"] {
+        let _ = std::fs::remove_file(g.dir.join(name).with_extension("sav"));
+    }
+    let p = g.play(20, &["a", "b", "start"]);
+    assert_eq!((p.width, p.bytes.len()), (256, 256 * 192 * 3));
+    let row = |n: usize| byte(&p, 4, n * 8 + 4, 8);
+    // 0x58 + 0x65 is 123 in decimal digits, which leaves 0x23; the last entry
+    // of the table is added to that.
+    let want = [0x5a, 0xa5, 0x47, 0xc3, 0x30, 1, 1, 0xc0];
+    assert_eq!(std::array::from_fn::<_, 8, _>(row), want);
+    let white = 0xffffff;
+    assert_eq!(p.runs(99, white), [(160, 8)], "the stripe");
+    assert_eq!(p.runs(101, white), [(168, 8)], "scrolled by the line interrupt");
+    assert_eq!(p.runs(104, 0xff0000), [(120, 8)], "the sprite");
+    assert!(matches!(g.listen(), [440..=441, 440..=441]), "{:?}", g.listen());
 }

@@ -1,0 +1,15 @@
+[package]
+name = "ps1-machine"
+description = "The PlayStation around the CPU: GPU, GTE, SPU, CD-ROM, DMA, timers, pads, BIOS"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lift-core.workspace = true
+lift-gpu.workspace = true
+lift-mips.workspace = true
+lift-ps1.workspace = true
+lift-runtime.workspace = true
+
+[lints]
+workspace = true

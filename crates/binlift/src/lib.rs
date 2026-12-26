@@ -7,15 +7,17 @@ mod interpret;
 mod nasm;
 mod observe;
 pub mod output;
+mod overlays;
 pub mod rebuild;
 pub mod registry;
 
 pub use interpret::interpret;
+pub use overlays::Overlay;
 
 use anyhow::{bail, Context as _, Result};
 use lift_analysis::transform::Context;
 use lift_analysis::{discover, Options, Transform, TRANSFORMS};
-use lift_core::{Architecture, Asset, Image, Platform, PlatformId, Program};
+use lift_core::{Architecture, Asset, CodeAddr, Image, Platform, Program};
 use std::ops::Range;
 
 /// Everything known about a lifted executable.
@@ -24,6 +26,8 @@ pub struct Lifted {
     pub arch: &'static dyn Architecture,
     pub platform: &'static dyn Platform,
     pub program: Program,
+    /// Code that the program loads while running.
+    pub overlays: Vec<Overlay>,
     /// Name and number of rewritten sites of each transform that ran.
     pub applied: Vec<(&'static str, usize)>,
     /// What transforms found, by transform.
@@ -67,9 +71,9 @@ pub fn lift_with(
     };
     let platform = registry::platform(image.platform);
     let mut options = options.clone();
-    if image.platform == PlatformId::Lynx {
-        options.entries.extend(observe::add_code(&mut image, arch, platform, &options)?);
-    }
+    let loaded = observe::add_code(&mut image, arch, platform, &options)?;
+    options.entries.extend(loaded);
+    let overlays = overlays::add(&mut image, arch, platform, &mut options);
     let mut program = discover(arch, platform, &image, &options);
     let data = data_ranges(&image, &program);
     let assets = platform.extract_assets(&image, &data);
@@ -84,7 +88,7 @@ pub fn lift_with(
     let cx = Context { arch, image: &image, facts: &facts };
     let applied = transforms.iter().map(|t| (t.name(), t.run(&mut program, &cx))).collect();
     let reports = transforms.iter().filter_map(|t| Some((t.name(), t.report(&program, &cx)?))).collect();
-    Ok(Lifted { image, arch, platform, program, applied, reports, data, assets })
+    Ok(Lifted { image, arch, platform, program, overlays, applied, reports, data, assets })
 }
 
 fn data_ranges(image: &Image, p: &Program) -> Vec<Range<u64>> {
@@ -111,6 +115,9 @@ fn data_ranges(image: &Image, p: &Program) -> Vec<Range<u64>> {
 impl Lifted {
     /// LLVM modules; the first holds the entry point.
     pub fn llvm(&self) -> Vec<String> {
-        lift_llvm::Emitter::new(self.arch, self.platform, &self.image, &self.program).code()
-    }
+        let mut emitter = lift_llvm::Emitter::new(self.arch, self.platform, &self.image, &self.program);
+        for o in &self.overlays {
+            emitter.overlay(&o.image, &o.program);
+        }
+        emitter.code()    }
 }

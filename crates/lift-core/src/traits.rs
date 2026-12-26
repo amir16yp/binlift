@@ -64,6 +64,11 @@ pub trait CodeSource {
     fn switch(&self) -> Option<Switch> {
         None
     }
+    /// Whether the program changes the byte at `addr`, so that code lifted from
+    /// it has to read it when it runs. Live memory has what is there now.
+    fn patched(&self, _addr: u64) -> bool {
+        false
+    }
 }
 
 impl CodeSource for Image {
@@ -83,6 +88,9 @@ impl CodeSource for Image {
     }
     fn switch(&self) -> Option<Switch> {
         self.banking.as_ref()?.switch
+    }
+    fn patched(&self, addr: u64) -> bool {
+        self.segment(addr).is_some_and(|s| s.executable && !s.read_only) && self.is_volatile(addr, 1)
     }
 }
 
@@ -106,6 +114,11 @@ pub trait Architecture: Sync {
     fn is_unlikely(&self, _code: &dyn CodeSource, _at: CodeAddr) -> bool {
         false
     }
+    /// A word that is certainly not code, such as a pointer, so that walking
+    /// stops rather than run into the data after a call that never returns.
+    fn is_data(&self, _code: &dyn CodeSource, _at: CodeAddr) -> bool {
+        false
+    }
     /// The address the bus uses for a load. By default the low bits are ignored,
     /// as on CPUs that cannot access misaligned data.
     fn bus_address(&self, addr: u64, ty: Ty) -> u64 {
@@ -117,6 +130,11 @@ pub trait Architecture: Sync {
     /// of a function called through a pointer later.
     fn address_taken(&self, _code: &dyn CodeSource, _at: CodeAddr) -> Option<u64> {
         None
+    }
+    /// Where a jump table used by the instruction may lead, for tables that
+    /// the general analysis cannot follow. They become entry points.
+    fn table_targets(&self, _code: &dyn CodeSource, _at: CodeAddr) -> Vec<u64> {
+        vec![]
     }
     /// Cheap test for a compiler-generated function prologue.
     fn is_prologue(&self, code: &dyn CodeSource, at: CodeAddr) -> bool;

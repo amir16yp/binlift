@@ -1,0 +1,12 @@
+[package]
+name = "lift-n64"
+description = "Nintendo 64 ROMs and the platform"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lift-core.workspace = true
+lift-mips.workspace = true
+
+[lints]
+workspace = true

@@ -108,7 +108,9 @@ pub fn install_windows(dir: &Path, wide: bool, program: &str, dll: &str, custom:
             .iter()
             .find_map(|profile| find_runtime(&format!("{target}/{profile}/{RUNTIME}")).ok())
             .with_context(|| {
-                format!("the 32-bit {RUNTIME} is not built; run `cargo build --release -p pe-runtime --target {target}`")
+                format!(
+                    "the 32-bit {RUNTIME} is not built; run `cargo build --release -p pe-runtime --target {target}`"
+                )
             })?,
     };
     add_runtime(dir, &from, RUNTIME)?;

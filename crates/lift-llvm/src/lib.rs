@@ -21,6 +21,11 @@
 //!
 //! The runtime must provide the `blrt_*` functions declared in the prelude and
 //! one function per architecture intrinsic the program uses.
+//!
+//! Code that a program loads while running can be added as
+//! [overlays](Emitter::overlay), each a program of its own. Its functions are
+//! listed with the overlay's number above bit 31 of their key. Calls within an
+//! overlay are direct, those out of it go through the dispatcher.
 
 mod sync;
 
@@ -50,6 +55,9 @@ pub struct Emitter<'a> {
     image: &'a Image,
     program: &'a Program,
     symbols: BTreeMap<CodeAddr, String>,
+    /// Added to the keys in the function table.
+    tag: u64,
+    overlays: Vec<Emitter<'a>>,
 }
 
 /// One emitted function and what it needs declared.
@@ -111,9 +119,18 @@ impl Body<'_> {
 impl<'a> Emitter<'a> {
     pub fn new(arch: &'a dyn Architecture, platform: &'a dyn Platform, image: &'a Image, program: &'a Program) -> Self {
         let symbols = program.functions.iter().map(|(a, f)| (*a, symbol(f))).collect();
-        Emitter { arch, platform, image, program, symbols }
+        Emitter { arch, platform, image, program, symbols, tag: 0, overlays: vec![] }
     }
 
+    /// Also emit `program`, lifted from `image`, as code that is at its
+    /// addresses only at times.
+    pub fn overlay(&mut self, image: &'a Image, program: &'a Program) {
+        let number = self.overlays.len() + 1;
+        let mut e = Emitter::new(self.arch, self.platform, image, program);
+        e.tag = (number as u64) << 32;
+        e.symbols.values_mut().for_each(|s| *s += &format!(".o{number}"));
+        self.overlays.push(e);
+    }
     /// Address and mode packed into one integer.
     fn key(&self, a: CodeAddr) -> u64 {
         a.addr | (a.mode as u64) << self.arch.layout().mode_shift
@@ -126,43 +143,51 @@ impl<'a> Emitter<'a> {
     /// Emit the code as one or more modules, to be compiled separately and
     /// linked together.
     pub fn code(&self) -> Vec<String> {
-        let functions: Vec<&Function> = self.program.functions.values().collect();
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let units: Vec<Unit> = std::thread::scope(|s| {
-            let chunks = functions.chunks(functions.len().div_ceil(threads).max(1));
-            let jobs: Vec<_> =
-                chunks.map(|c| s.spawn(|| c.iter().map(|f| self.function(f)).collect::<Vec<_>>())).collect();
-            jobs.into_iter().flat_map(|j| j.join().expect("emitter thread panicked")).collect()
-        });
+        let parts: Vec<(&Emitter, Vec<Unit>)> =
+            std::iter::once(self).chain(&self.overlays).map(|e| (e, e.units())).collect();
 
         let mut table = BTreeMap::new();
-        for u in &units {
-            for a in &u.entries {
-                // A function's own entry takes precedence over the same
-                // address reached inside another one.
-                if *a == u.at || !self.symbols.contains_key(a) {
-                    table.entry(self.key(*a)).or_insert(u.name);
+        for (e, units) in &parts {
+            for u in units {
+                for a in &u.entries {
+                    // A function's own entry takes precedence over the same
+                    // address reached inside another one.
+                    if *a == u.at || !e.symbols.contains_key(a) {
+                        table.entry(e.tag | e.key(*a)).or_insert(u.name);
+                    }
                 }
             }
         }
 
         let mut modules = vec![self.main_module(&table)];
-        let mut rest = units.as_slice();
-        while !rest.is_empty() {
-            let mut size = 0;
-            let fits = |u: &&Unit| {
-                let room = size < MODULE_BYTES;
-                size += u.text.len();
-                room
-            };
-            let n = rest.iter().take_while(fits).count();
-            let (now, later) = rest.split_at(n);
-            modules.push(self.module(now));
-            rest = later;
+        for (e, units) in &parts {
+            let mut rest = units.as_slice();
+            while !rest.is_empty() {
+                let mut size = 0;
+                let fits = |u: &&Unit| {
+                    let room = size < MODULE_BYTES;
+                    size += u.text.len();
+                    room
+                };
+                let n = rest.iter().take_while(fits).count();
+                let (now, later) = rest.split_at(n);
+                modules.push(e.module(now));
+                rest = later;
+            }
         }
         modules
     }
 
+    fn units(&self) -> Vec<Unit<'_>> {
+        let functions: Vec<&Function> = self.program.functions.values().collect();
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        std::thread::scope(|s| {
+            let chunks = functions.chunks(functions.len().div_ceil(threads).max(1));
+            let jobs: Vec<_> =
+                chunks.map(|c| s.spawn(|| c.iter().map(|f| self.function(f)).collect::<Vec<_>>())).collect();
+            jobs.into_iter().flat_map(|j| j.join().expect("emitter thread panicked")).collect()
+        })
+    }
     fn module(&self, units: &[Unit]) -> String {
         let mut out = self.prelude();
         let externs: BTreeMap<_, _> = units.iter().flat_map(|u| &u.externs).collect();
@@ -306,13 +331,16 @@ refuse:
     /// execution, to continue afterwards.
     fn entry_points(&self, f: &Function) -> BTreeSet<CodeAddr> {
         let mut out = f.entry_points();
-        if self.arch.layout().tick_every_block {
+        // A switch may be reached through a jump whose targets were not all
+        // recognised, so a function with one can be entered at any block.
+        let switches = self.program.jump_tables.iter().any(|t| f.blocks.values().any(|b| b.last().at == t.at));
+        if self.arch.layout().tick_every_block || switches {
             out.extend(f.blocks.keys());
         }
         out
     }
 
-    fn function(&self, f: &'a Function) -> Unit<'_> {
+    fn function<'s>(&'s self, f: &'s Function) -> Unit<'s> {
         let ticks = self.tick_points(f);
         let entries = self.entry_points(f);
         let mut b = Body {

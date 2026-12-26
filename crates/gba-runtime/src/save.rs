@@ -1,9 +1,14 @@
 //! Battery-backed cartridge memory.
 
+mod eeprom;
+
+use eeprom::Eeprom;
+
 pub enum Save {
     None,
     Sram { data: Vec<u8>, dirty: bool },
     Flash(Flash),
+    Eeprom(Eeprom),
 }
 
 pub struct Flash {
@@ -27,6 +32,9 @@ fn contains(rom: &[u8], s: &[u8]) -> bool {
 impl Save {
     /// Choose the chip by the SDK's library identification string.
     pub fn detect(rom: &[u8], saved: Option<Vec<u8>>) -> Save {
+        if contains(rom, b"EEPROM_V") {
+            return Save::Eeprom(Eeprom::new(saved));
+        }
         let sized = |n: usize| {
             let mut d = saved.unwrap_or_default();
             d.resize(n, 0xff);
@@ -58,14 +66,42 @@ impl Save {
     pub fn modified(&self) -> Option<&[u8]> {
         match self {
             Save::Sram { data, dirty: true } | Save::Flash(Flash { data, dirty: true, .. }) => Some(data),
+            Save::Eeprom(e) if e.dirty => Some(&e.data),
             _ => None,
+        }
+    }
+
+    /// Whether the chip answers at `a`, which is above the ROM. Beside a ROM of
+    /// more than 16 MB it has only the last 256 bytes.
+    pub fn on_serial_line(&self, a: u32, rom_size: usize) -> bool {
+        matches!(self, Save::Eeprom(_)) && a >> 24 == 0x0d && (rom_size <= 0x100_0000 || a >= 0x0dff_ff00)
+    }
+
+    pub fn read_bit(&mut self) -> bool {
+        match self {
+            Save::Eeprom(e) => e.read(),
+            _ => true,
+        }
+    }
+
+    pub fn write_bit(&mut self, bit: bool) {
+        if let Save::Eeprom(e) = self {
+            e.write(bit);
+        }
+    }
+
+    /// A DMA transfer has ended.
+    pub fn finish_transfer(&mut self) {
+        if let Save::Eeprom(e) = self {
+            e.finish();
         }
     }
 
     pub fn read(&self, a: u32) -> u8 {
         let a = a as usize & 0xffff;
         match self {
-            Save::None => 0xff,
+            // The EEPROM is not on this bus.
+            Save::None | Save::Eeprom(_) => 0xff,
             Save::Sram { data, .. } => data[a & 0x7fff],
             // Macronix 128K or Panasonic 64K.
             Save::Flash(f) if f.identify && a < 2 => {
@@ -82,7 +118,7 @@ impl Save {
     pub fn write(&mut self, a: u32, v: u8) {
         let a = a as usize & 0xffff;
         match self {
-            Save::None => {}
+            Save::None | Save::Eeprom(_) => {}
             Save::Sram { data, dirty } => {
                 data[a & 0x7fff] = v;
                 *dirty = true;
@@ -136,6 +172,40 @@ impl Flash {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eeprom_requests() {
+        let send = |s: &mut Save, bits: &str| {
+            bits.bytes().filter(|b| *b != b' ').for_each(|b| s.write_bit(b == b'1'));
+            s.finish_transfer();
+        };
+        let receive = |s: &mut Save| {
+            (0..4).for_each(|_| assert!(!s.read_bit()));
+            (0..64).fold(0u64, |v, _| v << 1 | s.read_bit() as u64)
+        };
+        let value = 0x0123_4567_89ab_cdefu64;
+
+        // A 6-bit address: the small chip.
+        let mut s = Save::detect(b"..EEPROM_V124..", None);
+        send(&mut s, &format!("10 000011 {value:064b} 0"));
+        assert!(s.read_bit(), "ready");
+        assert_eq!(s.modified().map(<[u8]>::len), Some(0x200));
+        assert_eq!(s.modified().unwrap()[24..32], value.to_be_bytes());
+        send(&mut s, "11 000011 0");
+        assert_eq!(receive(&mut s), value);
+        assert!(s.read_bit());
+
+        // A 14-bit address, and what was saved before.
+        let mut saved = vec![0; 0x2000];
+        saved[8..16].copy_from_slice(&value.to_be_bytes());
+        let mut s = Save::detect(b"..EEPROM_V124..", Some(saved));
+        send(&mut s, "11 11110000000001 0");
+        assert_eq!(receive(&mut s), value);
+        assert!(s.modified().is_none());
+        assert!(s.on_serial_line(0x0d00_0000, 0x80_0000));
+        assert!(!s.on_serial_line(0x0d00_0000, 0x200_0000));
+        assert!(s.on_serial_line(0x0dff_ff00, 0x200_0000));
+    }
 
     #[test]
     fn flash_commands() {

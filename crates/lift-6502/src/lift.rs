@@ -239,31 +239,54 @@ impl Lifter<'_> {
         self.b.cmp(CmpOp::Ule, c16(0x100), d)
     }
 
-    fn operand(&mut self, mode: Mode, raw: u16) -> Operand {
+    /// The memory operand of an instruction with the operand bytes `raw`, or
+    /// `live` if the program changes them.
+    fn operand(&mut self, mode: Mode, raw: u16, live: Option<Val>) -> Operand {
         let fixed = |a: u16| Operand { addr: c16(a), range: (a, a), crossed: Val::i1(false) };
+        let low = match live {
+            Some(v) => self.b.trunc(v, Ty::I8),
+            None => c8(raw as u8),
+        };
         let zp = |l: &mut Self, r| {
             let i = l.r8(r);
-            let a = l.b.add(c8(raw as u8), i);
+            let a = l.b.add(low, i);
             let base = l.cpu.zero_page();
             Operand { addr: l.zero_page(a), range: (base, base + 0xff), crossed: Val::i1(false) }
         };
         match mode {
-            Mode::Zp => fixed(raw | self.cpu.zero_page()),
-            Mode::Abs => fixed(raw),
+            Mode::Zp if live.is_none() => fixed(raw | self.cpu.zero_page()),
+            Mode::Zp => {
+                let base = self.cpu.zero_page();
+                Operand { addr: self.zero_page(low), range: (base, base + 0xff), crossed: Val::i1(false) }
+            }
+            Mode::Abs => match live {
+                None => fixed(raw),
+                Some(addr) => Operand { addr, range: (0, 0xffff), crossed: Val::i1(false) },
+            },
             Mode::Zpx => zp(self, X),
             Mode::Zpy => zp(self, Y),
-            Mode::Abx => self.index(raw, X),
-            Mode::Aby => self.index(raw, Y),
+            Mode::Abx | Mode::Aby => {
+                let r = if mode == Mode::Abx { X } else { Y };
+                let Some(base) = live else { return self.index(raw, r) };
+                let i = self.r8(r);
+                let i = self.b.zext(i, Ty::I16);
+                let addr = self.b.add(base, i);
+                Operand { addr, range: (0, 0xffff), crossed: self.other_page(addr, base) }
+            }
             Mode::Izx => {
                 let x = self.r8(X);
-                let p = self.b.add(c8(raw as u8), x);
+                let p = self.b.add(low, x);
                 let q = self.b.add(p, c8(1));
                 let (p, q) = (self.zero_page(p), self.zero_page(q));
                 let (lo, hi) = (self.load(p), self.load(q));
                 Operand { addr: self.word(lo, hi), range: (0, 0xffff), crossed: Val::i1(false) }
             }
             Mode::Izp | Mode::Izy => {
-                let (p, q) = (self.zero_page(c8(raw as u8)), self.zero_page(c8((raw as u8).wrapping_add(1))));
+                let next = match live {
+                    Some(_) => self.b.add(low, c8(1)),
+                    None => c8((raw as u8).wrapping_add(1)),
+                };
+                let (p, q) = (self.zero_page(low), self.zero_page(next));
                 let (lo, hi) = (self.load(p), self.load(q));
                 let base = self.word(lo, hi);
                 if mode == Mode::Izp {
@@ -287,6 +310,22 @@ impl Lifter<'_> {
     }
     fn indirect(&mut self, to: Val) -> Flow {
         Flow::Indirect { target: self.b.zext(to, Ty::I32), mode: Val::i1(false), known: vec![] }
+    }
+
+    /// Where a branch with a changing `offset` goes from `after`, and the cycles
+    /// that taking it costs.
+    fn relative(&mut self, offset: Val, after: u16) -> (Val, Val) {
+        let negative = self.b.is_negative(offset);
+        let high = self.b.select(negative, c16(0xff00), c16(0));
+        let low = self.b.zext(offset, Ty::I16);
+        let offset = self.b.or(high, low);
+        let to = self.b.add(c16(after), offset);
+        if self.cpu.family == Family::Huc6280 {
+            return (to, Val::i32(2));
+        }
+        let crossed = self.other_page(to, c16(after));
+        let crossed = self.b.zext(crossed, Ty::I32);
+        (to, self.b.add(Val::i32(1), crossed))
     }
 
     fn set_v(&mut self, v: Val) {
@@ -717,9 +756,20 @@ pub fn lift(cpu: &Mos6502, code: &dyn CodeSource, at: CodeAddr) -> Option<Lifted
         total += cycles(cpu, opcode) + 3;
     }
     let (op, mode) = cpu.table[opcode as usize];
+    let len = mode.operand_bytes() as usize;
     let mut operand = [0; 6];
-    for n in 0..mode.operand_bytes() as usize {
-        operand[n] = code.fetch8(start + 1 + n as u64)?;
+    let mut changing = [false; 6];
+    for n in 0..len {
+        let a = start + 1 + n as u64;
+        changing[n] = code.patched(a);
+        if !changing[n] {
+            operand[n] = code.fetch8(a)?;
+        }
+    }
+    let patched = changing.contains(&true);
+    // These are part of what the instruction is.
+    if patched && (mode == Mode::Blk || matches!(op, Op::St0 | Op::St1 | Op::St2 | Op::Tam | Op::Tma | Op::Tst)) {
+        return None;
     }
     let word = |n: usize| u16::from_le_bytes([operand[n], operand[n + 1]]);
     let raw = word(0);
@@ -739,11 +789,18 @@ pub fn lift(cpu: &Mos6502, code: &dyn CodeSource, at: CodeAddr) -> Option<Lifted
         _ => 2,
     });
 
+    // An operand byte, which is read from the code if the program changes it.
+    let byte = |l: &mut Lifter, n: usize| match changing[n] {
+        true => l.load(c16((start as u16).wrapping_add(1 + n as u16))),
+        false => c8(operand[n]),
+    };
+
     l.b.spend(Val::i32(total));
     let condition = match (branch(op), op) {
         (Some((flag, want)), _) => Some((l.flag(flag), want)),
         (_, Op::Bbr | Op::Bbs) => {
-            let a = l.zero_page(c8(operand[0]));
+            let a = byte(&mut l, 0);
+            let a = l.zero_page(a);
             let v = l.load(a);
             Some((l.b.bit(v, opcode as u32 >> 4 & 7), op == Op::Bbs))
         }
@@ -752,17 +809,42 @@ pub fn lift(cpu: &Mos6502, code: &dyn CodeSource, at: CodeAddr) -> Option<Lifted
     if let Some((f, want)) = condition {
         let cond = if want { f } else { l.b.not(f) };
         let pre = l.b.take();
-        l.b.spend(taken);
-        let flow = l.jump(to);
+        let flow = if changing[len - 1] {
+            let offset = byte(&mut l, len - 1);
+            let (to, extra) = l.relative(offset, after);
+            l.b.spend(extra);
+            l.indirect(to)
+        } else {
+            l.b.spend(taken);
+            l.jump(to)
+        };
         return Some(Lifted { at, size, pre, cond: Some(cond), body: l.b.take(), flow, tmps: l.b.tmps });
     }
 
     let mut pre = vec![];
     let mut cond = None;
     let mut flow = Flow::Next;
+    // All of the operand, if the program changes it.
+    let live = patched.then(|| match len {
+        1 => {
+            let v = byte(&mut l, 0);
+            l.b.zext(v, Ty::I16)
+        }
+        _ => {
+            let (lo, hi) = (byte(&mut l, 0), byte(&mut l, 1));
+            l.word(lo, hi)
+        }
+    });
+    let absolute = live.unwrap_or(c16(raw));
     match (op, mode) {
         (Op::Jam, _) => flow = Flow::Syscall { name: JAM, args: vec![Val::i32(opcode as u32)], next },
-        (Op::Jmp, Mode::Abs) => flow = l.jump(raw),
+        (Op::Jmp, Mode::Abs) => flow = if patched { l.indirect(absolute) } else { l.jump(raw) },
+        (Op::Bra, _) if patched => {
+            let offset = byte(&mut l, 0);
+            let (to, extra) = l.relative(offset, after);
+            l.b.spend(extra);
+            flow = l.indirect(to);
+        }
         (Op::Bra, _) => {
             l.b.spend(taken);
             flow = l.jump(to);
@@ -770,7 +852,8 @@ pub fn lift(cpu: &Mos6502, code: &dyn CodeSource, at: CodeAddr) -> Option<Lifted
         (Op::Jmp, Mode::Iax) => {
             let x = l.r8(X);
             let x = l.b.zext(x, Ty::I16);
-            let (p, q) = (l.b.add(c16(raw), x), l.b.add(c16(raw.wrapping_add(1)), x));
+            let second = if patched { l.b.add(absolute, c16(1)) } else { c16(raw.wrapping_add(1)) };
+            let (p, q) = (l.b.add(absolute, x), l.b.add(second, x));
             let (lo, hi) = (l.load(p), l.load(q));
             let to = l.word(lo, hi);
             flow = l.indirect(to);
@@ -778,11 +861,17 @@ pub fn lift(cpu: &Mos6502, code: &dyn CodeSource, at: CodeAddr) -> Option<Lifted
         (Op::Jmp, _) => {
             // On the NMOS part, the pointer's high byte does not come from the
             // next page.
-            let second = match cpu.family {
-                Family::Nmos => raw & 0xff00 | raw.wrapping_add(1) & 0xff,
-                _ => raw.wrapping_add(1),
+            let second = match (cpu.family, patched) {
+                (Family::Nmos, false) => c16(raw & 0xff00 | raw.wrapping_add(1) & 0xff),
+                (Family::Nmos, true) => {
+                    let next = l.b.add(absolute, c16(1));
+                    let (page, low) = (l.b.and(absolute, c16(0xff00)), l.b.and(next, c16(0xff)));
+                    l.b.or(page, low)
+                }
+                (_, false) => c16(raw.wrapping_add(1)),
+                (_, true) => l.b.add(absolute, c16(1)),
             };
-            let (lo, hi) = (l.load(c16(raw)), l.load(c16(second)));
+            let (lo, hi) = (l.load(absolute), l.load(second));
             let to = l.word(lo, hi);
             flow = l.indirect(to);
         }
@@ -790,7 +879,19 @@ pub fn lift(cpu: &Mos6502, code: &dyn CodeSource, at: CodeAddr) -> Option<Lifted
             let ret = after.wrapping_sub(1);
             l.push(c8((ret >> 8) as u8));
             l.push(c8(ret as u8));
-            flow = match l.jump(if op == Op::Bsr { to } else { raw }) {
+            let fixed = if patched {
+                let target = match op {
+                    Op::Bsr => {
+                        let offset = byte(&mut l, 0);
+                        l.relative(offset, after).0
+                    }
+                    _ => absolute,
+                };
+                l.indirect(target)
+            } else {
+                l.jump(if op == Op::Bsr { to } else { raw })
+            };
+            flow = match fixed {
                 Flow::Jump(target) => Flow::Call { target, ret: next },
                 Flow::Indirect { target, mode, .. } => Flow::IndirectCall { target, mode, ret: next },
                 _ => unreachable!(),
@@ -849,7 +950,7 @@ pub fn lift(cpu: &Mos6502, code: &dyn CodeSource, at: CodeAddr) -> Option<Lifted
                 Mode::ImmAbs => (Mode::Abs, word(1)),
                 _ => (Mode::Abx, word(1)),
             };
-            let o = l.operand(mode, raw);
+            let o = l.operand(mode, raw, None);
             let m = l.load(o.addr);
             l.test_bits(c8(operand[0]), m, false);
         }
@@ -859,7 +960,13 @@ pub fn lift(cpu: &Mos6502, code: &dyn CodeSource, at: CodeAddr) -> Option<Lifted
             flow = Flow::Syscall { name: BLOCK, args: vec![Val::Const(what, Ty::I64)], next };
         }
         (_, Mode::Imp) => l.implied(op),
-        (_, Mode::Imm) => l.read(op, c8(raw as u8)),
+        (_, Mode::Imm) => {
+            let v = match live {
+                Some(v) => l.b.trunc(v, Ty::I8),
+                None => c8(raw as u8),
+            };
+            l.read(op, v);
+        }
         (_, Mode::Acc) => {
             let a = l.r8(A);
             let r = l.modify(op, a);
@@ -867,7 +974,7 @@ pub fn lift(cpu: &Mos6502, code: &dyn CodeSource, at: CodeAddr) -> Option<Lifted
         }
         _ => {
             let kind = access(op, mode);
-            let o = l.operand(mode, raw);
+            let o = l.operand(mode, raw, live);
             // The 65C02 shifts faster if it can.
             let shifts = matches!(op, Op::Asl | Op::Lsr | Op::Rol | Op::Ror) && cpu.family == Family::Cmos;
             if (kind == Access::Read || shifts) && cpu.family != Family::Huc6280 {

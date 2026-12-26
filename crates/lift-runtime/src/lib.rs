@@ -9,6 +9,7 @@
 //! and the [menu] to change them are shared by all backends.
 
 pub mod abi;
+mod explorer;
 mod font;
 #[cfg(feature = "minifb")]
 mod gamepads;
@@ -22,6 +23,7 @@ mod speaker;
 #[cfg(feature = "minifb")]
 mod window;
 
+pub use explorer::{Arrivals, Explorer};
 pub use host::{Backend, Button, Config, Frame, Headless, Host, Input, Inputs, MAX_PLAYERS};
 pub use pad::PadInput;
 pub use settings::{Action, Binding, Bindings, Controller};

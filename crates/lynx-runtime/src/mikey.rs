@@ -5,8 +5,10 @@
 
 use crate::memory::Memory;
 use crate::suzy::{HEIGHT, WIDTH};
+use crate::uart::Uart;
 use lift_lynx::Rotation;
 use lift_runtime::sound::{Sample, Synth};
+use mos6502_machine::Cable;
 
 /// Ticks per second. The CPU needs four for a cycle.
 pub const CLOCK: u64 = 16_000_000;
@@ -20,6 +22,8 @@ const BLANK: usize = 3;
 /// Eight timers, then the counters of the four sound channels.
 const COUNTERS: usize = 12;
 const CHANNEL: usize = 8;
+/// The timer that is the clock of the serial port.
+const SERIAL: usize = 4;
 
 #[derive(Clone, Copy, Default)]
 struct Counter {
@@ -82,7 +86,8 @@ pub struct Mikey {
     /// Bits of channels that are off.
     silent: u8,
     synth: Synth,
-    pub pending: u8,
+    pending: u8,
+    pub uart: Uart,
     display: u16,
     display_control: u8,
     green: [u8; 16],
@@ -117,6 +122,7 @@ impl Mikey {
             silent: 0,
             synth: Synth::new(CLOCK as f64),
             pending: 0,
+            uart: Uart::default(),
             display: 0,
             display_control: 0,
             green: [0; 16],
@@ -143,20 +149,48 @@ impl Mikey {
         let next = |f: usize| self.counters[f].control & 7 == 7 && self.counters[f].runs();
         n == 0
             || n == 2
-            || n < CHANNEL && n != 4 && c.control & 0x80 != 0
+            || n == SERIAL && self.uart.busy()
+            || n < CHANNEL && n != SERIAL && c.control & 0x80 != 0
             || depth < COUNTERS && follower(n).is_some_and(|f| next(f) && self.matters(f, depth + 1))
     }
 
     fn schedule(&mut self) {
         let ends = (0..COUNTERS).filter_map(|n| self.counters[n].end().filter(|_| self.matters(n, 0)));
-        self.next_event = ends.min().unwrap_or(u64::MAX).min(self.last_frame + 2 * FRAME);
+        let cable = self.uart.cable.as_ref().map_or(u64::MAX, |c| c.next_event());
+        self.next_event = ends.min().unwrap_or(u64::MAX).min(self.last_frame + 2 * FRAME).min(cable);
+    }
+
+    pub fn plug_in(&mut self, cable: Cable) {
+        self.uart.cable = Some(cable);
+        self.schedule();
+    }
+
+    /// The interrupts that are requested, by timer.
+    pub fn pending(&self) -> u8 {
+        self.pending | (self.uart.irq() as u8) << SERIAL
+    }
+
+    /// Everything up to `now` for which nobody else is needed.
+    fn run(&mut self, now: u64, m: &Memory) {
+        loop {
+            let ends = self.counters.iter().enumerate().filter_map(|(n, c)| Some((c.end()?, n)));
+            let end = ends.min().filter(|e| e.0 <= now);
+            let limit = end.map_or(now, |e| e.0);
+            if let Some((_, v)) = self.uart.cable.as_mut().and_then(|c| c.receive(limit)) {
+                self.uart.receive(v);
+            } else if let Some((at, n)) = end {
+                self.expire(n, at, m);
+            } else {
+                break;
+            }
+        }
     }
 
     pub fn sync(&mut self, now: u64, m: &Memory) {
-        loop {
-            let ends = self.counters.iter().enumerate().filter_map(|(n, c)| Some((c.end()?, n)));
-            let Some((at, n)) = ends.min().filter(|e| e.0 <= now) else { break };
-            self.expire(n, at, m);
+        self.run(now, m);
+        if let Some(c) = &mut self.uart.cable {
+            c.sync(now);
+            self.run(now, m);
         }
         if now >= self.last_frame + 2 * FRAME {
             // The host wants pictures even if the program does not.
@@ -176,8 +210,11 @@ impl Mikey {
         if n >= CHANNEL {
             self.channels[n - CHANNEL].step(control);
             self.update_sound(at);
-        } else if control & 0x80 != 0 && n != 4 {
-            // Timer 4 is the clock of the serial port.
+        } else if n == SERIAL {
+            let c = &self.counters[n];
+            let period = (c.backup as u64 + 1) * c.unit().unwrap_or(0);
+            self.uart.step(at, period);
+        } else if control & 0x80 != 0 {
             self.pending |= 1 << n;
         }
         if n == 0 {
@@ -248,7 +285,7 @@ impl Mikey {
     }
 
     /// Call [`Mikey::sync`] before this and [`Mikey::write`].
-    pub fn read(&self, a: u8, now: u64) -> u8 {
+    pub fn read(&mut self, a: u8, now: u64) -> u8 {
         let status = |c: &Counter| (c.done as u8) << 3;
         match a {
             0..=0x1f => {
@@ -277,17 +314,22 @@ impl Mikey {
             0x40..=0x43 => self.attenuation[a as usize & 3],
             0x44 => self.attenuate,
             0x50 => self.silent,
-            0x80 | 0x81 => self.pending,
+            0x80 | 0x81 => self.pending(),
             0x88 => 1,
             0x8b => {
-                // Nothing is plugged in, except for the power supply. The
-                // cartridge has no memory that shows up on its line.
+                // The power supply is plugged in, and maybe a cable. Bit 4
+                // is up to the cartridge.
                 let resting = (1..=BLANK).contains(&self.line);
                 let output = self.io_data & if resting { !8 } else { !0 };
-                self.io_direction & output | !self.io_direction & 0x11
+                let input = 0x11 | if self.uart.cable.is_some() { 4 } else { 0 };
+                self.io_direction & output | !self.io_direction & input
             }
-            // The serial port is always ready to send.
-            0x8c => 0xa0,
+            0x8c => self.uart.read_control(),
+            0x8d => {
+                let v = self.uart.read_data();
+                self.schedule();
+                v
+            }
             0xa0..=0xaf => self.green[a as usize & 15],
             0xb0..=0xbf => self.blue_red[a as usize & 15],
             _ => 0xff,
@@ -322,6 +364,8 @@ impl Mikey {
             0x81 => self.pending |= v,
             0x8a => self.io_direction = v,
             0x8b => self.io_data = v,
+            0x8c => self.uart.write_control(v),
+            0x8d => self.uart.write_data(v),
             0x92 => self.display_control = v,
             0x94 => self.display = self.display & 0xff00 | v as u16,
             0x95 => self.display = self.display & 0xff | (v as u16) << 8,

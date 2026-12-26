@@ -29,12 +29,15 @@ pub enum Button {
     R,
     Start,
     Select,
+    /// A second pair of shoulder buttons.
+    L2,
+    R2,
 }
 
 impl Button {
-    pub const ALL: [Button; 12] = {
+    pub const ALL: [Button; 14] = {
         use Button::*;
-        [Up, Down, Left, Right, A, B, X, Y, L, R, Start, Select]
+        [Up, Down, Left, Right, A, B, X, Y, L, R, Start, Select, L2, R2]
     };
 
     fn parse(s: &str) -> Option<Button> {
@@ -99,10 +102,18 @@ pub struct Config {
     pub hold: Vec<(u64, usize, Button)>,
     /// Where the guest keeps its save data.
     pub save: Option<PathBuf>,
+    /// Disc image, for guests that read one.
+    pub disc: Option<PathBuf>,
     /// Settings file; by default `settings.json` next to the program.
     pub settings: Option<PathBuf>,
     /// Start in the settings menu.
     pub configure: bool,
+    /// Optional hardware, by names that depend on the console.
+    pub with: Vec<String>,
+    /// Draw 3D on the processor even with a graphics card.
+    pub software: bool,
+    /// How many consoles to connect to each other, if more than one.
+    pub link: usize,
     pub verbose: bool,
 }
 
@@ -115,8 +126,12 @@ pub const USAGE: &str = "options:
   --hold [P:]BUTTON[@N]
                        hold a button (as player P, from frame N on)
   --save FILE          save data file
+  --disc FILE          disc image (.bin or .iso), for disc based games
   --settings FILE      settings file, instead of settings.json next to the program
   --configure          start in the settings menu
+  --with NAME          add or select hardware; a wrong name lists what there is
+  --software           draw 3D without the graphics card
+  --link N             connect N consoles by cable, one for each player
   --verbose            report runtime diagnostics";
 
 impl Config {
@@ -128,13 +143,20 @@ impl Config {
             match a.as_str() {
                 "--headless" => c.headless = true,
                 "--verbose" => c.verbose = true,
+                "--software" => c.software = true,
                 "--frames" => c.frames = Some(value()?.parse().map_err(|_| "--frames needs a number")?),
                 "--screenshot" => c.screenshot = Some(value()?.into()),
                 "--wav" => c.wav = Some(value()?.into()),
                 "--mute" => c.mute = true,
                 "--save" => c.save = Some(value()?.into()),
+                "--disc" => c.disc = Some(value()?.into()),
                 "--settings" => c.settings = Some(value()?.into()),
                 "--configure" => c.configure = true,
+                "--with" => c.with.push(value()?),
+                "--link" => {
+                    let n = value()?.parse().ok().filter(|n| (2..=MAX_PLAYERS).contains(n));
+                    c.link = n.ok_or(format!("--link needs a number from 2 to {MAX_PLAYERS}"))?;
+                }
                 "--hold" => {
                     let v = value()?;
                     let (name, from) = v.split_once('@').unwrap_or((&v, "0"));

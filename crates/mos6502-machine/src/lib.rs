@@ -5,8 +5,14 @@
 //! catches up with it first, so effects within a scanline come out right even
 //! though nothing is emulated in lock step.
 
+mod link;
+mod overlay;
+
 use lift_6502::state::State;
 use lift_6502::{BLOCK, JAM, PORTS, SYNC};
+pub use link::{play, Cable};
+pub use overlay::Overlays;
+
 pub use lift_6502::{HUC6280, MOS6502, PORT_MAP, PORT_SPEED, PORT_VIDEO, RP2A03, WDC65SC02};
 use lift_core::eval::{Evaluator, Host as Guest, Next};
 use lift_core::{Architecture, CodeAddr, CodeSource, Lifted, RegId, Ty};
@@ -15,6 +21,7 @@ use lift_runtime::sound::Sample;
 use lift_runtime::{Controller, Frame, Host, Inputs};
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 /// Pieces of the original image by address, as in [`Program::data`].
@@ -68,6 +75,11 @@ pub trait Bus {
     fn save_data(&self) -> Option<&[u8]> {
         None
     }
+    /// Connect the console to others. `Err` returns the cable if it does not
+    /// fit.
+    fn plug_in(&mut self, cable: Cable) -> Result<(), Cable> {
+        Err(cable)
+    }
 }
 
 /// Watches a program that is interpreted.
@@ -78,8 +90,24 @@ pub trait Observer {
     fn frame(&mut self, bus: &dyn Bus);
 }
 
-/// Builds a console with a cartridge and save data.
-pub type Insert = fn(&Data, Option<Vec<u8>>) -> Result<Box<dyn Bus>, String>;
+/// What goes into a console besides the program.
+#[derive(Default)]
+pub struct Setup {
+    pub saved: Option<Vec<u8>>,
+    /// Those of [`Console::extras`] that were asked for.
+    pub with: Vec<String>,
+    /// The disc in the drive.
+    pub disc: Option<PathBuf>,
+}
+
+impl Setup {
+    pub fn has(&self, name: &str) -> bool {
+        self.with.iter().any(|w| w == name)
+    }
+}
+
+/// Builds a console with a cartridge.
+pub type Insert = fn(&Data, Setup) -> Result<Box<dyn Bus>, String>;
 
 /// What the host needs to know about a console.
 #[derive(Clone, Copy)]
@@ -89,6 +117,8 @@ pub struct Console {
     pub height: usize,
     pub fps: f64,
     pub insert: Insert,
+    /// Names and descriptions of optional hardware.
+    pub extras: &'static [(&'static str, &'static str)],
     pub cpu: &'static lift_6502::Mos6502,
 }
 
@@ -182,9 +212,16 @@ impl Guest for Machine {
 impl Machine {
     pub fn new(program: Program, console: &Console, host: Host) -> Result<Box<Machine>, String> {
         let saved = host.config.save.as_ref().and_then(|p| std::fs::read(p).ok());
+        let with = host.config.with.clone();
+        if let Some(name) = with.iter().find(|w| console.extras.iter().all(|e| e.0 != **w)) {
+            let known: String = console.extras.iter().map(|(n, what)| format!("\n  {n:<16} {what}")).collect();
+            let known = if known.is_empty() { " nothing".into() } else { known };
+            return Err(format!("no hardware called {name}; for the {} there is:{known}", console.controller.name));
+        }
+        let disc = host.config.disc.clone();
         let mut m = Box::new(Machine {
             cpu: State { s: 0xfd, i: 1, pc: program.entry as u32, ..State::default() },
-            bus: (console.insert)(&program.data, saved)?,
+            bus: (console.insert)(&program.data, Setup { saved, with, disc })?,
             deadline: 0,
             scale: 1,
             model: console.cpu,

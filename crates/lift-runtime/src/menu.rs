@@ -2,7 +2,8 @@
 //!
 //! It draws into a plain pixel buffer and is fed key names, gamepad buttons and
 //! clicks, so it looks and works the same on every system and with every
-//! backend. It shows the actions of one player at a time.
+//! backend. It shows the actions of one player at a time, on several pages if
+//! they do not fit on one.
 
 use crate::font;
 use crate::host::Frame;
@@ -14,6 +15,11 @@ pub const HEIGHT: usize = 240;
 
 const ROWS_TOP: usize = 24;
 const ROW: usize = 13;
+/// How many rows of bindings a page holds.
+const PER_PAGE: usize = (FOOTER_TOP - ROWS_TOP) / ROW;
+/// Where the arrows that turn the page are, beside the title.
+const PREVIOUS_X: usize = 292;
+const NEXT_PAGE_X: usize = 340;
 const NAME_X: usize = 16;
 const KEYS_X: usize = 88;
 const ADD_X: usize = 316;
@@ -47,6 +53,8 @@ pub struct Menu<'a> {
     player: usize,
     /// A row of the player, or past those an entry of the footer.
     selected: usize,
+    /// The page on screen, which stays while the footer is selected.
+    page: usize,
     /// What is pressed next is bound to the selected row; `true` keeps what it
     /// has.
     capture: Option<bool>,
@@ -58,21 +66,49 @@ pub struct Menu<'a> {
 impl<'a> Menu<'a> {
     pub fn new(controller: &'a Controller, bindings: Bindings) -> Menu<'a> {
         let pixels = vec![0; WIDTH * HEIGHT];
-        Menu { controller, bindings, player: 0, selected: 0, capture: None, error: None, pixels }
+        Menu { controller, bindings, player: 0, selected: 0, page: 0, capture: None, error: None, pixels }
     }
 
     /// The rows of the player among all bindings.
-    fn page(&self) -> std::ops::Range<usize> {
+    fn player_rows(&self) -> std::ops::Range<usize> {
         let first = self.bindings.0.partition_point(|b| b.player < self.player);
         first..self.bindings.0.partition_point(|b| b.player <= self.player)
     }
 
     fn rows(&self) -> usize {
-        self.page().len()
+        self.player_rows().len()
+    }
+
+    fn pages(&self) -> usize {
+        self.rows().div_ceil(PER_PAGE).max(1)
+    }
+
+    /// The rows of the player that are on screen.
+    fn visible(&self) -> std::ops::Range<usize> {
+        let first = self.page * PER_PAGE;
+        first..self.rows().min(first + PER_PAGE)
+    }
+
+    /// Selects a row or an entry of the footer, turning to the page of a row.
+    fn select(&mut self, selected: usize) {
+        self.selected = selected;
+        if selected < self.rows() {
+            self.page = selected / PER_PAGE;
+        }
+    }
+
+    /// Goes some pages forward, around the end. A selected row keeps its place
+    /// on the screen, as far as the new page reaches.
+    fn turn(&mut self, forward: usize) {
+        let pages = self.pages();
+        self.page = (self.page + forward) % pages;
+        if self.selected < self.rows() {
+            self.selected = (self.page * PER_PAGE + self.selected % PER_PAGE).min(self.rows() - 1);
+        }
     }
 
     fn row(&self) -> usize {
-        self.page().start + self.selected
+        self.player_rows().start + self.selected
     }
 
     fn footer(&self) -> &'static [(&'static str, usize)] {
@@ -101,8 +137,10 @@ impl<'a> Menu<'a> {
             return Outcome::Stay;
         }
         match key {
-            "Up" => self.selected = (self.selected + count - 1) % count,
-            "Down" => self.selected = (self.selected + 1) % count,
+            "Up" => self.select((self.selected + count - 1) % count),
+            "Down" => self.select((self.selected + 1) % count),
+            "Left" if self.selected < rows => self.turn(self.pages() - 1),
+            "Right" if self.selected < rows => self.turn(1),
             "Left" if self.selected > rows => self.selected -= 1,
             "Right" if self.selected >= rows && self.selected + 1 < count => self.selected += 1,
             "Enter" | "NumPadEnter" if self.selected < rows => self.capture = Some(false),
@@ -145,14 +183,20 @@ impl<'a> Menu<'a> {
         if self.capture.take().is_some() {
             return Outcome::Stay;
         }
-        if (FOOTER_TOP..FOOTER_TOP + ROW).contains(&y) {
+        if self.pages() > 1 && y < ROWS_TOP {
+            if (PREVIOUS_X - 4..PREVIOUS_X + 10).contains(&x) {
+                self.turn(self.pages() - 1);
+            } else if (NEXT_PAGE_X - 4..NEXT_PAGE_X + 10).contains(&x) {
+                self.turn(1);
+            }
+        } else if (FOOTER_TOP..FOOTER_TOP + ROW).contains(&y) {
             let hit = self.footer().iter().position(|&(label, at)| footer_box(label, at).contains(&x));
             if let Some(i) = hit {
                 self.selected = self.rows() + i;
                 return self.press(i);
             }
-        } else if (ROWS_TOP..ROWS_TOP + ROW * self.rows()).contains(&y) {
-            self.selected = (y - ROWS_TOP) / ROW;
+        } else if (ROWS_TOP..ROWS_TOP + ROW * self.visible().len()).contains(&y) {
+            self.selected = self.visible().start + (y - ROWS_TOP) / ROW;
             if x >= CLEAR_X {
                 self.clear();
             } else {
@@ -168,6 +212,7 @@ impl<'a> Menu<'a> {
             NEXT => {
                 self.player = (self.player + 1) % self.controller.players.len();
                 // Players may have different numbers of rows.
+                self.page = 0;
                 self.selected = self.rows() + footer;
             }
             "Save" => return Outcome::Save,
@@ -183,13 +228,19 @@ impl<'a> Menu<'a> {
             title += &format!(", player {}", self.player + 1);
         }
         self.text(NAME_X, 9, &title, TEXT);
-        let page = self.page();
-        for row in 0..page.len() {
-            let y = ROWS_TOP + row * ROW;
+        if self.pages() > 1 {
+            let number = format!("{}/{}", self.page + 1, self.pages());
+            self.text(PREVIOUS_X, 9, "<", TEXT);
+            self.text(PREVIOUS_X + 16, 9, &number, DIM);
+            self.text(NEXT_PAGE_X, 9, ">", TEXT);
+        }
+        let first = self.player_rows().start;
+        for (line, row) in self.visible().enumerate() {
+            let y = ROWS_TOP + line * ROW;
             let (selected, waiting) = (row == self.selected, row == self.selected && self.capture.is_some());
             let back = if waiting { CAPTURE } else { SELECTED };
             self.fill(8..WIDTH - 8, y..y + ROW - 1, if selected { back } else { PANEL });
-            let binding = &self.bindings.0[page.start + row];
+            let binding = &self.bindings.0[first + row];
             let name = binding.action.name();
             let pad = binding.pad.iter().map(|p| format!("Pad {}", p.name()));
             let keys: Vec<String> = binding.keys.iter().cloned().chain(pad).collect();
@@ -341,10 +392,54 @@ mod tests {
         const EACH: &[Button] = &Button::ALL;
         let all = Controller { players: &[EACH; MAX_PLAYERS], ..PAD };
         let mut m = Menu::new(&all, Bindings::defaults(&all));
-        assert!(ROWS_TOP + ROW * m.rows() <= FOOTER_TOP);
         assert_eq!(m.bindings.0[m.rows() - 1].action, Action::Quit);
         m.bindings.0[0].keys = vec!["RightBracket".into(); 20];
         m.error = Some("long ".repeat(50));
-        assert_eq!(m.draw().pixels.len(), WIDTH * HEIGHT);
+        for page in 0..m.pages() {
+            assert_eq!(m.page, page);
+            assert!(ROWS_TOP + ROW * m.visible().len() <= FOOTER_TOP);
+            assert_eq!(m.draw().pixels.len(), WIDTH * HEIGHT);
+            m.key("Right");
+        }
+        assert_eq!(m.page, 0, "around the end");
+    }
+
+    #[test]
+    fn pages() {
+        const EACH: &[Button] = &Button::ALL;
+        let all = Controller { players: &[EACH; 2], ..PAD };
+        let mut m = Menu::new(&all, Bindings::defaults(&all));
+        let rows = m.rows();
+        assert_eq!(m.pages(), 2);
+
+        // Moving down the list goes on to the next page.
+        for _ in 0..PER_PAGE {
+            m.key("Down");
+        }
+        assert_eq!((m.page, m.selected), (1, PER_PAGE));
+        // Turning the page keeps the place, as far as there are rows.
+        m.key("Left");
+        assert_eq!((m.page, m.selected), (0, 0));
+        m.pad(PadInput::Down);
+        m.pad(PadInput::Right);
+        assert_eq!((m.page, m.selected), (1, PER_PAGE + 1));
+
+        // A click on the second page changes the row that is shown there.
+        m.click(KEYS_X, row_y(0));
+        m.key("Q");
+        assert_eq!(m.bindings.0[PER_PAGE].keys, ["Q"]);
+        m.click(NEXT_PAGE_X + 2, 9);
+        assert_eq!(m.page, 0);
+        m.click(PREVIOUS_X + 2, 9);
+        assert_eq!(m.page, 1);
+
+        // The footer is below either page, and another player starts on the first.
+        m.key("Up");
+        m.key("Up");
+        m.key("Up");
+        assert_eq!((m.page, m.selected >= rows), (0, false));
+        m.click(NEXT_PAGE_X + 2, 9);
+        m.click(FOOTER[1].1 + 2, FOOTER_TOP + 2);
+        assert_eq!((m.player, m.page), (1, 0));
     }
 }

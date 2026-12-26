@@ -421,7 +421,14 @@ impl Analysis<'_> {
     }
 
     /// Apply a call to the state after its instruction has run.
-    fn call(&mut self, b: &mut Block, entries: &mut Entries, target: Option<CodeAddr>, import: Option<u64>, cleans: bool) {
+    fn call(
+        &mut self,
+        b: &mut Block,
+        entries: &mut Entries,
+        target: Option<CodeAddr>,
+        import: Option<u64>,
+        cleans: bool,
+    ) {
         let top = match self.read(b, entries, Key::Register(ESP)) {
             Value::Stack(s) => Some(s),
             _ => None,
@@ -603,8 +610,13 @@ impl Analysis<'_> {
 
     fn relocated_in(&self, i: &Lifted) -> Vec<u64> {
         let range = i.at.addr..i.next().addr;
-        let mut out: Vec<u64> =
-            self.facts.relocations.range(range).filter_map(|a| self.facts.relocated_values.get(a)).map(|&v| v as u64).collect();
+        let mut out: Vec<u64> = self
+            .facts
+            .relocations
+            .range(range)
+            .filter_map(|a| self.facts.relocated_values.get(a))
+            .map(|&v| v as u64)
+            .collect();
         // Lets a load say where it is.
         out.push(AT | i.at.addr);
         out
@@ -635,7 +647,8 @@ impl Analysis<'_> {
             for f in &table.functions {
                 // A method that reads ECX takes its object there.
                 let summaries = self.summaries.range(CodeAddr::new(*f, 0)..=CodeAddr::new(*f, u8::MAX));
-                let found: Vec<u32> = summaries.filter_map(|s| s.1.parameters.get(&Key::Register(ECX)).copied()).collect();
+                let found: Vec<u32> =
+                    summaries.filter_map(|s| s.1.parameters.get(&Key::Register(ECX)).copied()).collect();
                 for n in found {
                     self.types.describe(n, &this);
                 }

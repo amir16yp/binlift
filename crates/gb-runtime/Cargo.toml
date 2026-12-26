@@ -1,0 +1,14 @@
+[package]
+name = "gb-runtime"
+description = "The Game Boy and Game Boy Color around the CPU, and running lifted code on them"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lift-core.workspace = true
+lift-gb.workspace = true
+lift-runtime.workspace = true
+lift-sm83.workspace = true
+
+[lints]
+workspace = true

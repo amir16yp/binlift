@@ -15,8 +15,8 @@ pub use discover::{discover, Options};
 pub use toolchain::{identify, Guess};
 pub use transform::{Transform, TRANSFORMS};
 
+pub mod pointers;
 #[cfg(test)]
 mod tests;
-pub mod pointers;
 #[cfg(test)]
 mod tests_6502;

@@ -1,0 +1,11 @@
+[package]
+name = "lift-megadrive"
+description = "Sega Mega Drive cartridges for the lifter"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lift-core.workspace = true
+
+[lints]
+workspace = true

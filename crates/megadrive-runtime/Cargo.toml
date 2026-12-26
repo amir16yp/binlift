@@ -1,0 +1,17 @@
+[package]
+name = "megadrive-runtime"
+description = "Library that recompiled Mega Drive programs are linked with"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+# Not an rlib: it exports the same symbols as the other runtimes.
+crate-type = ["staticlib"]
+
+[dependencies]
+lift-m68k.workspace = true
+lift-runtime.workspace = true
+megadrive-machine.workspace = true
+
+[lints]
+workspace = true

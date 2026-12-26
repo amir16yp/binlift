@@ -4,7 +4,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 use lift_runtime::abi::{Program, RawProgram};
-use lift_runtime::{Config, Host};
+use lift_runtime::Config;
 use mos6502_machine::{Console, Machine};
 
 /// The machine a CPU state pointer belongs to.
@@ -61,13 +61,14 @@ fn start(program: Program) -> Result<(), String> {
     let console = console(&program).ok_or("the program does not say which console it is for")?;
     let exe = std::env::current_exe().unwrap_or_default();
     config.title = exe.file_stem().map_or(console.controller.name.into(), |s| s.to_string_lossy().into_owned());
-    config.fps = console.fps;
     if config.save.is_none() && !config.headless {
         config.save = Some(exe.with_extension("sav"));
     }
-    let host = Host::open(config, console.controller, console.width, console.height)?;
-    Machine::new(program, console, host)?.run();
-    Ok(())
+    let disc = exe.with_extension("cue");
+    if config.disc.is_none() && disc.exists() {
+        config.disc = Some(disc);
+    }
+    mos6502_machine::play(program, console, config)
 }
 
 #[no_mangle]

@@ -1,0 +1,17 @@
+[package]
+name = "snes-runtime"
+description = "Library that recompiled Super Nintendo programs are linked with"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+# Not an rlib: it exports the same symbols as the other runtimes.
+crate-type = ["staticlib"]
+
+[dependencies]
+lift-65816.workspace = true
+lift-runtime.workspace = true
+snes-machine.workspace = true
+
+[lints]
+workspace = true

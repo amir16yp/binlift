@@ -28,6 +28,7 @@ pub static CONSOLE: Console = Console {
     height: HEIGHT,
     fps: 59.92,
     insert: |data, _| Ok(Box::new(Atari2600::new(data)?)),
+    extras: &[],
     cpu: &MOS6502,
 };
 

@@ -161,6 +161,9 @@ fn disassemble(cpu: &Mos6502, code: &dyn CodeSource, at: CodeAddr) -> Option<Str
     let relative =
         |n: u64| Some((at.addr as u16).wrapping_add(n as u16 + 1).wrapping_add(code.fetch8(at.addr + n)? as i8 as u16));
     let name = cpu.mnemonic(opcode);
+    if (1..=mode.operand_bytes() as u64).any(|n| code.patched(at.addr + n)) {
+        return Some(format!("{name} <changing>"));
+    }
     Some(match mode {
         Mode::Imp => name,
         Mode::Acc => format!("{name} a"),

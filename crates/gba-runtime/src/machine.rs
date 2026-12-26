@@ -8,10 +8,10 @@ use crate::save::Save;
 use lift_arm::{lift, state, ArmState};
 use lift_arm7tdmi::ARM7TDMI;
 use lift_core::eval::{Evaluator, Host as Guest, Next};
-use lift_core::{Architecture, CodeAddr, CodeSource, Lifted, Platform, RegId, Ty};
+use lift_core::{Architecture, CodeAddr, CodeSource, Flow, Lifted, Platform, RegId, Ty};
 use lift_runtime::abi::Program;
 use lift_runtime::sound::Sample;
-use lift_runtime::{Config, Host};
+use lift_runtime::{Arrivals, Config, Explorer, Host};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::rc::Rc;
@@ -56,6 +56,8 @@ pub struct Gba {
     pub log: Vec<String>,
     pub(crate) debug_text: [u8; 256],
     pub(crate) debug_on: bool,
+    /// Filled in during a trial run.
+    watch: Option<Arrivals>,
 }
 
 struct Live<'a>(&'a Gba);
@@ -129,6 +131,7 @@ impl Gba {
             log: vec![],
             debug_text: [0; 256],
             debug_on: false,
+            watch: None,
         });
         for (addr, bytes) in g.program.data.clone() {
             g.map(addr as u32, bytes);
@@ -151,8 +154,20 @@ impl Gba {
         let host = Host::open(config, crate::CONTROLLER, crate::WIDTH, crate::HEIGHT)?;
         let mut g = Gba::new(program, host);
         g.map(lift_gba::ROM as u32, rom);
-        g.save = Save::detect(&g.rom, None);
+        let saved = g.host.config.save.as_ref().and_then(|p| std::fs::read(p).ok());
+        g.save = Save::detect(&g.rom, saved);
         Ok(g)
+    }
+
+    /// Interpret a cartridge for some pictures and report where it went other
+    /// than straight on, with the instruction set in the lowest bit.
+    pub fn observe(program: Program, frames: u64) -> Result<Vec<u64>, String> {
+        let config = Config { frames: Some(frames), headless: true, mute: true, ..Config::default() };
+        let host = Host::with_backend(config, Box::new(Explorer::default()));
+        let mut g = Gba::new(program, host);
+        g.watch = Some(Arrivals::default());
+        g.run();
+        Ok(g.watch.take().map(|w| w.at.into_iter().collect()).unwrap_or_default())
     }
 
     fn map(&mut self, addr: u32, bytes: &[u8]) {
@@ -263,6 +278,10 @@ impl Gba {
                 insn
             }
         };
+        if let Some(w) = &mut self.watch {
+            let next = (insn.flow == Flow::Next).then(|| (at.addr + insn.size as u64) | at.mode as u64);
+            w.visit(at.addr | at.mode as u64, next, false);
+        }
         self.interpreted += 1;
         self.cpu.budget -= lift_gba::Gba.cycles(at, insn.size) as i32;
         let mut eval = std::mem::take(&mut self.eval);
@@ -338,6 +357,10 @@ impl Gba {
         if self.stop {
             self.cpu.r[15] = STOPPED;
         } else if self.io.irq_pending() && self.cpu.irq_enabled() {
+            let key = self.key();
+            if let Some(w) = &mut self.watch {
+                w.interrupt(key);
+            }
             bios::enter_irq(self);
         }
         self.reschedule();

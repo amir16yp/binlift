@@ -1,0 +1,11 @@
+[package]
+name = "lift-mips"
+description = "MIPS I as in the R3000A of the PlayStation, with its coprocessor instructions"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lift-core.workspace = true
+
+[lints]
+workspace = true

@@ -61,6 +61,8 @@ impl Action {
             Action::Button(Button::R) => &["D"],
             Action::Button(Button::Start) => &["Enter"],
             Action::Button(Button::Select) => &["Backspace", "RightShift"],
+            Action::Button(Button::L2) => &["Q"],
+            Action::Button(Button::R2) => &["E"],
             Action::Settings => &["F1"],
             Action::Quit => &["Escape"],
         }
@@ -82,6 +84,8 @@ impl Action {
             Action::Button(Button::R) => &[P::RightShoulder, P::RightTrigger],
             Action::Button(Button::Start) => &[P::Start],
             Action::Button(Button::Select) => &[P::Select],
+            Action::Button(Button::L2) => &[P::LeftTrigger],
+            Action::Button(Button::R2) => &[P::RightTrigger],
             // Too easy to press by accident.
             Action::Settings | Action::Quit => &[],
         }
@@ -113,6 +117,10 @@ impl Bindings {
                 // Everyone has a gamepad, but there is only one keyboard.
                 let keys = if player == 0 { action.default_keys() } else { &[] };
                 let mut pad = action.default_pad().to_vec();
+                // With a second pair of shoulder buttons, the triggers are theirs.
+                if matches!(action, Action::Button(Button::L | Button::R)) && buttons.contains(&Button::L2) {
+                    pad.retain(|p| !matches!(p, PadInput::LeftTrigger | PadInput::RightTrigger));
+                }
                 if action == Action::Button(Button::A) && !buttons.contains(&Button::B) {
                     // The only button should be the one under the thumb.
                     pad.push(PadInput::South);
