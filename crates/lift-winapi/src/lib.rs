@@ -524,7 +524,13 @@ mod tests {
         assert_eq!(a[1].kind, Kind::Constant { ret: "i32".into(), value: "65001".into() });
         let a = Api::parse("i32 recv#16(i64, ptr) blocks").unwrap();
         assert_eq!(a[0].ordinal, Some(16));
-        assert!(matches!(&a[0].kind, Kind::Call { host, blocks: true, .. } if host == "recv"));
+        // A host that is not named is filled in by the family, as C needs a
+        // name of its own.
+        assert!(matches!(&a[0].kind, Kind::Call { host, blocks: true, .. } if host.is_empty()));
+        for (source, want) in [(";= i32 recv(i64)", "recv"), ("//= i32 recv(i64)", "w_recv"), ("//= i32 recv(i64) = recv", "recv")] {
+            let family = Family { name: "test", what: "", source, links: "", group: "" };
+            assert!(matches!(&family.apis()[0].kind, Kind::Call { host, .. } if host == want), "{source}");
+        }
         assert!(Api::parse("i32 broken(i32) unlink").is_none());
     }
 
