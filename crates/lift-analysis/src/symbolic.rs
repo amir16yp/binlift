@@ -363,7 +363,7 @@ impl<'a> Path<'a> {
                 (leaf, ty, false)
             }
             (Some(_), Some(_)) => {
-                let Some((at, ty, below)) = self.checked_value(&[target, mode]) else {
+                let Some((at, ty, below)) = self.checked_values(&[target, mode]).into_iter().next() else {
                     return self.through_table(i.at, target, mode);
                 };
                 cone = below;
@@ -375,6 +375,8 @@ impl<'a> Path<'a> {
         // number passes the check. Then the values of what is checked are
         // tried instead.
         let (mut leaf, mut leaf_ty, mut checked) = (leaf, leaf_ty, checked);
+        let mut others = None;
+        let mut first = None;
         let (loads, feasible, bounded) = loop {
             let loads: Vec<Id> = cone.iter().copied().filter(|&i| matches!(self.nodes[i], Node::Load(..))).collect();
 
@@ -382,10 +384,20 @@ impl<'a> Path<'a> {
             let mut values: Vec<Option<u64>> = vec![None; self.nodes.len()];
             let mut feasible = Vec::new();
             let mut bounded = true;
+            // Where the value tried is a number plus a constant, the number
+            // follows from it. The path's conditions can be about either.
+            let under = match self.nodes[leaf] {
+                Node::Bin(BinOp::Add, ty, a, c) if checked => self.constant(c).map(|c| (a, c, ty.mask())),
+                _ => None,
+            };
             for x in 0..window {
                 for n in 0..self.nodes.len() {
                     let value = || self.eval_node(self.nodes[n], |i| values[i], Image::read_table_from);
-                    values[n] = if n == leaf { Some(x) } else { value() };
+                    values[n] = match under {
+                        _ if n == leaf => Some(x),
+                        Some((a, c, mask)) if n == a => Some(x.wrapping_sub(c) & mask),
+                        _ => value(),
+                    };
                 }
                 // A condition that is constant says nothing about the index. It can
                 // contradict the path: inside a loop, the way first found may take a
@@ -416,12 +428,21 @@ impl<'a> Path<'a> {
                 bounded = x < window - 1;
                 feasible.push((t, reads));
             }
-            if feasible.is_empty() && !checked {
-                if let Some((at, ty, below)) = self.checked_value(&[target, mode]) {
-                    (leaf, leaf_ty, cone, checked) = (at, ty, below, true);
-                    continue;
-                }
+            // So is one whose cases only just begin among the values tried. A
+            // value that the path checks is tried in place of the unknown, the
+            // one closest to the jump first.
+            if bounded && !feasible.is_empty() {
+                break (loads, feasible, bounded);
             }
+            let others = others.get_or_insert_with(|| self.checked_values(&[target, mode]).into_iter());
+            first.get_or_insert((loads, feasible, bounded, checked));
+            if let Some((at, ty, below)) = others.next() {
+                (leaf, leaf_ty, cone, checked) = (at, ty, below, true);
+                continue;
+            }
+            // None bounds it, so it stays as it was.
+            let (loads, feasible, bounded, was_checked) = first.take().expect("set above");
+            checked = was_checked;
             break (loads, feasible, bounded);
         };
 
@@ -527,16 +548,18 @@ impl<'a> Path<'a> {
         (out.targets.len() >= 2).then_some(out)
     }
 
-    /// A value that the path compares with a constant and that is all `roots`
+    /// Values that the path compares with a constant and that are all `roots`
     /// depend on, such as a length adjusted for alignment before its bounds
-    /// check. Returns it, its type, and what the roots then consist of.
-    fn checked_value(&self, roots: &[Id]) -> Option<(Id, Ty, BTreeSet<Id>)> {
+    /// check. Returns each, its type, and what the roots then consist of.
+    fn checked_values(&self, roots: &[Id]) -> Vec<(Id, Ty, BTreeSet<Id>)> {
         let mut checked: Vec<(Id, Ty)> = self
             .conds
             .iter()
             .flat_map(|&(c, _)| self.cone(c))
             .filter_map(|i| match self.nodes[i] {
                 Node::Cmp(_, ty, a, b) if self.constant(b).is_some() && self.constant(a).is_none() => Some((a, ty)),
+                // `ja` asks whether the limit is below or the same.
+                Node::Cmp(_, ty, a, b) if self.constant(a).is_some() && self.constant(b).is_none() => Some((b, ty)),
                 _ => None,
             })
             .collect();
@@ -551,7 +574,8 @@ impl<'a> Path<'a> {
         }
         // The latest one is the closest to the jump.
         checked.sort_by_key(|c| std::cmp::Reverse(c.0));
-        checked.into_iter().find_map(|(value, ty)| {
+        checked.dedup_by_key(|c| c.0);
+        let all = checked.into_iter().filter_map(|(value, ty)| {
             let mut below = BTreeSet::new();
             let mut work = roots.to_vec();
             while let Some(i) = work.pop() {
@@ -563,7 +587,8 @@ impl<'a> Path<'a> {
                 }
             }
             below.contains(&value).then_some((value, ty, below))
-        })
+        });
+        all.collect()
     }
 
     /// The code at a computed address: `Ok` if there is only one possibility,

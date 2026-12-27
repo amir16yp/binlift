@@ -34,6 +34,8 @@ impl Default for Options {
 
 /// How far back to look for the bounds check of an indirect jump.
 const MAX_PATH: usize = 64;
+/// Steps that usually hold a jump's bounds check and little else.
+const NEAR_PATH: usize = 8;
 
 /// How many bytes before a call to look for the bank switch.
 const MAX_LOOK_BACK: u64 = 24;
@@ -303,14 +305,17 @@ impl Walker<'_> {
         // The way it was first reached can also give the index a value that it
         // only has then, so look at less of it.
         let all = self.constants_set(w);
-        [MAX_PATH, 24, 12, 6].into_iter().find_map(|steps| {
+        let found = [MAX_PATH, 24, 12, 6].into_iter().filter_map(|steps| {
             let mut good = all.iter().filter_map(|&(r, v)| {
                 let resolved = self.path_assuming(w, i.at, HashMap::from([(r, v)]), steps).resolve(i)?;
                 (resolved.bounded && !resolved.constant).then_some(resolved)
             });
             let first = good.next()?;
             good.all(|other| other.targets == first.targets).then_some(first)
-        })
+        });
+        // A longer way knows more about the index than holds on every way, so
+        // the one that admits most cases is taken.
+        found.reduce(|most, other| if other.targets.len() > most.targets.len() { other } else { most })
     }
 
     /// Some compilers implement `switch` as a call to a helper that looks up
@@ -382,7 +387,18 @@ impl Walker<'_> {
             i.flow = Flow::IndirectCall { target, mode, ret };
             return;
         }
-        let resolved = resolved.or_else(|| self.resolve_assuming(w, i));
+        let resolved = match resolved {
+            // What the first way to the jump says of the index need not hold on
+            // others, so its last steps, with the bounds check, may admit more.
+            Some(r) if !r.constant && r.bounded => {
+                // The table's address may have been loaded before them.
+                let admits_more = |n: &Resolved| n.bounded && r.targets.iter().all(|t| n.targets.contains(t));
+                let near = self.path_assuming(w, i.at, HashMap::new(), NEAR_PATH).resolve(i);
+                let more = near.filter(admits_more).or_else(|| self.resolve_assuming(w, i).filter(admits_more));
+                Some(more.unwrap_or(r))
+            }
+            r => r.or_else(|| self.resolve_assuming(w, i)),
+        };
         let Some(r) = resolved else { return };
         self.add_elsewhere(w, i.at, &r.elsewhere);
         if !r.constant {
