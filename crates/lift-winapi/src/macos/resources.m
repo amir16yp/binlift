@@ -159,6 +159,7 @@ static const char *system_message(uint32_t code) {
         {6, "The handle is invalid."},
         {8, "Not enough memory resources are available to process this command."},
         {13, "The data is invalid."},
+        {14, "Not enough storage is available to complete this operation."},
         {17, "The system cannot move the file to a different disk drive."},
         {18, "There are no more files."},
         {31, "A device attached to the system is not functioning."},

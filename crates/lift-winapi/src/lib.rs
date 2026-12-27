@@ -205,7 +205,7 @@ impl Lookup {
 }
 
 /// Whether a DLL comes with Windows or a compiler, and not with the program.
-fn is_system(dll: &str) -> bool {
+pub fn is_system(dll: &str) -> bool {
     const DLLS: [&str; 36] = [
         "kernel32", "kernelbase", "ntdll", "user32", "advapi32", "shell32", "ole32", "winmm", "bcrypt", "bcryptprimitives",
         "ucrtbase", "ucrtbased", "msvcrt", "vcruntime140", "vcruntime140d", "vcruntime140_1", "cryptbase", "ws2_32",
@@ -218,11 +218,11 @@ fn is_system(dll: &str) -> bool {
     DLLS.contains(&dll) || numbered || dll.starts_with("api-ms-win-") || dll.starts_with("ext-ms-win-")
 }
 
-/// What a loaded PE file imports.
-pub fn imports(image: &Image) -> Vec<Import> {
-    let Some(base) = image.segments.first().map(|s| s.addr).filter(|_| image.format == "PE") else { return vec![] };
-    let Some(mut pe) = Pe::parse(&image.segments[0].bytes) else { return vec![] };
-    // As in memory, where everything is at its relative address.
+/// The headers of a loaded PE file, and the image as in memory, where
+/// everything is at its relative address.
+fn in_memory(image: &Image) -> Option<(Pe, Vec<u8>)> {
+    let base = image.segments.first().map(|s| s.addr).filter(|_| image.format == "PE")?;
+    let mut pe = Pe::parse(&image.segments[0].bytes)?;
     let mut memory = Vec::new();
     for s in &image.segments {
         let at = (s.addr - base) as usize;
@@ -232,7 +232,64 @@ pub fn imports(image: &Image) -> Vec<Import> {
     for s in &mut pe.sections {
         (s.raw_offset, s.raw_size) = (s.rva, s.virtual_size.max(s.raw_size));
     }
-    pe.imports(&memory)
+    Some((pe, memory))
+}
+
+/// What a loaded PE file imports.
+pub fn imports(image: &Image) -> Vec<Import> {
+    in_memory(image).map(|(pe, memory)| pe.imports(&memory)).unwrap_or_default()
+}
+
+/// A DLL that comes with the program. It is rebuilt as a library of its own.
+pub struct Library {
+    /// The file's name, in small letters.
+    pub name: String,
+    base: u64,
+    size: u64,
+    /// Its `DllMain`, or 0.
+    entry: u64,
+    imports: Vec<Import>,
+    exports: Vec<(u32, Option<String>, u64)>,
+    code: Vec<std::ops::Range<u64>>,
+}
+
+impl Library {
+    pub fn new(name: &str, image: &Image) -> Library {
+        let base = image.segments.first().map_or(0, |s| s.addr);
+        let exports = in_memory(image).map(|(pe, memory)| pe.export_table(&memory)).unwrap_or_default();
+        Library {
+            name: name.to_ascii_lowercase(),
+            base,
+            size: image.segments.iter().map(|s| s.range().end).max().unwrap_or(base) - base,
+            entry: if image.entry.addr != base && image.is_executable(image.entry.addr) { image.entry.addr } else { 0 },
+            imports: imports(image),
+            exports: exports.into_iter().map(|(o, n, rva)| (o, n, base + rva as u64)).collect(),
+            code: image.segments.iter().filter(|s| s.executable).map(|s| s.range()).collect(),
+        }
+    }
+
+    /// The name of what it is built as, without the extension.
+    pub fn stem(&self) -> &str {
+        self.name.strip_suffix(".dll").unwrap_or(&self.name)
+    }
+
+    /// The DLLs it takes something from.
+    pub fn needs(&self) -> impl Iterator<Item = &str> {
+        self.imports.iter().map(|i| i.dll.as_str())
+    }
+
+    fn export(&self, i: &Import) -> Option<u64> {
+        let found = self.exports.iter().find(|(o, n, _)| match &i.name {
+            Some(name) => n.as_ref() == Some(name),
+            None => *o == i.ordinal as u32,
+        });
+        Some(found?.2)
+    }
+}
+
+/// The library an import is from, if it comes with the program.
+fn from<'a>(libraries: &'a [Library], i: &Import) -> Option<&'a Library> {
+    libraries.iter().find(|l| l.name.eq_ignore_ascii_case(&i.dll))
 }
 
 /// The import slot that a jump or call reads its target from.
@@ -326,13 +383,26 @@ pub struct Port {
     pub cpu: &'static str,
     /// The product name that the system's files have, for programs that look.
     pub identity: String,
+    /// The DLLs that come with the program, those that others need first.
+    pub libraries: Vec<Library>,
 }
 
 impl Port {
     /// Leaves out large families that the program does not use.
-    pub fn new(system: &'static System, families: Vec<&'static Family>, cpu: &'static str, identity: String, image: &Image) -> Port {
-        let mut families: Vec<_> =
-            families.into_iter().filter(|f| f.group.is_empty() || !f.imported(image).is_empty()).collect();
+    pub fn new(
+        system: &'static System,
+        families: Vec<&'static Family>,
+        cpu: &'static str,
+        identity: String,
+        image: &Image,
+        libraries: Vec<Library>,
+    ) -> Port {
+        let used = |f: &Family| {
+            let apis = Lookup::new(f.apis());
+            let mut theirs = libraries.iter().flat_map(|l| &l.imports);
+            !f.imported(image).is_empty() || theirs.any(|i| from(&libraries, i).is_none() && apis.find(i).is_some())
+        };
+        let mut families: Vec<_> = families.into_iter().filter(|f| f.group.is_empty() || used(f)).collect();
         // Windows can be of the standard classes, so the code for those goes
         // with them.
         let has = |fs: &[&Family], name: &str| fs.iter().any(|f| f.name == name);
@@ -347,7 +417,7 @@ impl Port {
         if families.iter().any(|f| f.group == "opengl") && !families.iter().any(|f| f.group == "windows") {
             families.extend(system.families.iter().filter(|f| f.name == "win-windows" || f.name == "win-drawing"));
         }
-        Port { system, families, cpu, identity }
+        Port { system, families, cpu, identity, libraries }
     }
 
     /// What goes into the output: families can use each other, even if the
@@ -383,7 +453,7 @@ impl Port {
     /// Fit the emitted modules, the first of which has the entry point.
     pub fn adapt(&self, image: &Image, modules: &mut [String]) {
         let apis: Vec<Api> = self.families.iter().flat_map(|f| f.apis()).collect();
-        modules[0] += &tables(image, apis.clone(), &self.identity);
+        modules[0] += &tables(image, &self.libraries, apis.clone(), &self.identity);
         let apis: BTreeMap<String, Api> = apis.into_iter().map(|a| (a.symbol(), a)).collect();
         for m in &mut modules[1..] {
             let mut externs = BTreeMap::new();
@@ -406,9 +476,19 @@ impl Port {
     pub fn report(&self, image: &Image) -> (String, usize) {
         let found: Vec<_> = self.families.iter().map(|f| (f.name, Lookup::new(f.apis()))).collect();
         let (mut out, mut missing) = (String::new(), 0);
-        for i in imports(image) {
+        let theirs = self.libraries.iter().flat_map(|l| l.imports.iter().cloned());
+        for i in imports(image).into_iter().chain(theirs) {
             let name = i.name.clone().unwrap_or_else(|| format!("#{}", i.ordinal));
             let to = found.iter().find_map(|(family, apis)| Some((family, apis.find(&i)?)));
+            if let Some(l) = from(&self.libraries, &i) {
+                if l.export(&i).is_some() {
+                    let _ = writeln!(out, "{}!{name} -> {}.dylib", i.dll, l.stem());
+                } else {
+                    missing += 1;
+                    let _ = writeln!(out, "{}!{name} -> NOT THERE: {} does not export it", i.dll, l.name);
+                }
+                continue;
+            }
             let what = match to {
                 Some((family, Api { kind: Kind::Call { host, .. }, .. })) => format!("{host}  ({family})"),
                 Some((family, Api { kind: Kind::Constant { value, .. }, .. })) => format!("the value {value}  ({family})"),
@@ -426,7 +506,7 @@ impl Port {
 
 /// What the core needs to know about the program: where its code was, what goes
 /// into the import table, and every function by name.
-fn tables(image: &Image, apis: Vec<Api>, identity: &str) -> String {
+fn tables(image: &Image, libraries: &[Library], apis: Vec<Api>, identity: &str) -> String {
     let mut externs = BTreeMap::new();
     let mut out = String::from("\n; The functions that replace those of Windows.\n");
     let mut strings = String::new();
@@ -448,10 +528,16 @@ fn tables(image: &Image, apis: Vec<Api>, identity: &str) -> String {
         }
     }
     let lookup = Lookup::new(apis);
+    let theirs = libraries.iter().flat_map(|l| l.imports.iter().cloned());
     let slots: Vec<String> = imports(image)
-        .iter()
+        .into_iter()
+        .chain(theirs)
         .map(|i| {
-            let value = match lookup.find(i) {
+            let library = from(libraries, &i);
+            if let Some(at) = library.and_then(|l| l.export(&i)) {
+                return format!("  {{ i64, ptr }} {{ i64 {}, ptr inttoptr (i64 {at} to ptr) }}", i.slot);
+            }
+            let value = match lookup.find(&i).filter(|_| library.is_none()) {
                 Some(Api { kind: Kind::Data { symbol }, .. }) => format!("@{symbol}"),
                 found => {
                     let n = found.map(|a| index[&a.name]).unwrap_or_else(|| {
@@ -474,7 +560,9 @@ fn tables(image: &Image, apis: Vec<Api>, identity: &str) -> String {
         .segments
         .iter()
         .filter(|s| s.executable)
-        .map(|s| format!("[2 x i64] [i64 {}, i64 {}]", s.addr, s.range().end))
+        .map(|s| s.range())
+        .chain(libraries.iter().flat_map(|l| l.code.iter().cloned()))
+        .map(|r| format!("[2 x i64] [i64 {}, i64 {}]", r.start, r.end))
         .collect();
     let base = image.segments.first().map_or(0, |s| s.addr);
     let end = image.segments.iter().map(|s| s.range().end).max().unwrap_or(base);
@@ -503,7 +591,44 @@ fn tables(image: &Image, apis: Vec<Api>, identity: &str) -> String {
         code.len(),
         end - base,
     );
-    out + &identity::ir(identity, base, end - base)
+    out + &library_tables(libraries) + &identity::ir(identity, base, end - base)
+}
+
+/// Which libraries to load, and what they export, for programs that ask.
+fn library_tables(libraries: &[Library]) -> String {
+    let mut strings = String::new();
+    let mut n = 0;
+    let mut string = |s: &str| {
+        n += 1;
+        let _ = writeln!(strings, "@bl.lib{n} = private constant [{} x i8] c\"{}\\00\"", s.len() + 1, quote(s));
+        format!("@bl.lib{n}")
+    };
+    let mut rows = Vec::new();
+    let mut exports = Vec::new();
+    for l in libraries {
+        let (name, file) = (string(&l.name), string(&format!("{}.dylib", l.stem())));
+        rows.push(format!(
+            "  {{ ptr, ptr, i64, i64, i64 }} {{ ptr {name}, ptr {file}, i64 {}, i64 {}, i64 {} }}",
+            l.base, l.size, l.entry
+        ));
+        for (ordinal, name, at) in &l.exports {
+            let name = name.as_ref().map_or("null".into(), |s| string(s));
+            exports.push(format!("  {{ i64, ptr, i64, i64 }} {{ i64 {}, ptr {name}, i64 {ordinal}, i64 {at} }}", l.base));
+        }
+    }
+    format!(
+        "{strings}@bl.libs = constant [{} x {{ ptr, ptr, i64, i64, i64 }}] [\n{}\n]
+@bl.lib_count = constant i64 {}
+@bl.exports = constant [{} x {{ i64, ptr, i64, i64 }}] [\n{}\n]
+@bl.export_count = constant i64 {}
+",
+        rows.len(),
+        rows.join(",\n"),
+        rows.len(),
+        exports.len(),
+        exports.join(",\n"),
+        exports.len(),
+    )
 }
 
 fn quote(s: &str) -> String {

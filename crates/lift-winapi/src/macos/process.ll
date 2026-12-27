@@ -69,6 +69,8 @@
 @line.w = internal global ptr null
 ; Where the handles of Windows's own DLLs point: they are all the same one.
 @process.library = global i64 0
+declare i64 @bl.find_library(ptr)
+declare i64 @bl.find_export(i64, ptr)
 @raised = private constant [58 x i8] c"binlift: exception %#x, which nothing can handle, raised\0A\00"
 
 declare ptr @strrchr(ptr, i32)
@@ -339,12 +341,20 @@ make:
 define ptr @process.module(ptr %name) {
 entry:
   %none = icmp eq ptr %name, null
-  br i1 %none, label %self, label %loop
+  br i1 %none, label %self, label %shipped
 self:
   %base = load ptr, ptr @bl.image
   ret ptr %base
+shipped:
+  ; A DLL that came with the program.
+  %own = call i64 @bl.find_library(ptr %name)
+  %theirs = icmp eq i64 %own, 0
+  br i1 %theirs, label %loop, label %library
+library:
+  %own.p = inttoptr i64 %own to ptr
+  ret ptr %own.p
 loop:
-  %n = phi i64 [ 0, %entry ], [ %n.next, %next ]
+  %n = phi i64 [ 0, %shipped ], [ %n.next, %next ]
   %end = icmp eq i64 %n, 12
   br i1 %end, label %unknown, label %compare
 compare:
@@ -378,6 +388,14 @@ define i32 @process.module_ex(i32 %flags, ptr %name, ptr %result) {
 }
 
 define ptr @process.address(ptr %module, ptr %name) {
+start:
+  %m = ptrtoint ptr %module to i64
+  %found.own = call i64 @bl.find_export(i64 %m, ptr %name)
+  %not.own = icmp eq i64 %found.own, 0
+  br i1 %not.own, label %entry, label %own
+own:
+  %own.p = inttoptr i64 %found.own to ptr
+  ret ptr %own.p
 entry:
   %v = ptrtoint ptr %name to i64
   %ordinal = icmp ult i64 %v, 65536

@@ -84,7 +84,7 @@ pub fn write(l: &Lifted, dir: &Path, runtime: Option<&Path>) -> Result<Manifest>
     let code = dir.join("code");
     // Start clean, but only ever remove what an earlier run created here.
     if dir.join("manifest.json").exists() {
-        for d in [&data, &code].into_iter().filter(|d| d.exists()) {
+        for d in [&data, &code, &dir.join("libs")].into_iter().filter(|d| d.exists()) {
             fs::remove_dir_all(d)?;
         }
     }
@@ -145,7 +145,11 @@ pub fn write(l: &Lifted, dir: &Path, runtime: Option<&Path>) -> Result<Manifest>
             fs::write(code.join(file), text)?;
         }
         fs::write(dir.join("imports.txt"), port.report(&l.image).0)?;
-        build::install_port(dir, &program_name(&m.title), &port.links(), runtime)?;
+        let libraries: Vec<&str> = port.libraries.iter().map(|x| x.stem()).collect();
+        for (stem, (_, library)) in libraries.iter().zip(&l.libraries) {
+            write_library(library, &dir.join("libs").join(stem))?;
+        }
+        build::install_port(dir, &program_name(&m.title), &port.links(), !libraries.is_empty(), runtime)?;
     }
     progress::step(format_args!("writing {} LLVM modules", modules.len()));
     fs::write(dir.join("main.ll"), &modules[0])?;
@@ -194,6 +198,28 @@ pub fn write(l: &Lifted, dir: &Path, runtime: Option<&Path>) -> Result<Manifest>
         build::install(dir, name, &program_name(&m.title), runtime)?;
     }
     Ok(m)
+}
+
+/// A DLL of a program: its data and its code, which the program's build script
+/// makes into a library.
+fn write_library(l: &Lifted, dir: &Path) -> Result<()> {
+    for folder in ["code", "data"] {
+        fs::create_dir_all(dir.join(folder)).with_context(|| format!("cannot create {}", dir.display()))?;
+    }
+    let mut data = Vec::new();
+    for (r, kind) in pieces(l) {
+        let file = format!("data/{:08x}_{kind}.bin", r.start);
+        let bytes = l.image.bytes(r.start, (r.end - r.start) as usize).context("piece outside the image")?;
+        fs::write(dir.join(&file), bytes)?;
+        data.push(DataPiece { file, addr: r.start, len: bytes.len() });
+    }
+    fs::write(dir.join("data.c"), lift_llvm::data(&data))?;
+    let modules = l.llvm();
+    fs::write(dir.join("main.ll"), &modules[0])?;
+    for (n, text) in modules[1..].iter().enumerate() {
+        fs::write(dir.join("code").join(format!("{n:03}.ll")), rebuild::with_memory(text))?;
+    }
+    Ok(())
 }
 
 pub fn program_name(title: &str) -> String {

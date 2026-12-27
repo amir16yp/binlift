@@ -953,6 +953,8 @@ static struct window *child_at(struct window *w, int x, int y) {
 }
 - (void)mouse:(NSEvent *)e message:(uint32_t)m extra:(int)extra {
     note(e);
+    // AppKit still has events for the view of a window that is gone.
+    if (!window) return;
     double k = screen_scale();
     NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
     int x = floor(p.x * k), y = floor(p.y * k) + (own_frame(window) ? 0 : caption());
@@ -1049,6 +1051,7 @@ static int key_of(NSEvent *e) {
 static utf16 typed[256];
 static bool down[256];
 - (void)key:(NSEvent *)e up:(bool)up {
+    if (!window) return;
     note(e);
     int v = key_of(e);
     if (!v) return;
@@ -1076,6 +1079,7 @@ static bool down[256];
     return YES;
 }
 - (void)flagsChanged:(NSEvent *)e {
+    if (!window) return;
     note(e);
     static const struct { NSEventModifierFlags flag; int key; } all[] = {
         {NSEventModifierFlagShift, 16}, {NSEventModifierFlagControl, 17}, {NSEventModifierFlagOption, 18}};

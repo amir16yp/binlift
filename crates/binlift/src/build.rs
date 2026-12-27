@@ -144,6 +144,31 @@ pub(crate) fn write_shell(path: &Path, script: &str) -> Result<()> {
 const LINK: &str = r#"& $clang "@$rsp" -Wno-unused-command-line-argument "@$list" -o $output @LIBS@"#;
 const LINK_SH: &str = r#""$clang" "@$obj/flags.rsp" -Wno-unused-command-line-argument "$@" "$runtime" -o "$output" $libs"#;
 
+/// The DLLs of a Windows program, each in `libs/`, go into a folder named after
+/// it. They find the runtime in the program that loads them.
+const LIBRARIES_SH: &str = r#"mkdir -p "$output.libs"
+for lib in "$root"/libs/*/; do
+    lib=${lib%/}
+    name=${lib##*/}
+    into=$obj/libs/$name
+    mkdir -p "$into"
+    echo "compiling $name"
+    "$clang" "@$obj/flags.rsp" -std=c23 -Wno-unused-command-line-argument -c "$lib/data.c" -o "$into/data.o"
+    export into
+    printf '%s\0' "$lib/main.ll" "$lib"/code/*.ll | xargs -0 -n 1 -P "$jobs" sh -c '
+        o=${1##*/}
+        o=$into/${o%.*}.o
+        [ "$o" -nt "$1" ] && exit 0
+        "$clang" "@$obj/flags.rsp" -Wno-override-module -Wno-unused-command-line-argument -c "$1" -o "$o.tmp" && mv "$o.tmp" "$o" && echo "  compiled ${1##*/}" || exit 255
+    ' sh
+    set -- "$into/main.o" "$into/data.o"
+    for m in "$lib"/code/*.ll; do
+        m=${m##*/}
+        set -- "$@" "$into/${m%.*}.o"
+    done
+    "$clang" "@$obj/flags.rsp" -dynamiclib -Wl,-undefined,dynamic_lookup -Wno-unused-command-line-argument "$@" "$runtime" -o "$output.libs/$name.dylib"
+done"#;
+
 /// The page that shows a program in a browser.
 const WEB_PAGE: [(&str, &str); 4] = [
     ("index.html", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/templates/web/index.html"))),
@@ -227,12 +252,14 @@ pub fn install(dir: &Path, name: &str, program: &str, custom: Option<&Path>) -> 
 
 /// The library with the x86 instructions that are not lifted to plain IR, and
 /// the script that builds a Windows program for macOS.
-pub fn install_port(dir: &Path, program: &str, links: &str, custom: Option<&Path>) -> Result<()> {
+pub fn install_port(dir: &Path, program: &str, links: &str, libraries: bool, custom: Option<&Path>) -> Result<()> {
     const NAME: &str = "lift_x86";
     add_runtimes(dir, NAME, custom)?;
     let runtime = format!("lib{NAME}.a");
     let script = Script { program, output: program, runtime: &runtime, fixed: &[], data: "", link: LINK_SH };
-    script.write_unix(dir, "build", "lift-x86", links, "")?;
+    // Libraries take what they need of the runtime from the program.
+    let links = if libraries { format!("{links} -Wl,-export_dynamic") } else { links.to_string() };
+    script.write_unix(dir, "build", "lift-x86", &links, "")?;
     let path = dir.join("build.sh");
     let text = fs::read_to_string(&path)?;
     let from = text.find("    *) system=linux").context("the script chooses a system")?;
@@ -240,6 +267,8 @@ pub fn install_port(dir: &Path, program: &str, links: &str, custom: Option<&Path
     let other = "    *) echo \"the Windows calls of this program were turned into those of macOS\" >&2; exit 1 ;;";
     let text = format!("{}{other}{}", &text[..from], &text[to..])
         .replace("# For macOS and Linux; build.cmd is for Windows. The runtime", "# For macOS. The runtime");
+    let built = "echo \"built $output\"";
+    let text = if libraries { text.replace(built, &format!("{LIBRARIES_SH}\n{built}")) } else { text };
     write_shell(&path, &text)
 }
 

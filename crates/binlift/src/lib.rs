@@ -19,9 +19,11 @@ pub use overlays::Overlay;
 use anyhow::{bail, Context as _, Result};
 use lift_analysis::transform::Context;
 use lift_analysis::{discover, Options, Transform, TRANSFORMS};
-use lift_winapi::{Family, Port, System};
+use lift_winapi::{Family, Library, Port, System};
 use lift_core::{Architecture, Asset, Image, Platform, Program};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 
 /// Everything known about a lifted executable.
 pub struct Lifted {
@@ -44,6 +46,11 @@ pub struct Lifted {
     pub notes: lift_llvm::Notes,
     /// Where the Windows calls go, if the program is to leave Windows.
     pub port: Option<Port>,
+    /// The DLLs that come with such a program, each lifted by itself, by file
+    /// name. Those that others need come first.
+    pub libraries: Vec<(String, Lifted)>,
+    /// This is one of those.
+    pub library: bool,
 }
 
 /// Parse a transform list: `all`, or names separated by commas.
@@ -111,7 +118,7 @@ pub fn lift_with(
     let cx = Context { arch, image: &image, facts: &facts };
     let applied = transforms.iter().map(|t| (t.name(), t.run(&mut program, &cx))).collect();
     let reports = transforms.iter().filter_map(|t| Some((t.name(), t.report(&program, &cx)?))).collect();
-    Ok(Lifted { image, arch, platform, program, overlays, companion, applied, reports, data, assets, notes: Default::default(), port: None })
+    Ok(Lifted { image, arch, platform, program, overlays, companion, applied, reports, data, assets, notes: Default::default(), port: None, libraries: vec![], library: false })
 }
 
 /// The modules that a PlayStation 2 disc brings for its second processor,
@@ -164,18 +171,111 @@ pub fn rebase(bytes: Vec<u8>, system: &System) -> Result<Vec<u8>> {
         "only 64-bit x86 programs can be rebuilt for {}; use --to windows for others",
         system.name
     );
-    anyhow::ensure!(pe.characteristics & 0x2000 == 0, "DLLs cannot be rebuilt yet");
+    anyhow::ensure!(pe.characteristics & 0x2000 == 0, "a DLL is rebuilt with the program that uses it");
     anyhow::ensure!(pe.directory(14).is_none(), ".NET programs hold no native code to rebuild");
     Ok(pe.rebased(&bytes, system.base).unwrap_or(bytes))
 }
 
+/// Images of libraries follow that of the program, this far apart.
+const LIBRARY_SPACING: u64 = 0x1_0000_0000;
+
+/// The DLL files beside `file` that the program brings with it: those it
+/// imports, and those it names and may load itself; and what they need in turn.
+fn shipped(file: &Path, image: &Image) -> Result<Vec<(String, Vec<u8>)>> {
+    let folder = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut there = BTreeMap::new();
+    for entry in std::fs::read_dir(folder).with_context(|| format!("cannot read {}", folder.display()))? {
+        let path = entry?.path();
+        let name = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        if name.ends_with(".dll") && !lift_winapi::is_system(&name) && path.is_file() {
+            there.insert(name, path);
+        }
+    }
+    let mut found = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut wanted = wanted_dlls(image, &there, true);
+    while let Some(name) = wanted.pop() {
+        visit(&name, &there, &mut seen, &mut found)?;
+    }
+    Ok(found)
+}
+
+/// The names of DLLs that an image imports from, and if `named` those of the
+/// folder's that it holds as text.
+fn wanted_dlls(image: &Image, there: &BTreeMap<String, PathBuf>, named: bool) -> Vec<String> {
+    let mut out: BTreeSet<String> = lift_winapi::imports(image).iter().map(|i| i.dll.to_ascii_lowercase()).collect();
+    for dll in out.iter().filter(|d| !lift_winapi::is_system(d) && !there.contains_key(*d)) {
+        progress::step(format_args!("{dll} is not beside the program, so calls of it will end the program"));
+    }
+    if named {
+        let held = |needle: &[u8]| {
+            image.segments.iter().any(|s| s.bytes.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle)))
+        };
+        let wide = |s: &str| s.bytes().flat_map(|b| [b, 0]).collect::<Vec<u8>>();
+        out.extend(there.keys().filter(|n| held(n.as_bytes()) || held(&wide(n))).cloned());
+    }
+    out.retain(|n| there.contains_key(n));
+    out.into_iter().collect()
+}
+
+/// Add a DLL after all that it needs.
+fn visit(
+    name: &str,
+    there: &BTreeMap<String, PathBuf>,
+    seen: &mut BTreeSet<String>,
+    found: &mut Vec<(String, Vec<u8>)>,
+) -> Result<()> {
+    if !seen.insert(name.to_string()) {
+        return Ok(());
+    }
+    let path = &there[name];
+    let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let image = registry::load(&bytes).with_context(|| format!("cannot load {name}"))?;
+    for needed in wanted_dlls(&image, there, true) {
+        visit(&needed, there, seen, found)?;
+    }
+    found.push((name.to_string(), bytes));
+    Ok(())
+}
+
+/// Move a DLL of such a program to `base`.
+fn place_library(bytes: &[u8], system: &System, base: u64) -> Result<Vec<u8>> {
+    use lift_formats::pe::{Pe, MACHINE_AMD64};
+    let pe = Pe::parse(bytes).context("not a PE file")?;
+    anyhow::ensure!(pe.machine == MACHINE_AMD64, "only 64-bit x86 libraries can be rebuilt for {}", system.name);
+    anyhow::ensure!(pe.directory(14).is_none(), ".NET libraries hold no native code to rebuild");
+    pe.rebased(bytes, base).context("it has no relocation table, so it cannot be moved")
+}
+
 impl Lifted {
+    /// Lift the DLLs that come with the program at `file`, which is to go to
+    /// `system`, each to a place of its own.
+    pub fn lift_libraries(
+        &mut self,
+        file: &Path,
+        system: &System,
+        options: &Options,
+        transforms: &[&'static dyn Transform],
+    ) -> Result<()> {
+        for (n, (name, bytes)) in shipped(file, &self.image)?.into_iter().enumerate() {
+            progress::step(format_args!("lifting {name}"));
+            let base = system.base + (n as u64 + 1) * LIBRARY_SPACING;
+            let bytes = place_library(&bytes, system, base).with_context(|| format!("cannot rebuild {name}"))?;
+            let options = Options { entries: vec![], pointers: vec![], ..options.clone() };
+            let mut lifted = lift(&bytes, &options, transforms).with_context(|| format!("cannot lift {name}"))?;
+            lifted.library = true;
+            self.libraries.push((name, lifted));
+        }
+        Ok(())
+    }
+
     /// Turn the Windows calls of these families into those of `system`. After
     /// all other transforms, which do not know the result. `identity` is the
     /// product name of the system for programs that check it.
     pub fn port(&mut self, system: &'static System, families: Vec<&'static Family>, identity: Option<&str>) {
         let identity = lift_winapi::identity::product(identity).to_string();
-        let port = Port::new(system, families, std::env::consts::ARCH, identity, &self.image);
+        let libraries = self.libraries.iter().map(|(name, l)| Library::new(name, &l.image)).collect();
+        let port = Port::new(system, families, std::env::consts::ARCH, identity, &self.image, libraries);
         let cx = Context { arch: self.arch, image: &self.image, facts: &Default::default() };
         for f in &port.families {
             let sites = f.run(&mut self.program, &cx);
@@ -191,6 +291,9 @@ impl Lifted {
         let mut emitter = lift_llvm::Emitter::new(self.arch, self.platform, &self.image, &self.program);
         emitter.annotate(&self.notes);
         emitter.watch(progress::detail);
+        if self.library {
+            emitter.library();
+        }
         for o in &self.overlays {
             emitter.overlay(&o.image, &o.program);
         }

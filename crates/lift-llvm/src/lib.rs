@@ -82,6 +82,7 @@ pub struct Emitter<'a> {
     overlays: Vec<Emitter<'a>>,
     /// The name of a second processor whose program this is.
     companion: Option<&'static str>,
+    library: bool,
     watch: Option<Watch>,
 }
 
@@ -146,7 +147,7 @@ impl Body<'_> {
 impl<'a> Emitter<'a> {
     pub fn new(arch: &'a dyn Architecture, platform: &'a dyn Platform, image: &'a Image, program: &'a Program) -> Self {
         let symbols = program.functions.iter().map(|(a, f)| (*a, symbol(f))).collect();
-        Emitter { notes: None, arch, platform, image, program, symbols, tag: 0, overlays: vec![], companion: None, watch: None }
+        Emitter { notes: None, arch, platform, image, program, symbols, tag: 0, overlays: vec![], companion: None, library: false, watch: None }
     }
 
     /// Emit the program of a second processor, to be linked into an executable
@@ -156,6 +157,12 @@ impl<'a> Emitter<'a> {
     pub fn companion(&mut self, name: &'static str) {
         self.companion = Some(name);
         self.symbols.values_mut().for_each(|s| *s += &format!(".{name}"));
+    }
+
+    /// The image is a library of another program's: in place of `main`, its
+    /// module tells that program's runtime what it holds when it is loaded.
+    pub fn library(&mut self) {
+        self.library = true;
     }
 
     /// Comment the program's instructions. Overlays have none.
@@ -273,7 +280,10 @@ impl<'a> Emitter<'a> {
     /// The function table, the program descriptor and `main`.
     fn main_module(&self, table: &BTreeMap<u64, &str>) -> String {
         let mut out = self.banner();
-        if self.companion.is_some() {
+        if self.library {
+            out += "@bl_data = external constant { i64, ptr }\n";
+            out += "declare void @blrt_register(ptr)\n\n";
+        } else if self.companion.is_some() {
             out += "@bl_data = internal constant { i64, ptr } zeroinitializer\n";
             out += "declare void @blrt_register(ptr)\n\n";
         } else {
@@ -293,7 +303,7 @@ impl<'a> Emitter<'a> {
             self.key(self.program.entry),
             table.len()
         );
-        out += match self.companion {
+        out += match self.companion.or(self.library.then_some("")) {
             Some(_) => "define internal void @bl_register() {\n  call void @blrt_register(ptr @bl_program)\n  ret void\n}\n@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @bl_register, ptr null }]\n",
             None => "define i32 @main(i32 %argc, ptr %argv) {\n  %r = call i32 @blrt_main(ptr @bl_program, i32 %argc, ptr %argv)\n  ret i32 %r\n}\n",
         };

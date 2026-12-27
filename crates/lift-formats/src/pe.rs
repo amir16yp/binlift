@@ -189,6 +189,32 @@ impl Pe {
         parse().unwrap_or_default()
     }
 
+    /// What a DLL offers: the ordinal, the name if it has one, and where it is.
+    /// Without those that only name another DLL's.
+    pub fn export_table(&self, b: &[u8]) -> Vec<(u32, Option<String>, u32)> {
+        let parse = || {
+            let (at, size) = self.directory(directory::EXPORT)?;
+            let first = self.word(b, at + 16)?;
+            let functions = self.word(b, at + 20)?.min(0x10000);
+            let names = self.word(b, at + 24)?.min(0x10000);
+            let (table, name_table, ordinals) = (self.word(b, at + 28)?, self.word(b, at + 32)?, self.word(b, at + 36)?);
+            let mut out: Vec<(u32, Option<String>, u32)> = (0..functions)
+                .map(|i| Some((first.wrapping_add(i), None, self.word(b, table + 4 * i)?)))
+                .collect::<Option<_>>()?;
+            for i in 0..names {
+                let index = u16le(b, self.offset(ordinals + 2 * i)?)? as usize;
+                let name = b.get(self.offset(self.word(b, name_table + 4 * i)?)?..)?;
+                let name = name.split(|&c| c == 0).next()?;
+                if let Some(e) = out.get_mut(index) {
+                    e.1 = Some(String::from_utf8_lossy(name).into_owned());
+                }
+            }
+            out.retain(|e| e.2 != 0 && !(at..at + size).contains(&e.2));
+            Some(out)
+        };
+        parse().unwrap_or_default()
+    }
+
     /// Where each function with unwind information begins (PE32+). A function
     /// in several pieces has an entry for each. Those of all but the first are
     /// chained to it, and no function begins there.
@@ -304,7 +330,12 @@ impl Pe {
     /// The file as if it had been linked for the address `base`. `None` without
     /// a relocation table, which says what to change.
     pub fn rebased(&self, b: &[u8], base: u64) -> Option<Vec<u8>> {
-        self.directory(directory::RELOCATION).filter(|_| self.wide)?;
+        // Without the table it can still be moved if it holds no address at
+        // all, which the header tells apart from the table having been removed.
+        const STRIPPED: u16 = 1;
+        if !self.wide || self.directory(directory::RELOCATION).is_none() && self.characteristics & STRIPPED != 0 {
+            return None;
+        }
         let mut out = b.to_vec();
         let by = base.wrapping_sub(self.image_base);
         for rva in self.relocations(b) {

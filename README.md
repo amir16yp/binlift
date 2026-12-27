@@ -355,6 +355,14 @@ are copied into the output's `code/`, where they can be read and changed, and
 `imports.txt` says what became of every import. A program that calls a function
 that has no replacement ends and names it.
 
+DLLs that come with the program are rebuilt too: those beside the `.exe` that it
+imports or names, and those that these need. Each is lifted by itself, into
+`libs/` of the output folder, and built as a `.dylib` in a folder named after the
+program, `app.libs/`, which has to stay beside it. DLLs that come with Windows
+are not among them: their functions are what the families replace. Libraries are
+all loaded and their `DllMain` run before the program starts, and their
+thread-local variables are not set up.
+
 To support another function, add a line such as
 `;= ok DeleteFileW(wpath) = unlink` to a family (`//=` in Objective-C).
 
@@ -367,8 +375,7 @@ Standard buttons, text boxes and lists in windows and dialogs are those of
 macOS. Common controls such as list views and tree views only take up their
 space. Services, COM objects, permissions and devices are reported as missing.
 
-Not handled yet: Direct3D and Vulkan, sockets, 32-bit programs, DLLs that come
-with the program, C++ exceptions and `longjmp`, and translation of line endings
+Not handled yet: Direct3D and Vulkan, sockets, 32-bit programs, C++ exceptions and `longjmp`, and translation of line endings
 in text files. Linux has no families yet.
 
 For scripts, `BINLIFT_HIDDEN=1` keeps windows off the screen,

@@ -151,6 +151,8 @@ fn run_lift(file: &Path, dir: &Path, name: &Path, args: &LiftArgs) -> Result<()>
         l.image.title = name.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     }
     if let Some(system) = system {
+        let transforms = select_transforms(&args.undo)?;
+        l.lift_libraries(file, system, &options, &transforms)?;
         l.port(system, lift_winapi::select(system, &args.api).map_err(|e| anyhow!(e))?, args.identity.as_deref());
     }
     let named = database.as_ref().map(|d| d.apply(&mut l));
@@ -193,6 +195,9 @@ fn run_lift(file: &Path, dir: &Path, name: &Path, args: &LiftArgs) -> Result<()>
     }
     for (name, sites) in &l.applied {
         println!("  {name}: {sites} sites");
+    }
+    for (name, library) in &l.libraries {
+        println!("  {name}: {} functions, built as a library of the program", library.program.functions.len());
     }
     if let Some(port) = &l.port {
         let (report, missing) = port.report(&l.image);

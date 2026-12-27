@@ -181,7 +181,8 @@ handle w_CreateCompatibleBitmap(handle dc, int width, int height) {
 }
 struct info { uint32_t size; int32_t width, height; uint16_t planes, depth; uint32_t compression, bytes, unused[4]; };
 handle w_CreateDIBSection(handle dc, const struct info *info, uint32_t use, void **bits, handle section, uint32_t offset) {
-    if (info->depth != 32) {
+    // A program that does not ask for the pixels cannot tell how they are kept.
+    if (info->depth != 32 && (bits || info->depth != 24)) {
         if (bits) *bits = NULL;
         bl_error(87);
         return 0;

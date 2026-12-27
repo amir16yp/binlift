@@ -18,6 +18,26 @@
 @bl.loader = external global i8
 
 ; PTHREAD_MUTEX_INITIALIZER and PTHREAD_COND_INITIALIZER.
+@bl.libs = external constant [0 x { ptr, ptr, i64, i64, i64 }]
+@bl.lib_count = external constant i64
+@bl.exports = external constant [0 x { i64, ptr, i64, i64 }]
+@bl.export_count = external constant i64
+; The function tables of the libraries, which each gives when it is loaded.
+@bl.modules = global [128 x ptr] zeroinitializer
+@bl.module_count = global i64 0
+@m.library = private constant [26 x i8] c"binlift: cannot load: %s\0A\00"
+@m.path = private constant [11 x i8] c"%s.libs/%s\00"
+
+declare i32 @_NSGetExecutablePath(ptr, ptr)
+declare i32 @snprintf(ptr, i64, ptr, ...)
+declare ptr @dlopen(ptr, i32)
+declare ptr @dlerror()
+declare i32 @strcmp(ptr, ptr)
+declare i32 @strcasecmp(ptr, ptr)
+declare i32 @strncasecmp(ptr, ptr, i64)
+declare ptr @strrchr(ptr, i32)
+declare ptr @strchr(ptr, i32)
+
 @bl.lock = global { i64, [56 x i8] } { i64 850045863, [56 x i8] zeroinitializer }
 ; Signalled whenever something that a thread may wait for changes.
 @bl.changed = global { i64, [40 x i8] } { i64 1018212795, [40 x i8] zeroinitializer }
@@ -266,8 +286,6 @@ define void @bl.thread_end(ptr %cpu) {
 define void @blrt_call_indirect(ptr %cpu, i64 %until) {
 entry:
   %rip.p = getelementptr i8, ptr %cpu, i64 ${rip}
-  %table = load ptr, ptr getelementptr (%program, ptr @bl_program, i64 0, i32 3)
-  %count = load i64, ptr getelementptr (%program, ptr @bl_program, i64 0, i32 4)
   %first = ptrtoint ptr @bl.apis to i64
   %apis = load i64, ptr @bl.api_count
   br label %loop
@@ -299,26 +317,10 @@ no_api:
   call void @bl.die()
   unreachable
 search:
-  %low = phi i64 [ 0, %which ], [ %low.n, %step ]
-  %high = phi i64 [ %count, %which ], [ %high.n, %step ]
-  %empty = icmp uge i64 %low, %high
-  br i1 %empty, label %lost, label %look
-look:
-  %sum = add i64 %low, %high
-  %mid = lshr i64 %sum, 1
-  %row = getelementptr { i64, ptr }, ptr %table, i64 %mid
-  %row.key = load i64, ptr %row
-  %found = icmp eq i64 %row.key, %key
-  br i1 %found, label %run, label %step
-step:
-  %below = icmp ult i64 %row.key, %key
-  %mid.1 = add i64 %mid, 1
-  %low.n = select i1 %below, i64 %mid.1, i64 %low
-  %high.n = select i1 %below, i64 %high, i64 %mid
-  br label %search
+  %lifted = call ptr @bl.find(i64 %key)
+  %none = icmp eq ptr %lifted, null
+  br i1 %none, label %lost, label %run
 run:
-  %lifted.p = getelementptr { i64, ptr }, ptr %table, i64 %mid, i32 1
-  %lifted = load ptr, ptr %lifted.p
   call void %lifted(ptr %cpu)
   br label %loop
 lost:
@@ -354,6 +356,58 @@ report:
   %p2 = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr %text, i64 %rip)
   call void @bl.die()
   unreachable
+}
+
+; The lifted function at an address, of the program or of one of its libraries.
+define internal ptr @bl.find(i64 %key) {
+entry:
+  %libraries = load i64, ptr @bl.module_count
+  br label %module
+module:
+  %m = phi i64 [ -1, %entry ], [ %m.next, %next ]
+  %own = icmp slt i64 %m, 0
+  br i1 %own, label %program, label %library
+library:
+  %end = icmp eq i64 %m, %libraries
+  br i1 %end, label %no, label %load
+load:
+  %slot = getelementptr ptr, ptr @bl.modules, i64 %m
+  %loaded = load ptr, ptr %slot
+  br label %program
+program:
+  %p = phi ptr [ @bl_program, %module ], [ %loaded, %load ]
+  %table.p = getelementptr %program, ptr %p, i64 0, i32 3
+  %table = load ptr, ptr %table.p
+  %count.p = getelementptr %program, ptr %p, i64 0, i32 4
+  %count = load i64, ptr %count.p
+  br label %search
+search:
+  %low = phi i64 [ 0, %program ], [ %low.n, %step ]
+  %high = phi i64 [ %count, %program ], [ %high.n, %step ]
+  %empty = icmp uge i64 %low, %high
+  br i1 %empty, label %next, label %look
+look:
+  %sum = add i64 %low, %high
+  %mid = lshr i64 %sum, 1
+  %row = getelementptr { i64, ptr }, ptr %table, i64 %mid
+  %row.key = load i64, ptr %row
+  %found = icmp eq i64 %row.key, %key
+  br i1 %found, label %yes, label %step
+step:
+  %below = icmp ult i64 %row.key, %key
+  %mid.1 = add i64 %mid, 1
+  %low.n = select i1 %below, i64 %mid.1, i64 %low
+  %high.n = select i1 %below, i64 %high, i64 %mid
+  br label %search
+next:
+  %m.next = add i64 %m, 1
+  br label %module
+yes:
+  %f.p = getelementptr { i64, ptr }, ptr %table, i64 %mid, i32 1
+  %f = load ptr, ptr %f.p
+  ret ptr %f
+no:
+  ret ptr null
 }
 
 define internal i1 @is_code(i64 %a) {
@@ -415,6 +469,221 @@ define i64 @bl.callback(ptr %cpu, i64 %f, i64 %a, i64 %b, i64 %c, i64 %d) {
   ret i64 %r
 }
 
+; ---- Libraries -------------------------------------------------------------
+
+; The constructor of a library calls this with what it holds.
+define void @blrt_register(ptr %program) {
+  %n = load i64, ptr @bl.module_count
+  %slot = getelementptr ptr, ptr @bl.modules, i64 %n
+  store ptr %program, ptr %slot
+  %more = add i64 %n, 1
+  store i64 %more, ptr @bl.module_count
+  ret void
+}
+
+; Memory for an image, where it was linked for.
+define internal void @bl.map(i64 %base, i64 %size) {
+  %base.p = inttoptr i64 %base to ptr
+  %got = call ptr @mmap(ptr %base.p, i64 %size, i32 3, i32 4098, i32 -1, i64 0)
+  %placed = icmp eq ptr %got, %base.p
+  br i1 %placed, label %done, label %taken
+taken:
+  %p = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr @no_room, i64 %base, ptr %got)
+  call void @bl.die()
+  unreachable
+done:
+  ret void
+}
+
+; Copy into it the pieces that data.c embeds: address, length, bytes.
+define internal void @bl.fill(ptr %program) {
+entry:
+  %data.p = getelementptr %program, ptr %program, i64 0, i32 5
+  %data = load ptr, ptr %data.p
+  %pieces = load i64, ptr %data
+  %rows.p = getelementptr { i64, ptr }, ptr %data, i64 0, i32 1
+  %rows = load ptr, ptr %rows.p
+  br label %piece
+piece:
+  %n = phi i64 [ 0, %entry ], [ %n.next, %copy ]
+  %filled = icmp eq i64 %n, %pieces
+  br i1 %filled, label %done, label %copy
+copy:
+  %row = getelementptr { i64, i64, ptr }, ptr %rows, i64 %n
+  %to = load ptr, ptr %row
+  %length.p = getelementptr { i64, i64, ptr }, ptr %row, i64 0, i32 1
+  %length = load i64, ptr %length.p
+  %bytes.p = getelementptr { i64, i64, ptr }, ptr %row, i64 0, i32 2
+  %bytes = load ptr, ptr %bytes.p
+  call void @llvm.memcpy.p0.p0.i64(ptr %to, ptr %bytes, i64 %length, i1 false)
+  %n.next = add i64 %n, 1
+  br label %piece
+done:
+  ret void
+}
+
+; Load the libraries from the folder beside this program, which is named after
+; it with `.libs`.
+define internal void @bl.load_libraries() {
+entry:
+  %self = alloca [4096 x i8]
+  %room = alloca i32
+  %path = alloca [4608 x i8]
+  store i32 4096, ptr %room
+  %g = call i32 @_NSGetExecutablePath(ptr %self, ptr %room)
+  %count = load i64, ptr @bl.lib_count
+  br label %loop
+loop:
+  %n = phi i64 [ 0, %entry ], [ %n.next, %loaded ]
+  %end = icmp eq i64 %n, %count
+  br i1 %end, label %done, label %load
+load:
+  %row = getelementptr { ptr, ptr, i64, i64, i64 }, ptr @bl.libs, i64 %n
+  %file.p = getelementptr { ptr, ptr, i64, i64, i64 }, ptr %row, i64 0, i32 1
+  %file = load ptr, ptr %file.p
+  %w = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %path, i64 4608, ptr @m.path, ptr %self, ptr %file)
+  %base.p = getelementptr { ptr, ptr, i64, i64, i64 }, ptr %row, i64 0, i32 2
+  %base = load i64, ptr %base.p
+  %size.p = getelementptr { ptr, ptr, i64, i64, i64 }, ptr %row, i64 0, i32 3
+  %size = load i64, ptr %size.p
+  call void @bl.map(i64 %base, i64 %size)
+  ; RTLD_NOW: a function that is not there is better found out now.
+  %h = call ptr @dlopen(ptr %path, i32 2)
+  %failed = icmp eq ptr %h, null
+  br i1 %failed, label %cannot, label %loaded
+cannot:
+  %why = call ptr @dlerror()
+  %p = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr @m.library, ptr %why)
+  call void @bl.die()
+  unreachable
+loaded:
+  %slot = getelementptr ptr, ptr @bl.modules, i64 %n
+  %program = load ptr, ptr %slot
+  call void @bl.fill(ptr %program)
+  %n.next = add i64 %n, 1
+  br label %loop
+done:
+  ret void
+}
+
+; Call each library's `DllMain` for the start of the process.
+define internal void @bl.start_libraries(ptr %cpu) {
+entry:
+  %count = load i64, ptr @bl.lib_count
+  br label %loop
+loop:
+  %n = phi i64 [ 0, %entry ], [ %n.next, %next ]
+  %end = icmp eq i64 %n, %count
+  br i1 %end, label %done, label %look
+look:
+  %row = getelementptr { ptr, ptr, i64, i64, i64 }, ptr @bl.libs, i64 %n
+  %entry.p = getelementptr { ptr, ptr, i64, i64, i64 }, ptr %row, i64 0, i32 4
+  %main = load i64, ptr %entry.p
+  %none = icmp eq i64 %main, 0
+  br i1 %none, label %next, label %call
+call:
+  %base.p = getelementptr { ptr, ptr, i64, i64, i64 }, ptr %row, i64 0, i32 2
+  %base = load i64, ptr %base.p
+  %r = call i64 @bl.callback(ptr %cpu, i64 %main, i64 %base, i64 1, i64 0, i64 0)
+  br label %next
+next:
+  %n.next = add i64 %n, 1
+  br label %loop
+done:
+  ret void
+}
+
+; The base of the library of that name or path, with or without `.dll`, or 0.
+define i64 @bl.find_library(ptr %name) {
+entry:
+  %back = call ptr @strrchr(ptr %name, i32 92)
+  %no.back = icmp eq ptr %back, null
+  %after.back = getelementptr i8, ptr %back, i64 1
+  %a = select i1 %no.back, ptr %name, ptr %after.back
+  %slash = call ptr @strrchr(ptr %a, i32 47)
+  %no.slash = icmp eq ptr %slash, null
+  %after.slash = getelementptr i8, ptr %slash, i64 1
+  %file = select i1 %no.slash, ptr %a, ptr %after.slash
+  %dot = call ptr @strchr(ptr %file, i32 46)
+  %bare = icmp eq ptr %dot, null
+  %length = call i64 @strlen(ptr %file)
+  %count = load i64, ptr @bl.lib_count
+  br label %loop
+loop:
+  %n = phi i64 [ 0, %entry ], [ %n.next, %next ]
+  %end = icmp eq i64 %n, %count
+  br i1 %end, label %no, label %look
+look:
+  %row = getelementptr { ptr, ptr, i64, i64, i64 }, ptr @bl.libs, i64 %n
+  %full = load ptr, ptr %row
+  %c = call i32 @strcasecmp(ptr %file, ptr %full)
+  %same = icmp eq i32 %c, 0
+  br i1 %same, label %yes, label %start
+start:
+  br i1 %bare, label %prefix, label %next
+prefix:
+  %s = call i32 @strncasecmp(ptr %file, ptr %full, i64 %length)
+  %starts = icmp eq i32 %s, 0
+  br i1 %starts, label %rest, label %next
+rest:
+  %at = getelementptr i8, ptr %full, i64 %length
+  %following = load i8, ptr %at
+  %ends = icmp eq i8 %following, 46
+  br i1 %ends, label %yes, label %next
+next:
+  %n.next = add i64 %n, 1
+  br label %loop
+yes:
+  %base.p = getelementptr { ptr, ptr, i64, i64, i64 }, ptr %row, i64 0, i32 2
+  %base = load i64, ptr %base.p
+  ret i64 %base
+no:
+  ret i64 0
+}
+
+; The address of what a library exports, by name or by ordinal, or 0.
+define i64 @bl.find_export(i64 %module, ptr %name) {
+entry:
+  %v = ptrtoint ptr %name to i64
+  %by.ordinal = icmp ult i64 %v, 65536
+  %count = load i64, ptr @bl.export_count
+  br label %loop
+loop:
+  %n = phi i64 [ 0, %entry ], [ %n.next, %next ]
+  %end = icmp eq i64 %n, %count
+  br i1 %end, label %no, label %look
+look:
+  %row = getelementptr { i64, ptr, i64, i64 }, ptr @bl.exports, i64 %n
+  %base = load i64, ptr %row
+  %ours = icmp eq i64 %base, %module
+  br i1 %ours, label %which, label %next
+which:
+  br i1 %by.ordinal, label %ordinal, label %named
+ordinal:
+  %o.p = getelementptr { i64, ptr, i64, i64 }, ptr %row, i64 0, i32 2
+  %o = load i64, ptr %o.p
+  %same.o = icmp eq i64 %o, %v
+  br i1 %same.o, label %yes, label %next
+named:
+  %s.p = getelementptr { i64, ptr, i64, i64 }, ptr %row, i64 0, i32 1
+  %s = load ptr, ptr %s.p
+  %unnamed = icmp eq ptr %s, null
+  br i1 %unnamed, label %next, label %compare
+compare:
+  %c = call i32 @strcmp(ptr %s, ptr %name)
+  %same.s = icmp eq i32 %c, 0
+  br i1 %same.s, label %yes, label %next
+next:
+  %n.next = add i64 %n, 1
+  br label %loop
+yes:
+  %at.p = getelementptr { i64, ptr, i64, i64 }, ptr %row, i64 0, i32 3
+  %at = load i64, ptr %at.p
+  ret i64 %at
+no:
+  ret i64 0
+}
+
 ; `main` calls this with the program.
 define i32 @blrt_main(ptr %program, i32 %argc, ptr %argv) {
 entry:
@@ -428,37 +697,10 @@ entry:
   call void @bl.enter()
   %base = load i64, ptr @bl.image
   %size = load i64, ptr getelementptr ({ i64, i64, i64 }, ptr @bl.image, i64 0, i32 1)
-  %base.p = inttoptr i64 %base to ptr
-  %got = call ptr @mmap(ptr %base.p, i64 %size, i32 3, i32 4098, i32 -1, i64 0)
-  %placed = icmp eq ptr %got, %base.p
-  br i1 %placed, label %fill, label %taken
-taken:
-  %p = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr @no_room, i64 %base, ptr %got)
-  call void @bl.die()
-  unreachable
-
-fill:
-  ; The pieces that data.c embeds: address, length, bytes.
-  %data.p = getelementptr %program, ptr %program, i64 0, i32 5
-  %data = load ptr, ptr %data.p
-  %pieces = load i64, ptr %data
-  %rows.p = getelementptr { i64, ptr }, ptr %data, i64 0, i32 1
-  %rows = load ptr, ptr %rows.p
-  br label %piece
-piece:
-  %n = phi i64 [ 0, %fill ], [ %n.next, %copy ]
-  %filled = icmp eq i64 %n, %pieces
-  br i1 %filled, label %bind, label %copy
-copy:
-  %row = getelementptr { i64, i64, ptr }, ptr %rows, i64 %n
-  %to = load ptr, ptr %row
-  %length.p = getelementptr { i64, i64, ptr }, ptr %row, i64 0, i32 1
-  %length = load i64, ptr %length.p
-  %bytes.p = getelementptr { i64, i64, ptr }, ptr %row, i64 0, i32 2
-  %bytes = load ptr, ptr %bytes.p
-  call void @llvm.memcpy.p0.p0.i64(ptr %to, ptr %bytes, i64 %length, i1 false)
-  %n.next = add i64 %n, 1
-  br label %piece
+  call void @bl.map(i64 %base, i64 %size)
+  call void @bl.fill(ptr %program)
+  call void @bl.load_libraries()
+  br label %bind
 
 bind:
   %imports = load i64, ptr @bl.import_count
@@ -479,6 +721,7 @@ fix:
 start:
   %id = call i32 @bl.new_id()
   %cpu = call ptr @bl.thread_start(i32 %id)
+  call void @bl.start_libraries(ptr %cpu)
   call void @bl.tls_callbacks(ptr %cpu, i64 1)
   %entry.p = getelementptr %program, ptr %program, i64 0, i32 2
   %entry.key = load i64, ptr %entry.p
@@ -856,7 +1099,6 @@ done:
 @conout = private constant [8 x i8] c"CONOUT$\00"
 @dev.null = private constant [10 x i8] c"/dev/null\00"
 @dev.tty = private constant [9 x i8] c"/dev/tty\00"
-declare i32 @strcasecmp(ptr, ptr)
 
 define ptr @bl.path(ptr %s) {
   %null = icmp eq ptr %s, null
