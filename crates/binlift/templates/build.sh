@@ -8,7 +8,7 @@
 # it and -g adds to it.
 set -eu
 root=$(cd "$(dirname "$0")" && pwd)
-output=$root/@NAME@
+output=$root/@OUTPUT@
 jobs=$(( ($(getconf _NPROCESSORS_ONLN) + 1) / 2 ))
 # One quoted flag per line, as in a clang response file.
 flags='"-O2"'
@@ -31,15 +31,17 @@ mkdir -p "$obj"
 printf '%s\n' "$flags" > "$obj/flags.rsp"
 
 # Compile to a temporary name, so an interrupted build leaves no bad object.
+echo compiling
 "$clang" "@$obj/flags.rsp" -std=c23 -Wno-unused-command-line-argument -c "$root/data.c" -o "$obj/data.o"
 export clang obj
 printf '%s\0' "$root/main.ll" "$root"/code/*.ll | xargs -0 -n 1 -P "$jobs" sh -c '
     o=$obj/$(basename "$1" .ll).o
     [ "$o" -nt "$1" ] && exit 0
-    "$clang" "@$obj/flags.rsp" -Wno-override-module -Wno-unused-command-line-argument -c "$1" -o "$o.tmp" && mv "$o.tmp" "$o" || exit 255
+    "$clang" "@$obj/flags.rsp" -Wno-override-module -Wno-unused-command-line-argument -c "$1" -o "$o.tmp" && mv "$o.tmp" "$o" && echo "  compiled ${1##*/}" || exit 255
 ' sh
 
+echo linking
 set -- "$obj/main.o" "$obj/data.o"
 for m in "$root"/code/*.ll; do set -- "$@" "$obj/$(basename "$m" .ll).o"; done
-"$clang" "@$obj/flags.rsp" -Wno-unused-command-line-argument "$@" "$runtime" -o "$output" @LIBS@
+@LINK@
 echo "built $output"

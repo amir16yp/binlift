@@ -9,5 +9,8 @@ lift-nes.workspace = true
 lift-runtime.workspace = true
 mos6502-machine.workspace = true
 
+[dev-dependencies]
+lift-core.workspace = true
+
 [lints]
 workspace = true

@@ -1,10 +1,12 @@
 //! The address spaces of both CPUs, controllers and save memory.
 
 use crate::eeprom::Eeprom;
+use crate::svp::{Rom, Svp};
 use crate::vdp::{Dma, Vdp, LINE};
 use crate::ym2612::Ym2612;
 use crate::z80::SoundCpu;
-use lift_megadrive::SaveMemory;
+use lift_megadrive::{SaveMemory, MAX_ROM, PAGE};
+use lift_runtime::chip::Native;
 use lift_runtime::sound::Sample;
 use lift_runtime::{Button, Input, Inputs};
 // The tone generator is the Master System's, here built into the video chip.
@@ -133,8 +135,25 @@ impl SaveRam {
     }
 }
 
+/// The SVP, its recompiled code and its time.
+pub struct Processor {
+    pub chip: Svp,
+    env: Rom,
+    pub native: Native,
+    /// The master clock up to which it has run.
+    at: u64,
+}
+
+/// How many instructions the SVP runs in a line.
+const SVP_LINE: u64 = 850;
+
 pub struct Bus {
     pub rom: Vec<u8>,
+    /// All of a ROM that is too large to be seen at once; `rom` is what
+    /// shows of it, and `banks` which 512 KB are in each place.
+    whole: Vec<u8>,
+    banks: [usize; 8],
+    pub svp: Option<Box<Processor>>,
     ram: Box<[u8; 0x1_0000]>,
     pub vdp: Vdp,
     pub sound: Sound,
@@ -160,9 +179,14 @@ fn boxed<const N: usize>() -> Box<[u8; N]> {
 }
 
 impl Bus {
-    pub fn new(rom: Vec<u8>, clock: u64, pal: bool, overseas: bool) -> Bus {
+    pub fn new(mut rom: Vec<u8>, clock: u64, pal: bool, overseas: bool) -> Bus {
+        let whole = if rom.len() > MAX_ROM { rom.clone() } else { vec![] };
+        rom.truncate(MAX_ROM);
         Bus {
             rom,
+            whole,
+            banks: std::array::from_fn(|n| n),
+            svp: None,
             ram: boxed(),
             vdp: Vdp::new(pal),
             sound: Sound {
@@ -186,6 +210,45 @@ impl Bus {
         }
     }
 
+    /// Put a bank of a large ROM into one of the places after the first.
+    fn map(&mut self, place: usize, bank: usize) {
+        if self.whole.is_empty() || self.banks[place] == bank {
+            return;
+        }
+        self.banks[place] = bank;
+        let to = &mut self.rom[place * PAGE..][..PAGE];
+        let from = self.whole.get(bank * PAGE..).unwrap_or(&[]);
+        let n = from.len().min(PAGE);
+        to[..n].copy_from_slice(&from[..n]);
+        to[n..].fill(0xff);
+    }
+
+    /// Whether what is at an address is no longer what was there at first,
+    /// so that code lifted from there does not apply.
+    pub fn remapped(&self, a: u32) -> bool {
+        !self.whole.is_empty() && self.banks.get(a as usize / PAGE).is_some_and(|&b| b != a as usize / PAGE)
+    }
+
+    /// The bank in the place that an address in ROM is in.
+    pub fn bank_at(&self, a: u32) -> usize {
+        self.banks[a as usize / PAGE % self.banks.len()]
+    }
+
+    pub fn add_svp(&mut self) {
+        let env = Rom(self.rom.clone());
+        self.svp = Some(Box::new(Processor { chip: Svp::default(), env, native: Native::new::<Svp>(), at: 0 }));
+    }
+
+    fn run_svp(&mut self, now: u64) {
+        let Some(p) = &mut self.svp else { return };
+        let count = now.saturating_sub(p.at) * SVP_LINE / LINE;
+        if count == 0 {
+            return;
+        }
+        p.at += count * LINE / SVP_LINE;
+        p.native.run(&mut p.chip, &p.env, count);
+    }
+
     pub fn set_input(&mut self, inputs: &Inputs) {
         for (port, input) in self.ports.iter_mut().zip(inputs) {
             port.input = *input;
@@ -198,6 +261,7 @@ impl Bus {
         while self.vdp.next_event() <= now {
             let event = self.vdp.next_event();
             self.run_z80(event);
+            self.run_svp(event);
             let blanked = self.vdp.sync(event);
             // The request lasts for a line.
             if blanked {
@@ -207,6 +271,7 @@ impl Bus {
             }
         }
         self.run_z80(now);
+        self.run_svp(now);
     }
 
     fn run_z80(&mut self, now: u64) {
@@ -235,6 +300,13 @@ impl Bus {
         if a >= 0xe0_0000 {
             let at = a as usize & 0xffff;
             return Some(u16::from_be_bytes([self.ram[at], self.ram[at + 1]]));
+        }
+        if let Some(p) = &self.svp {
+            match a {
+                0x30_0000..=0x37_ffff => return Some(p.chip.dram[(a >> 1) as usize & 0xffff]),
+                0x39_0000..=0x3a_ffff => return Some(p.chip.arranged(a)),
+                _ => {}
+            }
         }
         if let Some(line) = self.eeprom.as_ref().and_then(|e| e.read(a, self.rom.len())) {
             return Some(line);
@@ -294,6 +366,14 @@ impl Bus {
                     0x0100
                 }
             }
+            0x30_0000..=0x3a_ffff if self.svp.is_some() => {
+                self.run_svp(now);
+                self.peek16(a).unwrap_or(0)
+            }
+            0xa1_5000..=0xa1_500f if self.svp.is_some() => {
+                self.run_svp(now);
+                self.svp.as_mut().map_or(0, |p| p.chip.console_read(a))
+            }
             0xc0_0000..=0xdf_ffff => {
                 self.sync(now);
                 match a & 0x1f {
@@ -347,6 +427,12 @@ impl Bus {
                     s.visible = v & 1 != 0;
                 }
             }
+            // $A130F3 to $A130FF: one register for each place but the first.
+            0xa1_30f2..=0xa1_30ff => {
+                if a & 1 != 0 {
+                    self.map((a as usize >> 1) & 7, v as usize & 0x3f);
+                }
+            }
             0xc0_0000..=0xdf_ffff => match a & 0x1f {
                 0x11 | 0x13 | 0x15 | 0x17 => {
                     self.run_z80(now);
@@ -356,6 +442,11 @@ impl Bus {
                 _ => self.write16(a & !1, v as u16 * 0x101, now),
             },
             0xe0_0000.. => self.ram[a as usize & 0xffff] = v,
+            0x30_0000..=0x37_ffff if self.svp.is_some() => {
+                let shift = 8 * (1 - (a & 1));
+                let old = self.peek16(a).unwrap_or(0);
+                self.write16(a & !1, old & !(0xff << shift) | (v as u16) << shift, now);
+            }
             _ => {
                 if let Some(e) = &mut self.eeprom {
                     e.write8(a, v);
@@ -373,9 +464,21 @@ impl Bus {
     pub fn write16(&mut self, a: u32, v: u16, now: u64) {
         let a = a & 0xff_fffe;
         match a {
+            0x30_0000..=0x37_ffff if self.svp.is_some() => {
+                self.run_svp(now);
+                if let Some(p) = &mut self.svp {
+                    p.chip.dram[(a >> 1) as usize & 0xffff] = v;
+                }
+            }
+            0xa1_5000..=0xa1_500f if self.svp.is_some() => {
+                self.run_svp(now);
+                if let Some(p) = &mut self.svp {
+                    p.chip.console_write(a, v);
+                }
+            }
             // Only the upper byte reaches the Z80's side.
             0xa0_0000..=0xa0_ffff | 0xa1_1100 | 0xa1_1200 => self.write8(a, (v >> 8) as u8, now),
-            0xa1_0000..=0xa1_001f | 0xa1_30f0 => self.write8(a | 1, v as u8, now),
+            0xa1_0000..=0xa1_001f | 0xa1_30f0..=0xa1_30fe => self.write8(a | 1, v as u8, now),
             0xc0_0000..=0xdf_ffff => {
                 self.sync(now);
                 match a & 0x1f {
@@ -409,8 +512,11 @@ impl Bus {
     /// Copy from the CPU's memory to the video chip, which stops the CPU.
     fn transfer(&mut self, from: u32, words: u32) {
         let mut at = from;
+        // The SVP cartridge answers a transfer one word late, which its
+        // programs make up for.
+        let late = if self.svp.is_some() && from < 0x40_0000 { 2 } else { 0 };
         for _ in 0..words {
-            let v = self.peek16(at).unwrap_or(0xffff);
+            let v = self.peek16(at.wrapping_sub(late)).unwrap_or(0xffff);
             self.vdp.write_data(v);
             // The transfer stays within 128 KB.
             at = at & 0xfe_0000 | (at + 2) & 0x1_ffff;
@@ -418,5 +524,23 @@ impl Bus {
         self.vdp.finish(at >> 1);
         let per_line = if self.vdp.vblank() { 102 } else { 9 };
         self.stall += words as u64 * LINE / per_line;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_cartridges_switch_banks() {
+        let rom = (0..10).flat_map(|n| vec![n as u8; PAGE]).collect();
+        let mut bus = Bus::new(rom, 53_693_175, false, true);
+        assert_eq!(bus.rom.len(), MAX_ROM);
+        bus.write8(0xa1_30fd, 8, 0);
+        bus.write16(0xa1_30fe, 9, 0);
+        assert_eq!([0x30_0000, 0x38_0000, 0x08_0000].map(|a| bus.peek16(a)), [0x0808, 0x0909, 0x0101].map(Some));
+        assert!(bus.remapped(0x30_0000) && !bus.remapped(0x08_0000));
+        bus.write8(0xa1_30fd, 6, 0);
+        assert!(!bus.remapped(0x30_0000));
     }
 }

@@ -13,6 +13,7 @@ lift-arm.workspace = true
 lift-arm7tdmi.workspace = true
 lift-core.workspace = true
 lift-gba.workspace = true
+lift-gpu.workspace = true
 lift-runtime.workspace = true
 
 [lints]

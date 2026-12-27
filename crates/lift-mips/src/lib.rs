@@ -5,6 +5,8 @@
 
 pub mod decode;
 pub mod lift;
+pub mod overlays;
+pub mod r5900;
 pub mod state;
 #[cfg(test)]
 mod tests;
@@ -32,6 +34,49 @@ fn word(code: &dyn CodeSource, addr: u64) -> Option<u32> {
         return None;
     }
     code.fetch32(addr)
+}
+
+/// `addiu sp, sp, -n` or `daddiu sp, sp, -n`.
+fn frame(w: u32) -> bool {
+    matches!(w >> 16, 0x27bd | 0x67bd) && w & 0x8000 != 0
+}
+
+/// Ghidra's MIPS function start patterns, for the three MIPS processors.
+fn function_start(code: &dyn CodeSource, at: CodeAddr) -> Start {
+    let w = |n: u64| word(code, at.addr + 4 * n);
+    let (Some(first), Some(second), Some(third)) = (w(0), w(1), w(2)) else { return Start::No };
+    // `sw gp, n(sp)` or `sd gp, n(sp)` after the frame is how code that finds
+    // its own globals begins.
+    if frame(first) && matches!(second >> 16, 0xafbc | 0xffbc) {
+        return Start::Anywhere;
+    }
+    // The frame, or `lui`, `lw` or both before it, or setting up `gp`.
+    let lui = |w: u32| w >> 21 == 0x1e0;
+    let lw = |w: u32| w >> 26 == 0x23;
+    let opens = frame(first)
+        || (lui(first) || lw(first)) && frame(second)
+        || lui(first) && lw(second) && frame(third)
+        || first >> 16 == 0x3c1c && second >> 16 == 0x279c;
+    if opens {
+        Start::AfterEnd
+    } else {
+        Start::No
+    }
+}
+
+/// A return, or a jump elsewhere, then its delay slot and any padding.
+fn follows_end(code: &dyn CodeSource, at: CodeAddr) -> bool {
+    // The delay slot and up to three words of padding.
+    (2..=5).any(|n| {
+        let before = |m: u64| at.addr.checked_sub(4 * m).and_then(|a| word(code, a));
+        let jumps = before(n).is_some_and(|w| {
+            w == RETURN
+                || w == 0x0320_0008             // jr t9
+                || w >> 26 == 2                 // j
+                || w >> 16 == 0x1000            // b
+        });
+        jumps && (1..n - 1).all(|m| before(m) == Some(0))
+    })
 }
 
 impl Mips {
@@ -128,6 +173,9 @@ impl Architecture for Mips {
         // Data has such addresses too; only take what reads like a function.
         self.reads_like_code(code, a).then_some(a)
     }
+    fn alignment(&self, _mode: u8) -> u64 {
+        4
+    }
     fn is_prologue(&self, code: &dyn CodeSource, at: CodeAddr) -> bool {
         let Some(w) = word(code, at.addr) else { return false };
         // `addiu sp, sp, -n` opens a stack frame.
@@ -135,5 +183,15 @@ impl Architecture for Mips {
         // A function without one begins where the one before it returned.
         let after_return = w != 0 && at.addr.checked_sub(8).and_then(|a| word(code, a)) == Some(RETURN);
         frame || after_return
+    }
+    fn function_start(&self, code: &dyn CodeSource, at: CodeAddr) -> Start {
+        // Nothing here runs PSP programs, so their Allegrex is left out.
+        if self.isa == Isa::Allegrex {
+            return Start::No;
+        }
+        function_start(code, at)
+    }
+    fn follows_end(&self, code: &dyn CodeSource, at: CodeAddr) -> bool {
+        follows_end(code, at)
     }
 }

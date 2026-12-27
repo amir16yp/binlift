@@ -464,20 +464,60 @@ fn divided(value: i32, by: i32) -> i32 {
     return min(i32(q), 32767);
 }
 
+// The pixel that an edge is left of on a line, rounded up, and the lower half of
+// its position in 16.16. The edge starts at `start` and moves `step` in a line,
+// for `quarters` of a line.
+fn along(start: i32, step: i32, quarters: i32) -> vec2<i32> {
+    // The product in 64 bits, from that of `product` and the bits below it.
+    let low = bitcast<u32>(step) * bitcast<u32>(quarters);
+    let middle = bitcast<u32>(product(step, quarters));
+    var high = middle >> 16u;
+    if (step < 0) != (quarters < 0) && step != 0 && quarters != 0 {
+        high |= 0xffff0000u;
+    }
+    // Quarter it, add the start, and round up to a whole pixel.
+    var sum_low = (low >> 2u) | (high << 30u);
+    var sum_high = bitcast<u32>(bitcast<i32>(high) >> 2u);
+    var add = bitcast<u32>(start);
+    sum_low += add;
+    sum_high += u32(sum_low < add) + bitcast<u32>(start >> 31u);
+    let position = sum_low;
+    sum_low += 0xffffu;
+    sum_high += u32(sum_low < 0xffffu);
+    return vec2<i32>(bitcast<i32>((sum_low >> 16u) | (sum_high << 16u)), bitcast<i32>(position));
+}
+
 fn triangle(record: u32, x: i32, y: i32) {
     let flags = prims[record + 6u];
-    let line = y - bitcast<i32>(prims[record + 9u]);
-    let span = prims[record + 7u] + 3u * u32(line);
-    if x < bitcast<i32>(data[span]) || x >= bitcast<i32>(data[span + 1u]) {
+    let top = bitcast<i32>(prims[record + 7u]);
+    let middle = bitcast<i32>(prims[record + 9u]);
+    let low = bitcast<i32>(prims[record + 11u]);
+    // The span of this line.
+    let sampled = min(max(y * 4, top), low - 1);
+    let start = (top >> 2u) << 2u;
+    let major = along(bitcast<i32>(prims[record + 14u]), bitcast<i32>(prims[record + 15u]), sampled - start);
+    var minor: vec2<i32>;
+    if sampled < middle {
+        minor = along(bitcast<i32>(prims[record + 16u]), bitcast<i32>(prims[record + 17u]), sampled - start);
+    } else {
+        minor = along(bitcast<i32>(prims[record + 12u]), bitcast<i32>(prims[record + 13u]), sampled - middle);
+    }
+    var first = minor.x;
+    var past = major.x;
+    if prims[record + 18u] != 0u {
+        first = major.x;
+        past = minor.x;
+    }
+    if x < max(first, bitcast<i32>(prims[record + 19u])) || x >= min(past, bitcast<i32>(prims[record + 20u])) {
         return;
     }
     if ((word(OTHER_HIGH) >> 20u) & 3u) == 3u {
         fill_pixel(x, y);
         return;
     }
-    let across = bitcast<i32>((u32(x) << 16u) - data[span + 2u]);
+    let across = bitcast<i32>((u32(x) << 16u) - bitcast<u32>(major.y));
     // Counted from the line the triangle starts in.
-    let lines = y - bitcast<i32>(prims[record + 11u]);
+    let lines = y - (top >> 2u);
     let at = prims[record + 8u];
     var source = Source(ZERO, false, vec2<i32>(0), 0u);
     if (flags & 1u) != 0u {

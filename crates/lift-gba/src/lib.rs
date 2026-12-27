@@ -8,6 +8,7 @@ use std::ops::Range;
 
 pub const ROM: u64 = 0x0800_0000;
 pub const ROM_END: u64 = 0x0a00_0000;
+pub use lift_core::image::RAM_CODE;
 /// Cartridge GPIO (real-time clock, sensors) appears inside ROM.
 const GPIO: Range<u64> = 0x0800_00c4..0x0800_00ca;
 

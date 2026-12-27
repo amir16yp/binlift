@@ -4,6 +4,8 @@
 //! code copies from it to RAM, which is what gets lifted. Code that a program
 //! loads later (overlays) is interpreted by the runtime.
 
+pub mod data;
+mod inflate;
 pub mod overlays;
 
 use lift_core::*;

@@ -75,3 +75,39 @@ impl Arrivals {
         self.interrupted = Some(at);
     }
 }
+
+/// Instructions by address.
+pub type RamCode = std::collections::BTreeMap<u32, Vec<u8>>;
+
+/// More ways through RAM than this are not worth remembering.
+const MAX_STAYS: usize = 1 << 12;
+
+/// Instructions that a trial run executed in RAM, stay by stay: routines that
+/// are loaded there one after another overlap each other.
+#[derive(Default)]
+pub struct Stays {
+    done: std::collections::BTreeSet<RamCode>,
+    now: RamCode,
+}
+
+impl Stays {
+    /// An instruction is about to run, from RAM with these bytes, or not.
+    pub fn runs(&mut self, at: u32, bytes: Option<&[u8]>) {
+        // Leaving, or finding other code where some ran, ends a stay.
+        let changed = bytes.is_none_or(|b| self.now.get(&at).is_some_and(|old| old != b));
+        if changed && !self.now.is_empty() {
+            let stay = std::mem::take(&mut self.now);
+            if self.done.len() < MAX_STAYS {
+                self.done.insert(stay);
+            }
+        }
+        if let Some(b) = bytes {
+            self.now.insert(at, b.to_vec());
+        }
+    }
+
+    pub fn finish(mut self) -> Vec<RamCode> {
+        self.runs(0, None);
+        self.done.into_iter().collect()
+    }
+}

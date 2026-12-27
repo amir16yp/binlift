@@ -292,7 +292,9 @@ impl Gba {
     }
 
     fn present(&mut self) {
+        self.ppu.finish();
         let Picture(pixels) = &self.ppu.picture;
+        self.host.interpreted(self.interpreted);
         match self.host.present(Frame { width: WIDTH, height: HEIGHT, pixels }) {
             Some(inputs) => self.io.set_input(inputs[0]),
             None => self.stop = true,
@@ -300,6 +302,9 @@ impl Gba {
         self.samples.clear();
         self.io.sound.take(&mut self.samples);
         self.host.play(&self.samples);
+        if lift_runtime::system::autosave_due(self.host.frame) {
+            self.write_save();
+        }
     }
 
     fn start_dma(&mut self, when: DmaStart) {

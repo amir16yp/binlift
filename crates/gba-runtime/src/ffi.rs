@@ -79,8 +79,8 @@ pub unsafe extern "C" fn arm_write_user(cpu: *mut Gba, n: u32, v: u32) {
 }
 
 fn start(program: Program) -> Result<(), String> {
-    let mut config = Config::parse(std::env::args().skip(1))?;
-    let exe = std::env::current_exe().unwrap_or_default();
+    let mut config = Config::parse(lift_runtime::system::arguments())?;
+    let exe = lift_runtime::system::program_path();
     config.title = exe.file_stem().map_or("GBA".into(), |s| s.to_string_lossy().into_owned());
     config.fps = FPS;
     if config.save.is_none() && !config.headless {
@@ -92,19 +92,10 @@ fn start(program: Program) -> Result<(), String> {
 
 #[no_mangle]
 pub unsafe extern "C" fn blrt_main(raw: *const RawProgram, _argc: i32, _argv: *const *const u8) -> i32 {
-    // Guest calls nest on the host stack, so use a generous one.
-    let result = Program::from_raw(raw).and_then(|p| {
-        std::thread::Builder::new()
-            .stack_size(256 << 20)
-            .spawn(move || start(p))
-            .map_err(|e| e.to_string())?
-            .join()
-            .unwrap_or_else(|_| Err("the runtime panicked".into()))
-    });
-    match result {
-        Ok(()) => 0,
+    match Program::from_raw(raw) {
+        Ok(p) => lift_runtime::system::launch(move || start(p)),
         Err(e) => {
-            eprintln!("{e}");
+            lift_runtime::report!("{e}");
             1
         }
     }

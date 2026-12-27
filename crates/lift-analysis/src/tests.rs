@@ -46,6 +46,58 @@ fn find(p: &Program, a: CodeAddr) -> &Lifted {
     p.functions.values().flat_map(|f| f.blocks.values()).flat_map(|b| &b.insns).find(|i| i.at == a).unwrap()
 }
 
+/// As in a loop, whose first pass goes another way than later ones.
+#[test]
+fn jump_table_behind_a_branch_that_looks_always_taken() {
+    let p = discover(
+        &ARM7TDMI,
+        &Vector,
+        &arm(&[
+            0xe3a0_1000, // mov r1, #0
+            0xe351_0000, // cmp r1, #0
+            0x0a00_0006, // beq the last bx lr
+            0xe350_0002, // cmp r0, #2
+            0x979f_f100, // ldrls pc, [pc, r0, lsl #2]
+            0xea00_0002, // b default
+            BASE + 0x24,
+            BASE + 0x28,
+            BASE + 0x24,
+            0xe12f_ff1e, // bx lr
+            0xe12f_ff1e, // bx lr
+        ]),
+        &Options::default(),
+    );
+    assert_eq!(p.jump_tables.len(), 1);
+    assert_eq!(p.jump_tables[0].targets, [at(0x24, 0), at(0x28, 0)]);
+}
+
+/// A table of bytes picks the entry of the table of addresses, and nothing
+/// says how large the index into the bytes, made of two unknowns, may be.
+#[test]
+fn jump_table_indexed_by_another_table() {
+    let p = discover(
+        &ARM7TDMI,
+        &Vector,
+        &arm(&[
+            0xe080_0001, // add r0, r0, r1
+            0xe28f_2008, // add r2, pc, #8: the bytes
+            0xe7d2_1000, // ldrb r1, [r2, r0]
+            0xe28f_3004, // add r3, pc, #4: the addresses
+            0xe793_f001, // ldr pc, [r3, r1]
+            0x0400_0400, // offsets 0, 4, 0, 4
+            BASE + 0x24,
+            BASE + 0x28,
+            0,
+            0xe12f_ff1e, // bx lr
+            0xe12f_ff1e, // bx lr
+        ]),
+        &Options::default(),
+    );
+    assert_eq!(p.jump_tables.len(), 1);
+    assert_eq!(p.jump_tables[0].targets, [at(0x24, 0), at(0x28, 0)]);
+    assert_eq!(p.jump_tables[0].data, [BASE as u64 + 0x18..BASE as u64 + 0x20]);
+}
+
 #[test]
 fn arm_jump_table() {
     let p = discover(
@@ -231,5 +283,37 @@ fn switch_helper_call() {
     let p = discover(&ARM7TDMI, &Vector, &i, &Options::default());
     assert_eq!(p.jump_tables.len(), 1);
     assert_eq!(p.jump_tables[0].targets, [at(0xc, 1), at(0x10, 1), at(0xe, 1)]);
+    // The helper is only ever run as part of the call, so it can but be guessed.
+    assert_eq!(p.functions.len() - p.guessed.len(), 1);
+}
+
+/// A function that nothing calls and no known code ends at is found by how it
+/// begins and by the return before it, wherever it is near known code.
+#[test]
+fn function_starts_are_searched_for() {
+    let mut halves = vec![
+        0x4770, // bx lr
+        // Data that is neither padding nor instructions, more than the sweep
+        // gets past.
+    ];
+    halves.extend([0xde00; 40]);
+    halves.extend([
+        0x4770, // the end of something
+        0xb500, // 0x54: push {lr}
+        0xbd00, // pop {pc}
+    ]);
+    let p = discover(&ARM7TDMI, &Vector, &thumb(&halves), &Options::default());
+    assert!(p.functions.contains_key(&at(0x54, 1)));
+    assert!(p.guessed.contains(&at(0x54, 1)));
+    let p = discover(&ARM7TDMI, &Vector, &thumb(&halves), &Options { sweep: false, ..Default::default() });
     assert_eq!(p.functions.len(), 1);
+}
+
+/// Memory that changes elsewhere leaves read-only code to be searched.
+#[test]
+fn volatile_registers_do_not_stop_the_search() {
+    let mut i = thumb(&[0x4770, 0xb500, 0xbd00]);
+    i.volatile = vec![(BASE as u64 + 0x1000)..(BASE as u64 + 0x1002)];
+    let p = discover(&ARM7TDMI, &Vector, &i, &Options::default());
+    assert!(p.functions.contains_key(&at(2, 1)));
 }

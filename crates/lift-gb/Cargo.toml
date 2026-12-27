@@ -9,6 +9,7 @@ lift-core.workspace = true
 
 [dev-dependencies]
 lift-sm83.workspace = true
+lift-analysis.workspace = true
 
 [lints]
 workspace = true

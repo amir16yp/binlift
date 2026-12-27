@@ -53,9 +53,36 @@ impl Architecture for Sm83 {
     fn is_undefined(&self, insn: &Lifted) -> bool {
         matches!(insn.flow, Flow::Syscall { name: JAM, .. })
     }
-    /// `RST $38` is what erased ROM reads as.
+    /// Tables and pictures decode as instructions too, but as ones that no
+    /// program has a use for.
     fn is_unlikely(&self, code: &dyn CodeSource, at: CodeAddr) -> bool {
-        code.fetch8(at.addr).is_none_or(|op| op == 0xff)
+        let byte = |n: u64| code.fetch8(at.addr + n);
+        match byte(0) {
+            // `RST $38`, which is what erased ROM reads as.
+            None | Some(0xff) => true,
+            // A register loaded from itself.
+            Some(0x40 | 0x49 | 0x52 | 0x5b | 0x64 | 0x6d | 0x7f) => true,
+            // `STOP`, which a zero follows.
+            Some(0x10) => byte(1) != Some(0),
+            // A value loaded into a register that is loaded again right away.
+            Some(op @ (0x06 | 0x0e | 0x16 | 0x1e | 0x26 | 0x2e | 0x3e)) => byte(2) == Some(op),
+            // More additions than any multiplication by hand takes.
+            Some(op @ (0x09 | 0x19)) => (1..8).all(|n| byte(n) == Some(op)),
+            // The same for a pair of registers.
+            Some(op @ (0x01 | 0x11 | 0x21)) => byte(3) == Some(op),
+            // A copy between registers, made twice. `(HL)` may change.
+            Some(op @ 0x40..=0x6f) if op & 7 != 6 => byte(1) == Some(op),
+            // A count up that is undone at once.
+            Some(op @ (0x04 | 0x0c | 0x14 | 0x1c | 0x24 | 0x2c | 0x3c)) => byte(1) == Some(op + 1),
+            // `LD (nn),SP`, which next to no program needs.
+            Some(0x08) => true,
+            // A call or jump to where no program keeps code: video RAM, the
+            // cartridge's RAM, or the registers.
+            Some(0xc2..=0xc4 | 0xca | 0xcc | 0xcd | 0xd2 | 0xd4 | 0xda | 0xdc) => {
+                byte(2).is_some_and(|high| matches!(high, 0x80..=0xbf | 0xe0..=0xfe))
+            }
+            _ => false,
+        }
     }
     /// The bus is eight bits wide.
     fn bus_address(&self, addr: u64, _: Ty) -> u64 {

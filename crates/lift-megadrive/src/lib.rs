@@ -1,7 +1,9 @@
 //! Sega Mega Drive (Genesis) support for the lifter.
 //!
 //! Image addresses are CPU addresses: the ROM starts at 0. Cartridges with
-//! more than 4 MB switch banks and are not supported.
+//! more than 4 MB switch banks of 512 KB, as Super Street Fighter II does.
+//! Code is found in what is mapped at first; the rest is kept at [`BEYOND`].
+//! Banks that a trial run switches in are lifted as pieces of their own.
 
 mod eeprom;
 
@@ -12,7 +14,16 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 /// The largest ROM that fits the address space without bank switching.
-const MAX_ROM: usize = 0x40_0000;
+pub const MAX_ROM: usize = 0x40_0000;
+/// Where the image keeps the part of a larger ROM that only shows after
+/// switching.
+pub const BEYOND: u64 = 0x100_0000;
+/// The size of a switched bank. The first one never moves.
+pub const PAGE: usize = 0x8_0000;
+/// Where the image says which lifted pieces are for switched banks: for each,
+/// in the order of their numbers, the place and the bank in it, as two 32-bit
+/// little-endian words.
+pub const PLACES: u64 = 0x2000_0000;
 
 /// Undo the format of the Super Magic Drive: 512 bytes of header, then blocks
 /// of 16 KB with the odd bytes before the even ones.
@@ -99,10 +110,12 @@ impl BinaryFormat for MegaDriveRom {
     fn load(&self, b: &[u8]) -> Result<Image, String> {
         let mut rom = rom_from(b).into_owned();
         let header = Header::parse(&rom).ok_or("no Mega Drive cartridge header")?;
-        if rom.len() > MAX_ROM {
-            return Err("cartridges of more than 4 MB switch banks, which is not supported yet".into());
+        // The registers name 64 banks.
+        if rom.len() > 64 * PAGE {
+            return Err("no Mega Drive cartridge has more than 32 MB".into());
         }
         rom.resize(rom.len().next_multiple_of(2), 0xff);
+        let beyond = rom.split_off(rom.len().min(MAX_ROM));
         let long = |at: usize| u32::from_be_bytes(rom[at..at + 4].try_into().unwrap());
         let code = |at: usize| {
             let a = long(at) & 0xff_ffff;
@@ -129,7 +142,7 @@ impl BinaryFormat for MegaDriveRom {
             Wiring::Codemasters => 0x38_0000..0x38_0002,
             _ => 0x20_0000..0x20_0002,
         });
-        let volatile = header
+        let mut volatile: Vec<Range<u64>> = header
             .save
             .map(|s| s.start as u64..s.end as u64 + 1)
             .or(chip)
@@ -137,13 +150,21 @@ impl BinaryFormat for MegaDriveRom {
             .filter(|r| !r.is_empty())
             .into_iter()
             .collect();
-        let segment = Segment { name: "rom".into(), addr: 0, bytes: rom, executable: true, read_only: true };
+        let mut segments =
+            vec![Segment { name: "rom".into(), addr: 0, bytes: rom, executable: true, read_only: true }];
+        if !beyond.is_empty() {
+            // Other banks can appear anywhere but in the first.
+            volatile.retain(|r| r.start < PAGE as u64);
+            volatile.push(PAGE as u64..size);
+            let bytes = beyond;
+            segments.push(Segment { name: "banks".into(), addr: BEYOND, bytes, executable: false, read_only: true });
+        }
         Ok(Image {
             format: "Mega Drive ROM",
             isa: Isa::M68000,
             platform: PlatformId::MegaDrive,
             title: header.title,
-            segments: vec![segment],
+            segments,
             volatile,
             banking: None,
             entry,
@@ -156,8 +177,16 @@ pub struct MegaDrive;
 
 impl Platform for MegaDrive {
     /// The 68000 lifter counts master clocks itself.
+    fn exact_interrupts(&self) -> bool {
+        true
+    }
+
     fn cycles(&self, _: CodeAddr, _: u32) -> u32 {
         0
+    }
+    fn may_switch(&self, image: &Image, from: u64, to: u64) -> bool {
+        // Only large cartridges switch, and never the first bank.
+        image.segment(BEYOND).is_some() && (PAGE as u64..MAX_ROM as u64).contains(&to) && from / PAGE as u64 != to / PAGE as u64
     }
     fn extract_assets(&self, _: &Image, _: &[Range<u64>]) -> Vec<Asset> {
         vec![]
@@ -198,6 +227,19 @@ mod tests {
         marked[0x1b4..0x1bc].copy_from_slice(&[0, 0x20, 0, 1, 0, 0x20, 0, 1]);
         let header = Header::parse(&marked).unwrap();
         assert_eq!((header.save, header.eeprom.map(|e| e.wiring)), (None, Some(Wiring::Sega)));
+    }
+
+    #[test]
+    fn large_cartridges() {
+        let mut rom = cartridge();
+        rom.resize(0x50_0000, 7);
+        let image = MegaDriveRom.load(&rom).unwrap();
+        let sizes: Vec<_> = image.segments.iter().map(|s| (s.addr, s.bytes.len())).collect();
+        assert_eq!(sizes, [(0, MAX_ROM), (BEYOND, 0x10_0000)]);
+        assert_eq!(image.volatile.as_slice(), std::slice::from_ref(&(PAGE as u64..MAX_ROM as u64)));
+        let may = |from: usize, to: usize| MegaDrive.may_switch(&image, from as u64, to as u64);
+        assert!(may(0x200, PAGE) && may(PAGE, 2 * PAGE));
+        assert!(!may(PAGE, PAGE + 2) && !may(PAGE, 0x200) && !may(0x200, 0xff_0000));
     }
 
     #[test]

@@ -290,15 +290,15 @@ impl Gpu {
     fn run(&mut self, c: &[u32]) {
         let op = c[0] >> 24;
         match op >> 5 {
-            0 if op == 2 => {
-                self.write_rows(c[1] >> 16 & 0x1ff, c[2] >> 16 & 0x1ff);
-                self.fill(c[0], c[1], c[2])
-            }
+            0 if op == 2 => self.fill(c[0], c[1], c[2]),
             1 => self.polygon(c),
             2 => self.line_strip(c),
             3 => self.rectangle(c),
             4 => {
                 let (mut from, mut to) = (Transfer::new(c[1], c[3]), Transfer::new(c[2], c[3]));
+                if self.card_copies(&from, &to) {
+                    return;
+                }
                 self.write_rows(to.y, to.h);
                 while let (Some(a), Some(b)) = (from.next(), to.next()) {
                     let v = self.vram[a];
@@ -333,9 +333,32 @@ impl Gpu {
 
     /// Fills ignore the drawing area, offset and mask.
     fn fill(&mut self, colour: u32, position: u32, size: u32) {
-        let c = to15((colour & 0xff) as i32, (colour >> 8 & 0xff) as i32, (colour >> 16 & 0xff) as i32);
+        let [r, g, b] = [0, 8, 16].map(|s| (colour >> s & 0xff) as i32);
         let (x, y) = (position & 0x3f0, position >> 16 & 0x1ff);
         let (w, h) = (((size & 0x3ff) + 15) & !15, size >> 16 & 0x1ff);
+        if self.hardware.is_some() {
+            // What runs over an edge continues at the other one.
+            let parts = |from: u32, length: u32, whole: u32| {
+                [(from, (from + length).min(whole)), (0, (from + length).saturating_sub(whole))]
+            };
+            let paint = Paint { textured: false, raw: false, semi: false, dither: false, clut: 0 };
+            for (top, bottom) in parts(y, h, H as u32) {
+                for (left, right) in parts(x, w, W as u32) {
+                    let area = Bounds { left, top, right, bottom };
+                    if area.is_empty() {
+                        continue;
+                    }
+                    if let Some(mut hardware) = self.hand_over(&paint, area) {
+                        let corner = Vertex { r, g, b, ..Vertex::default() };
+                        let state = State { set_mask: false, check_mask: false, ..self.state() };
+                        hardware.rectangle(corner, (false, false), &paint, state, area);
+                        self.hardware = Some(hardware);
+                    }
+                }
+            }
+            return;
+        }
+        let c = to15(r, g, b);
         for row in 0..h {
             for column in 0..w {
                 self.vram[(y + row) as usize % H * W + (x + column) as usize % W] = c;
@@ -343,6 +366,21 @@ impl Gpu {
         }
     }
 
+    /// Have the graphics card copy within video memory, if it can: not across
+    /// an edge of it, nor onto what is being copied, where the order matters.
+    fn card_copies(&mut self, from: &Transfer, to: &Transfer) -> bool {
+        let inside = |t: &Transfer| t.x + t.w <= W as u32 && t.y + t.h <= H as u32;
+        let area = |t: &Transfer| Bounds { left: t.x, top: t.y, right: t.x + t.w, bottom: t.y + t.h };
+        if !inside(from) || !inside(to) || area(from).overlaps(area(to)) {
+            return false;
+        }
+        let Some(mut h) = self.hardware.take() else { return false };
+        h.begin_reading(vec![area(from)], area(to), &mut self.vram);
+        let offset = (to.x as i32 - from.x as i32, to.y as i32 - from.y as i32);
+        h.copy(offset, self.state(), area(to));
+        self.hardware = Some(h);
+        true
+    }
     fn vertex(&self, xy: u32, colour: u32, uv: u32) -> Vertex {
         Vertex {
             x: signed11(xy) + self.offset[0],
@@ -551,19 +589,23 @@ impl Gpu {
             return;
         }
         let steps = dx.abs().max(dy.abs());
+        if self.hardware.is_some() {
+            let covered = self.clip(a.x.min(b.x), a.y.min(b.y), a.x.max(b.x) + 1, a.y.max(b.y) + 1);
+            if covered.is_empty() {
+                return;
+            }
+            if let Some(mut h) = self.hand_over(&paint, covered) {
+                h.line(a, b, &paint, self.state(), covered);
+                self.hardware = Some(h);
+                return;
+            }
+        }
         for n in 0..=steps {
             let at = |from: i32, to: i32| from + ((to - from) * n + steps / 2).div_euclid(steps.max(1));
             let (x, y) = (at(a.x, b.x), at(a.y, b.y));
             if x >= self.area[0] && x <= self.area[2] && y >= self.area[1] && y <= self.area[3] {
                 let colour = [at(a.r, b.r), at(a.g, b.g), at(a.b, b.b)];
-                let covered = self.clip(x, y, x + 1, y + 1);
-                if let Some(mut h) = self.hand_over(&paint, covered) {
-                    let point = Vertex { x, y, r: colour[0], g: colour[1], b: colour[2], u: 0, v: 0 };
-                    h.rectangle(point, (false, false), &paint, self.state(), covered);
-                    self.hardware = Some(h);
-                } else {
-                    self.pixel(x, y, colour, (0, 0), paint);
-                }
+                self.pixel(x, y, colour, (0, 0), paint);
             }
         }
     }
@@ -621,6 +663,7 @@ mod tests {
     fn hardware_draws_the_same() {
         let (mut software, mut hardware) = (Gpu::new(), Gpu::new());
         if let Err(e) = hardware.use_hardware() {
+            assert!(lift_gpu::Rasterizer::adapter().is_none(), "the shader does not load: {e}");
             eprintln!("skipped: {e}");
             return;
         }
@@ -696,6 +739,11 @@ mod tests {
                     _ => both(&[0xa000_0000, point(seed), 1 << 16 | 2, random(seed)]),
                 },
             }
+        }
+        // A fill that runs over the right and lower edges of video memory.
+        for w in [0x0212_3456, 500 << 16 | 1008, 40 << 16 | 64] {
+            software.gp0(w);
+            hardware.gp0(w);
         }
         hardware.flush();
         let differences: Vec<usize> = (0..W * H).filter(|&n| software.vram[n] != hardware.vram[n]).collect();

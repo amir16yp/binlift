@@ -4,6 +4,10 @@
 //! Not implemented: the modes of the TMS9918 it is descended from, and the
 //! taller pictures of the Master System II.
 
+mod hardware;
+
+use hardware::Hardware;
+
 pub const WIDTH: usize = 256;
 pub const HEIGHT: usize = 192;
 /// CPU cycles per line, and lines per picture.
@@ -34,6 +38,8 @@ pub struct Vdp {
     lines: u64,
     pub pixels: Vec<u32>,
     pub frame_done: bool,
+    /// The graphics card, if it draws.
+    hardware: Option<Box<Hardware>>,
 }
 
 impl Vdp {
@@ -56,6 +62,20 @@ impl Vdp {
             lines: 0,
             pixels: vec![0; WIDTH * HEIGHT],
             frame_done: false,
+            hardware: None,
+        }
+    }
+
+    /// Draw with the graphics card from now on. Returns its name.
+    pub fn use_hardware(&mut self) -> Result<&'static str, String> {
+        self.hardware = Some(Box::new(Hardware::new()?));
+        Ok(lift_gpu::Rasterizer::adapter().unwrap_or("the graphics card"))
+    }
+
+    /// Complete the lines that the graphics card has yet to draw.
+    pub fn complete(&mut self) {
+        if let Some(h) = &mut self.hardware {
+            h.draw(&mut self.pixels);
         }
     }
 
@@ -171,15 +191,10 @@ impl Vdp {
         (0..4).fold(0, |v, plane| v | ((self.vram[(at + plane) & 0x3fff] >> bit & 1) as usize) << plane)
     }
 
-    fn render(&mut self, y: usize) {
-        let [r0, r1, r2, _, _, r5, r6, r7, r8, ..] = self.registers;
-        let backdrop = 16 + (r7 & 15) as usize;
-        if r1 & 0x40 == 0 {
-            let c = self.colour(backdrop);
-            self.pixels[y * WIDTH..][..WIDTH].fill(c);
-            return;
-        }
-        // Sprite pixels first, earlier sprites in front.
+    /// The colour of the sprite in each column of line `y`, or 0, noting what the
+    /// program can read about them.
+    fn sprites(&mut self, y: usize) -> [usize; WIDTH] {
+        let [r0, r1, _, _, _, r5, r6, ..] = self.registers;
         let mut sprites = [0usize; WIDTH];
         let table = (r5 as usize & 0x7e) << 7;
         let zoom = (r1 & 1) as usize;
@@ -223,6 +238,28 @@ impl Vdp {
                 }
             }
         }
+        sprites
+    }
+
+    fn render(&mut self, y: usize) {
+        if let Some(mut h) = self.hardware.take() {
+            h.line(self, y);
+            self.hardware = Some(h);
+            // The program can read what the sprites did.
+            if self.registers[1] & 0x40 != 0 {
+                self.sprites(y);
+            }
+            return;
+        }
+        let [r0, r1, r2, _, _, _, _, r7, r8, ..] = self.registers;
+        let backdrop = 16 + (r7 & 15) as usize;
+        if r1 & 0x40 == 0 {
+            let c = self.colour(backdrop);
+            self.pixels[y * WIDTH..][..WIDTH].fill(c);
+            return;
+        }
+        // Sprite pixels first, earlier sprites in front.
+        let sprites = self.sprites(y);
 
         let names = (r2 as usize & 0x0e) << 10;
         for x in 0..WIDTH {

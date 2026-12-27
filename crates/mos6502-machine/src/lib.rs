@@ -44,6 +44,15 @@ pub trait Bus {
     }
     /// Memory that can hold code, without side effects.
     fn peek(&self, a: u16) -> Option<u8>;
+    /// Whether the byte of code at an address is only known when it is read, as
+    /// [`CodeSource::patched`] says.
+    fn patched(&self, _a: u16) -> bool {
+        false
+    }
+    /// What processors on the cartridge ran, recompiled and interpreted.
+    fn chip_counts(&self) -> Option<(&'static str, [u64; 2])> {
+        None
+    }
     /// The image address of what is mapped at a CPU address.
     fn resolve(&self, a: u16) -> u32;
     /// Let the hardware catch up.
@@ -186,6 +195,9 @@ impl CodeSource for Live<'_> {
     fn fetch32(&self, _: u64) -> Option<u32> {
         None
     }
+    fn patched(&self, a: u64) -> bool {
+        self.0.patched(a as u16)
+    }
 }
 
 impl Guest for Machine {
@@ -211,7 +223,7 @@ impl Guest for Machine {
 
 impl Machine {
     pub fn new(program: Program, console: &Console, host: Host) -> Result<Box<Machine>, String> {
-        let saved = host.config.save.as_ref().and_then(|p| std::fs::read(p).ok());
+        let saved = host.config.save.as_ref().and_then(|p| lift_runtime::system::read_file(p));
         let with = host.config.with.clone();
         if let Some(name) = with.iter().find(|w| console.extras.iter().all(|e| e.0 != **w)) {
             let known: String = console.extras.iter().map(|(n, what)| format!("\n  {n:<16} {what}")).collect();
@@ -350,6 +362,7 @@ impl Machine {
         self.bus.sync(now);
         self.deadline = self.deadline.wrapping_add(self.bus.take_stall() as u64);
         if let Some(frame) = self.bus.take_frame() {
+            self.host.interpreted(self.interpreted);
             match self.host.present(frame) {
                 Some(inputs) => self.bus.set_input(&inputs),
                 None => self.stop = true,
@@ -357,6 +370,9 @@ impl Machine {
             self.sound.clear();
             self.bus.take_sound(now, &mut self.sound);
             self.host.play(&self.sound);
+            if lift_runtime::system::autosave_due(self.host.frame) {
+                self.write_save();
+            }
             if let Some(o) = &mut self.observer {
                 o.frame(&*self.bus);
             }
@@ -381,19 +397,27 @@ impl Machine {
         self.reschedule();
     }
 
-    pub fn run(&mut self) {
-        self.run_until(None);
+    /// Write what the console keeps without power, if the program changed it.
+    fn write_save(&mut self) {
         if let (Some(path), Some(data)) = (&self.host.config.save, self.bus.save_data()) {
-            if let Err(e) = std::fs::write(path, data) {
-                eprintln!("cannot write {}: {e}", path.display());
+            if let Err(e) = lift_runtime::system::write_file(path, data) {
+                lift_runtime::report!("cannot write {}: {e}", path.display());
             }
         }
+    }
+
+    pub fn run(&mut self) {
+        self.run_until(None);
+        self.write_save();
         if self.host.config.verbose {
-            eprintln!("{} frames, {} instructions interpreted", self.host.frame, self.interpreted);
+            lift_runtime::report!("{} frames, {} instructions interpreted", self.host.frame, self.interpreted);
+            if let Some((name, [native, interpreted])) = self.bus.chip_counts() {
+                lift_runtime::report!("{name}: {native} instructions recompiled, {interpreted} interpreted");
+            }
             let mut missed: Vec<_> = self.missed.iter().collect();
             missed.sort_by_key(|(k, n)| (std::cmp::Reverse(**n), **k));
             for (entry, n) in missed.iter().take(20) {
-                eprintln!("  {n:>10} from {entry:#08x}");
+                lift_runtime::report!("  {n:>10} from {entry:#08x}");
             }
         }
     }
@@ -487,9 +511,9 @@ impl Machine {
     }
 
     fn crash(&mut self, what: &str) {
-        eprintln!("guest stopped: {what}");
+        lift_runtime::report!("guest stopped: {what}");
         let c = &self.cpu;
-        eprintln!("  a {:02x} x {:02x} y {:02x} s {:02x} p {:02x}", c.a, c.x, c.y, c.s, c.p());
+        lift_runtime::report!("  a {:02x} x {:02x} y {:02x} s {:02x} p {:02x}", c.a, c.x, c.y, c.s, c.p());
         self.stop = true;
         self.cpu.pc = STOPPED;
     }

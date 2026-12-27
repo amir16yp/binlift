@@ -74,6 +74,8 @@ pub struct Ps1 {
     program: Program,
     /// The first words of each lifted function, as they were.
     originals: HashMap<u32, [u32; 4]>,
+    /// The lifted pieces of code on the disc: where each goes, and its bytes.
+    overlays: Vec<(u32, &'static [u8])>,
     cache: Vec<Option<Cached>>,
     eval: Evaluator,
     /// Instructions executed by the interpreter.
@@ -82,6 +84,9 @@ pub struct Ps1 {
     /// interpreted before it returned.
     pub missed: HashMap<u32, u64>,
 }
+
+/// Bytes that must be unchanged for an overlay's code to run.
+const COMPARED: usize = 64;
 
 struct Live<'a>(&'a Ps1);
 impl CodeSource for Live<'_> {
@@ -175,6 +180,7 @@ impl Ps1 {
             picture: vec![0; crate::WIDTH * crate::HEIGHT],
             program,
             originals: HashMap::new(),
+            overlays: vec![],
             cache: std::iter::repeat_with(|| None).take(CACHE).collect(),
             eval: Evaluator::default(),
             interpreted: 0,
@@ -188,12 +194,21 @@ impl Ps1 {
             }
         }
         for (addr, bytes) in p.program.data.clone() {
-            if let Some(at) = in_ram(physical(addr as u32)).filter(|_| addr != lift_ps1::HEADER) {
+            if let Some(at) = in_ram(physical(addr as u32)).filter(|_| addr < lift_ps1::HEADER) {
                 let n = bytes.len().min(RAM - at);
                 p.ram[at..at + n].copy_from_slice(&bytes[..n]);
             }
         }
-        for f in p.program.functions {
+        let data = |at: u64| p.program.data.iter().find(|(a, _)| *a == at).map(|(_, b)| *b);
+        let table = data(lift_ps1::overlays::TABLE).unwrap_or_default();
+        p.overlays = (1u64..)
+            .zip(table.chunks_exact(8))
+            .filter_map(|(number, entry)| {
+                let ram = u32::from_le_bytes(entry[..4].try_into().expect("four bytes"));
+                Some((ram, data(lift_ps1::overlays::BYTES + (number << 24))?))
+            })
+            .collect();
+        for f in p.program.functions.iter().filter(|f| f.key >> 32 == 0) {
             let at = f.key as u32;
             if let Some(words) = p.words(at) {
                 p.originals.insert(at, words);
@@ -375,6 +390,7 @@ impl Ps1 {
         self.host.play(&self.samples);
         self.samples.clear();
         let frame = Frame { width: crate::WIDTH, height: crate::HEIGHT, pixels: &self.picture };
+        self.host.interpreted(self.interpreted);
         match self.host.present(frame) {
             Some(inputs) => {
                 self.io.buttons = [buttons(inputs[0]), buttons(inputs[1])];
@@ -437,12 +453,24 @@ impl Ps1 {
     fn lookup(&mut self, pc: u32) -> Option<LiftedFn> {
         // Lifted code knows the addresses of the program's own segment only.
         let canonical = physical(pc) | 0x8000_0000;
-        let f = self.program.lookup(canonical as u64)?;
-        if self.originals.get(&canonical).is_some_and(|o| self.words(canonical) != Some(*o)) {
-            return None;
-        }
+        let own = self.program.lookup(canonical as u64);
+        let unchanged = || self.originals.get(&canonical).is_none_or(|o| self.words(canonical) == Some(*o));
+        let f = own.filter(|_| unchanged()).or_else(|| {
+            self.overlays.iter().zip(1u64..).find_map(|(&(ram, bytes), number)| {
+                self.is_loaded(ram, bytes, canonical).then(|| self.program.lookup(number << 32 | canonical as u64))?
+            })
+        })?;
         self.cpu.pc = canonical;
         Some(f)
+    }
+
+    /// Whether the code at `pc` is that of a piece: what follows is as on the
+    /// disc.
+    fn is_loaded(&self, ram: u32, bytes: &[u8], pc: u32) -> bool {
+        let from = pc.wrapping_sub(ram) as usize;
+        let Some(rest) = bytes.get(from..).filter(|r| !r.is_empty()) else { return false };
+        let n = rest.len().min(COMPARED);
+        in_ram(physical(pc)).and_then(|at| self.ram.get(at..at + n)) == Some(&rest[..n])
     }
 
     /// Execute from the guest PC until it equals `until` or the host stops.

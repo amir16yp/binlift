@@ -17,10 +17,10 @@ pub use psg::Psg;
 use bus::Bus;
 use cart::Cart;
 use lift_core::eval::{Evaluator, Host as Guest, Next};
-use lift_core::{Flow, Architecture, CodeAddr, CodeSource, Lifted, RegId, Ty};
+use lift_core::{Architecture, CodeAddr, CodeSource, Flow, Lifted, RegId, Ty};
 use lift_runtime::abi::Program;
 use lift_runtime::sound::Sample;
-use lift_runtime::{Arrivals, Explorer, Button, Config, Controller, Frame, Host};
+use lift_runtime::{Arrivals, Button, Config, Controller, Explorer, Frame, Host};
 use lift_z80::{State, HALT, SYNC, Z80};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -114,7 +114,7 @@ impl Guest for Machine {
 
 impl Machine {
     pub fn new(program: Program, host: Host) -> Result<Box<Machine>, String> {
-        let saved = host.config.save.as_ref().and_then(|p| std::fs::read(p).ok());
+        let saved = host.config.save.as_ref().and_then(|p| lift_runtime::system::read_file(p));
         let with = &host.config.with;
         if let Some(name) = with.iter().find(|w| EXTRAS.iter().all(|e| e.0 != **w)) {
             let known: String = EXTRAS.iter().map(|(n, what)| format!("\n  {n:<16} {what}")).collect();
@@ -138,6 +138,14 @@ impl Machine {
             missed: HashMap::new(),
             watch: None,
         });
+        // The processor is the faster one for a picture this small.
+        if m.host.config.hardware && !m.host.config.software {
+            match m.bus.vdp.use_hardware() {
+                Ok(name) if m.host.config.verbose => lift_runtime::report!("drawing on {name}"),
+                Ok(_) => {}
+                Err(e) => lift_runtime::report!("drawing without the graphics card: {e}"),
+            }
+        }
         m.reschedule();
         Ok(m)
     }
@@ -190,7 +198,9 @@ impl Machine {
         let now = self.now();
         self.bus.vdp.sync(now);
         if std::mem::take(&mut self.bus.vdp.frame_done) {
+            self.bus.vdp.complete();
             let frame = Frame { width: WIDTH, height: HEIGHT, pixels: &self.bus.vdp.pixels };
+            self.host.interpreted(self.interpreted);
             match self.host.present(frame) {
                 Some(inputs) => self.bus.set_input(inputs),
                 None => self.stop = true,
@@ -198,6 +208,9 @@ impl Machine {
             self.sound.clear();
             self.bus.psg.take_sound(now, &mut self.sound);
             self.host.play(&self.sound);
+            if lift_runtime::system::autosave_due(self.host.frame) {
+                self.write_save();
+            }
         }
     }
 
@@ -263,19 +276,24 @@ impl Machine {
         self.reschedule();
     }
 
-    pub fn run(&mut self) {
-        self.run_until(None);
+    /// Write what the console keeps without power, if the program changed it.
+    fn write_save(&mut self) {
         if let (Some(path), Some(data)) = (&self.host.config.save, self.bus.cart.save_data()) {
-            if let Err(e) = std::fs::write(path, data) {
-                eprintln!("cannot write {}: {e}", path.display());
+            if let Err(e) = lift_runtime::system::write_file(path, data) {
+                lift_runtime::report!("cannot write {}: {e}", path.display());
             }
         }
+    }
+
+    pub fn run(&mut self) {
+        self.run_until(None);
+        self.write_save();
         if self.host.config.verbose {
-            eprintln!("{} frames, {} instructions interpreted", self.host.frame, self.interpreted);
+            lift_runtime::report!("{} frames, {} instructions interpreted", self.host.frame, self.interpreted);
             let mut missed: Vec<_> = self.missed.iter().collect();
             missed.sort_by_key(|(k, n)| (std::cmp::Reverse(**n), **k));
             for (entry, n) in missed.iter().take(20) {
-                eprintln!("  {n:>10} from {entry:#08x}");
+                lift_runtime::report!("  {n:>10} from {entry:#08x}");
             }
         }
     }
@@ -360,9 +378,9 @@ impl Machine {
     }
 
     fn crash(&mut self, what: &str) {
-        eprintln!("guest stopped: {what}");
+        lift_runtime::report!("guest stopped: {what}");
         let c = &self.cpu;
-        eprintln!(
+        lift_runtime::report!(
             "  af {:02x}{:02x} bc {:02x}{:02x} de {:02x}{:02x} hl {:02x}{:02x} sp {:04x}",
             c.a,
             c.f(),
@@ -382,7 +400,7 @@ impl Machine {
 /// Interpret a program for some pictures and report where it went other than
 /// straight on.
 pub fn observe(program: Program, frames: u64) -> Result<Vec<u64>, String> {
-    let config = Config { frames: Some(frames), headless: true, mute: true, ..Config::default() };
+    let config = Config { frames: Some(frames), headless: true, mute: true, software: true, ..Config::default() };
     let host = Host::with_backend(config, Box::new(Explorer::default()));
     let mut m = Machine::new(program, host)?;
     m.watch = Some(Arrivals::default());

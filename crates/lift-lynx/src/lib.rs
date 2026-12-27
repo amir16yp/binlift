@@ -208,6 +208,10 @@ pub struct Lynx;
 
 impl Platform for Lynx {
     /// The 6502 backend counts cycles itself.
+    fn exact_interrupts(&self) -> bool {
+        true
+    }
+
     fn cycles(&self, _: CodeAddr, _: u32) -> u32 {
         0
     }

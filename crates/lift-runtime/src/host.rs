@@ -2,7 +2,6 @@
 
 use crate::settings::Controller;
 use crate::sound::{Sample, Wav};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// A finished picture: `width * height` pixels, `0x00RRGGBB`, top row first.
@@ -72,6 +71,9 @@ pub trait Backend {
     /// Queue the sound of a frame, at [`crate::sound::RATE`]. Must not wait
     /// until it has been played.
     fn play(&mut self, _samples: &[Sample]) {}
+    /// How many instructions the guest has had to interpret since it started,
+    /// for want of lifted code. Told before each frame.
+    fn interpreted(&mut self, _total: u64) {}
 }
 
 /// Runs at full speed without a window.
@@ -110,8 +112,11 @@ pub struct Config {
     pub configure: bool,
     /// Optional hardware, by names that depend on the console.
     pub with: Vec<String>,
-    /// Draw 3D on the processor even with a graphics card.
+    /// Draw on the processor even with a graphics card.
     pub software: bool,
+    /// Draw on the graphics card also where that is not the default, because
+    /// it gains nothing there.
+    pub hardware: bool,
     /// How many consoles to connect to each other, if more than one.
     pub link: usize,
     pub verbose: bool,
@@ -130,7 +135,8 @@ pub const USAGE: &str = "options:
   --settings FILE      settings file, instead of settings.json next to the program
   --configure          start in the settings menu
   --with NAME          add or select hardware; a wrong name lists what there is
-  --software           draw 3D without the graphics card
+  --software           draw without the graphics card
+  --hardware           draw Game Boy, GBA and Master System pictures on the card
   --link N             connect N consoles by cable, one for each player
   --verbose            report runtime diagnostics";
 
@@ -144,6 +150,7 @@ impl Config {
                 "--headless" => c.headless = true,
                 "--verbose" => c.verbose = true,
                 "--software" => c.software = true,
+                "--hardware" => c.hardware = true,
                 "--frames" => c.frames = Some(value()?.parse().map_err(|_| "--frames needs a number")?),
                 "--screenshot" => c.screenshot = Some(value()?.into()),
                 "--wav" => c.wav = Some(value()?.into()),
@@ -169,6 +176,8 @@ impl Config {
                 _ => return Err(format!("unknown option {a}\n{USAGE}")),
             }
         }
+        // There is no way to the graphics card from here.
+        c.software |= cfg!(target_arch = "wasm32");
         Ok(c)
     }
 }
@@ -184,7 +193,13 @@ pub struct Host {
 impl Host {
     /// Pick a backend: a window unless headless or built without one.
     pub fn open(config: Config, controller: Controller, width: usize, height: usize) -> Result<Host, String> {
-        #[cfg(feature = "minifb")]
+        #[cfg(target_arch = "wasm32")]
+        if !config.headless {
+            let _ = (width, height);
+            let web = crate::web::Web::open(config.fps, &controller);
+            return Ok(Host::with_backend(config, Box::new(web)));
+        }
+        #[cfg(all(feature = "minifb", not(target_arch = "wasm32")))]
         if !config.headless {
             let beside = || std::env::current_exe().unwrap_or_default().with_file_name("settings.json");
             let path = config.settings.clone().unwrap_or_else(beside);
@@ -214,6 +229,12 @@ impl Host {
         }
     }
 
+    /// Called by the guest before [`Host::present`]; see
+    /// [`Backend::interpreted`].
+    pub fn interpreted(&mut self, total: u64) {
+        self.backend.interpreted(total);
+    }
+
     /// Called by the guest once per frame. `None` tells it to stop.
     pub fn present(&mut self, frame: Frame) -> Option<Inputs> {
         let inputs = self.backend.present(frame);
@@ -222,7 +243,7 @@ impl Host {
         if done {
             if let Some(p) = &self.config.screenshot {
                 if let Err(e) = write_ppm(p, frame) {
-                    eprintln!("cannot write {}: {e}", p.display());
+                    crate::report!("cannot write {}: {e}", p.display());
                 }
             }
             return None;
@@ -248,7 +269,7 @@ impl Drop for Host {
 fn write_ppm(path: &Path, f: Frame) -> std::io::Result<()> {
     let mut out = format!("P6\n{} {}\n255\n", f.width, f.height).into_bytes();
     out.extend(f.pixels.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
-    std::fs::File::create(path)?.write_all(&out)
+    crate::system::write_file(path, &out)
 }
 
 #[cfg(test)]

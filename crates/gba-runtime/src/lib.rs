@@ -15,7 +15,7 @@ mod save;
 mod sound;
 
 use lift_runtime::{Button, Controller};
-pub use machine::Gba;
+pub use machine::{Gba, Observed, RamCode};
 
 pub const WIDTH: usize = 240;
 pub const HEIGHT: usize = 160;

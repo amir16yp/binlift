@@ -22,9 +22,12 @@ $items = Get-Content -Raw -LiteralPath "$root\disc.json" | ConvertFrom-Json
 New-Item -ItemType Directory -Force "$root\obj" | Out-Null
 $assembled = 0
 $changed = 0
+$number = 0
 foreach ($item in $items) {
+    $number++
     $source = "$root\$($item.source)"
     if ($item.assemble) {
+        Write-Host "  [$number/$(@($items).Count)] assembling $($item.source)"
         & $nasm -f bin -w-all -o "$root\obj\current.bin" $source
         if ($LASTEXITCODE -ne 0) { Write-Host "cannot assemble $($item.source)"; exit 1 }
         $bytes = [IO.File]::ReadAllBytes("$root\obj\current.bin")

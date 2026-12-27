@@ -7,19 +7,20 @@ runtime library and a build script. The script needs only clang 19 or newer.
 
 | Console | CPU | Cartridges |
 | --- | --- | --- |
-| Game Boy, Game Boy Color | SM83 | `.gb` and `.gbc` files without bank controller or with MBC1, MBC2, MBC3 (with its clock) or MBC5 |
+| Game Boy, Game Boy Color | SM83 | `.gb` and `.gbc` files without bank controller or with MBC1 (also multicarts), MBC2, MBC3 (with its clock), MBC5, MBC6, MBC7 (the d-pad tilts), MMM01, TAMA5, HuC1, HuC3, the Camera's, or Wisdom Tree's |
 | Game Boy Advance | ARM7TDMI | All; SRAM, Flash and EEPROM saves |
 | PlayStation | MIPS R3000A with GTE | PS-X EXE files and disc images (`.bin`/`.cue`, `.iso`); experimental |
+| PlayStation 2 | MIPS R5900 with both vector units | ELF files and disc images (.iso); [experimental](#playstation-2), no commercial game reaches play yet |
 | Nintendo 64 | VR4300 (64-bit MIPS III) | `.z64`, `.v64` and `.n64` files; [early](#nintendo-64), Super Mario 64 gets into the game |
-| Super Nintendo | 65C816 and SPC700 | `.sfc` and `.smc` files, LoROM, HiROM and ExHiROM, without coprocessor |
-| Sega Master System | Z80 | `.sms` files without mapper (up to 48 KB), or with the Sega or Codemasters mapper |
-| Sega Mega Drive / Genesis | Motorola 68000 and Z80 | `.md`, `.gen`, `.bin` and `.smd` files up to 4 MB |
-| NES | 6502 (2A03) | iNES files with mapper 0, 1, 2, 3, 4, 7, 11, 34, 66 or 71 |
-| Atari 2600 | 6502 | 2K, 4K, F8, F6, F4 (each with or without Superchip), FA, E0, 3F |
+| Super Nintendo | 65C816 and SPC700 | `.sfc` and `.smc` files, LoROM, ExLoROM, HiROM and ExHiROM; without coprocessor, or with [a Super FX, SA-1, Cx4, DSP or ST01x](#chips-on-the-cartridge) |
+| Sega Master System | Z80 | `.sms` files without mapper (up to 48 KB), or with the Sega, Codemasters, Korean, Korean MSX-style (also Nemesis) or 4 PAK mapper |
+| Sega Mega Drive / Genesis | Motorola 68000 and Z80 | `.md`, `.gen`, `.bin` and `.smd` files, larger ones than 4 MB with Super Street Fighter II's bank switching (switched banks are recompiled where a trial run sees code in them, else interpreted); Virtua Racing's SVP included |
+| NES | 6502 (2A03) | iNES files with mapper 0-5, 7, 9-11, 13, 16, 18, 19, 21-26, 30, 32-34, 65-71, 73, 75, 76, 78-80, 85-89, 93-95, 101, 113, 118, 119, 140, 146, 152, 154, 159, 184, 206, 232 or 240 |
+| Atari 2600 | 6502 | 2K, 4K, F8, F6, F4 (each with or without Superchip), FA, E0, E7, 3F, 3E, F0, EF, DF, BF, UA, 0840, CommaVid; and the Harmony's DPC+, CDF, CDFJ and CDFJ+ |
 | Atari 5200 | 6502 | Up to 32K |
-| Atari 7800 | 6502 | Up to 48K, and SuperGame banks; POKEY at `$4000` |
+| Atari 7800 | 6502 | Up to 48K, and the SuperGame, Activision and Absolute boards, with their RAM; POKEY at `$4000`, `$440` or `$450` |
 | Atari Lynx | 65SC02 | LNX files, plain dumps, and programs for RAM (BS93) |
-| PC Engine / TurboGrafx-16 / SuperGrafx | HuC6280 | HuCards up to 1 MB, and the Street Fighter II mapper; either bit order. CDs with a [System Card](#pc-engine-cds) |
+| PC Engine / TurboGrafx-16 / SuperGrafx | HuC6280 | HuCards up to 1 MB, the Street Fighter II mapper and Populous's RAM; either bit order. CDs with a [System Card](#pc-engine-cds) |
 
 ```powershell
 cargo build --release --workspace
@@ -36,6 +37,32 @@ keeps it. `-o FILE` sets the output and `-j N` the number of parallel jobs.
 `binlift build game.gba -o game.exe` does the lifting and building in one step.
 `binlift interp game.gba` runs a ROM without lifting it, as a reference.
 
+## In a browser
+
+The 2D consoles (all but PlayStation, PlayStation 2 and Nintendo 64, and not
+Windows programs) can also be built as WebAssembly. That needs the runtimes for
+`wasm32` once, and `wasm-ld`, which comes with LLVM:
+
+```powershell
+rustup target add wasm32-unknown-unknown
+cargo build --release --target wasm32-unknown-unknown -p gba-runtime -p sm83-runtime -p z80-runtime -p mos6502-runtime -p snes-runtime -p megadrive-runtime
+target\release\binlift.exe build game.gba --web -o game-web
+python -m http.server -d game-web              # then open http://localhost:8000
+```
+
+`lift --web` adds `build-web.cmd` (`build-web.sh` on Unix) to the output folder,
+beside the native build script. It makes a folder `web` with `game.wasm`, which
+holds the program and the game's data, and a small page. Any static web server
+will do, over https or on localhost; opening `index.html` from disk will not.
+The program runs in a Web Worker on shared memory, so the page installs a
+service worker that adds the two headers browsers require for that.
+
+Keys and gamepad buttons are the defaults below; there is no settings menu, and
+`settings.json` is not read. Escape quits. Sound starts with the first click or
+key press. Saved data is kept in the browser's local storage. Options go in the
+address, as in `?args=--mute%20--verbose`. Pictures are drawn by the processor,
+and `--link` and PC Engine CDs do not work.
+
 ## Output folder
 
 | Path | Contents |
@@ -46,6 +73,41 @@ keeps it. `-o FILE` sets the output and `-j N` the number of parallel jobs.
 | `data/strings.txt`, `manifest.json` | Strings, and an index of everything |
 | `runtime/`, `build.*` | What is needed to recompile. Unchanged modules are not rebuilt |
 
+## Symbols
+
+Names from published disassemblies are written into the LLVM IR, as function
+names and as comments on the instructions that use them. They change nothing
+that the program does.
+
+```powershell
+target\release\binlift.exe lift game.smc -o out\game                    # looks in .\symbols
+target\release\binlift.exe lift game.smc -o out\game --symbols elsewhere
+target\release\binlift.exe detect game.smc                              # prints the sha1
+```
+
+There is one file per program, `symbols/<platform>/<sha1>.json`; the hash is
+taken without copier or iNES headers, and of N64 ROMs in `.z64` byte order.
+Each symbol has an `addr`, a `kind` (`function`, `code` or `data`), a `name`,
+and optionally `space` (`cpu`, the default, or `rom` for a file offset), `size`,
+`note` and `mode`. A function with a `mode` (the register widths) is also lifted
+where nothing else leads to it.
+
+| Game | Source |
+| --- | --- |
+| Super Mario World (USA) | [SMWDisX](https://github.com/IsoFrieze/SMWDisX) |
+| Super Metroid | [snesrev/sm](https://github.com/snesrev/sm) |
+| Zelda: A Link to the Past (USA) | [snesrev/zelda3](https://github.com/snesrev/zelda3) |
+| Secret of Mana (USA) | [verdite-project/secret-of-mana-disasm](https://github.com/verdite-project/secret-of-mana-disasm) |
+| Final Fantasy III (USA) 1.0 | [everything8215/ff6](https://github.com/everything8215/ff6), code only |
+
+`tools/symbols/import_snes.py` makes these files from clones of the sources.
+
+On the 65816, which variable an operand means depends on registers that the
+lifter does not know. It takes the direct page to be 0 and the data bank to show
+low memory, which is nearly always so; a name followed by `?` assumes that the
+data bank is the program's. Operands are only resolved on the Super Nintendo;
+function names and labels work on every console.
+
 ## Recompiled programs
 
 All consoles have sound. It is played on Windows only so far; `--wav FILE`
@@ -54,13 +116,25 @@ records it on any system.
 Default keys: arrows, `X` = A, `Z` = B, `A`/`D` = L/R, Enter = Start, Backspace
 or right Shift = Select, `F1` = settings, Escape quits. Options: `--headless`,
 `--frames N`, `--screenshot FILE`, `--wav FILE`, `--mute`,
-`--hold [PLAYER:]BUTTON[@FRAME]`, `--save FILE`, `--settings FILE`, `--configure`, `--software`, `--verbose`.
+`--hold [PLAYER:]BUTTON[@FRAME]`, `--save FILE`, `--settings FILE`, `--configure`, `--software`,
+`--hardware`, `--verbose`.
 
-The consoles that draw 3D (PlayStation, Nintendo 64) draw with the graphics
+The consoles that draw 3D (PlayStation, PlayStation 2, Nintendo 64) draw with the graphics
 card, through [wgpu](https://wgpu.rs) compute shaders, at the console's own
 resolution. The picture is still written into the console's video memory, so
-programs can read it back. Without a usable card, or with `--software`, the
-processor draws. The pictures are the same either way.
+programs can read it back.
+
+The 2D consoles that draw a line at a time (SNES, Mega Drive) compose their
+pictures on the card too: each line's registers and video memory are recorded
+as the program leaves them, and the whole picture is drawn at once. What a
+program can read about its sprites is still worked out by the processor. The
+Master System, Game Boy, Game Boy Color and Game Boy Advance can do the same
+with `--hardware`, but by default the processor draws them, which is no slower
+for pictures that small. The NES, the Ataris, the Lynx and the PC Engine are drawn
+by the processor only.
+
+Without a usable card, or with `--software`, the processor draws everything. The
+pictures are the same either way.
 
 Gamepads work as soon as they are connected, also during the game. The first
 one controls player 1, the second player 2 and so on; if there are more than
@@ -71,7 +145,7 @@ and the next one connected takes its place.
 | --- | --- |
 | Super Nintendo, NES, Master System, Mega Drive, Atari 2600, Atari 7800 | 2 |
 | Atari 5200, PC Engine | 4 |
-| PlayStation | 2 |
+| PlayStation, PlayStation 2 | 2 |
 | Nintendo 64 | 4 |
 | Game Boy, Game Boy Color, Game Boy Advance, Atari Lynx | 1 |
 
@@ -92,7 +166,7 @@ Buttons that a console calls something else:
 | Master System | B = button 1, A = button 2, Start = Pause, Select = Reset |
 | Mega Drive | Y = A, B = B, A = C; with `--with six-buttons` L, X, R = X, Y, Z and Select = Mode |
 | PC Engine | A = I, B = II, Start = Run; with `--with six-buttons` X, Y, L, R = III to VI |
-| PlayStation | B = cross, A = circle, Y = square, X = triangle, L = L1, L2 = L2 |
+| PlayStation, PlayStation 2 | B = cross, A = circle, Y = square, X = triangle, L = L1, L2 = L2 |
 | Nintendo 64 | L2 = Z; X, Y, Select, R2 = C up, left, down, right; the directions are the stick (`--with dpad`: the d-pad) |
 
 To change keys and gamepad buttons, press `F1` in the game or start it with
@@ -102,8 +176,22 @@ the page. The menu works with keyboard, mouse and gamepad, and saves to
 `settings.json` next to the program (or the `--settings` file), which can also be
 written by hand:
 
+The `HUD` button in the same menu turns a performance display on or off; it
+takes effect with "Save" and applies to all platforms (`"hud": true` in the
+file). It shows the frames per second and the speed relative to the console,
+the time the console takes per frame (average and longest) and that as a share
+of the time there is, the time to put the picture in the window, how many
+instructions per frame had to be interpreted for want of lifted code (average
+and most), and how much sound is waiting to be played. The interpreted count
+covers the main processor and, where their code is recompiled, the processors on
+cartridges, the Nintendo 64's signal processor and the PlayStation 2's I/O processor; the
+sound processors that are always interpreted are left out. Frames are the
+console's, so a game that draws a new picture only every other one still counts
+them all. Screenshots do not include the display.
+
 ```json
 {
+  "hud": false,
   "platforms": {
     "nes": {
       "keys": { "A": ["K", "Space"], "Select": ["RightShift"], "Quit": [] },
@@ -141,22 +229,40 @@ out\game\slus_005_94.exe --disc game.cue                 # or name the image lik
 ```
 
 The program on the disc that `SYSTEM.CNF` names is lifted; the disc is still
-needed to run it. No BIOS image is needed or used: the runtime provides the
-calls itself. Code that a game loads from the disc while it runs (overlays) is
-not lifted but interpreted, which is slower.
+needed to run it. No BIOS image is needed or used.
 
-This has only been tested with a program written for that, not with commercial
-games, so expect some not to work. Missing are:
+The runtime provides the kernel's calls, the DMA controller, the timers, the
+memory management unit, the graphics synthesizer, both vector units (VU0 in the
+program's instructions, and microprograms of VU0 and VU1), the video decoder
+(IPU) and the sound processor.
 
-* XA and CD audio, so films play without their sound;
-* reverberation, noise and the sound interrupt;
-* analogue controllers, BIOS threads, and BIOS functions that are rarely used,
-  which are reported when called;
-* cycle-exact timing, the CPU's load delay slot, and the overflow traps of
-  `add` and `sub`.
+The second processor (the IOP) runs the modules that the disc brings: its
+`IOPRP` image and every `.IRX` file, Sony's drivers and the game's own. They are
+lifted into the program along with the game. What would come from the console's
+boot ROM (the loaders of modules, interrupts, DMA, the heap and the like) is
+provided by the runtime, as are the disc drive, the controllers, the memory
+cards and the sound processor, with its reverberation and interrupts. On a disc
+without an `IOPRP` image the runtime answers the second processor's services
+itself.
 
-The end-to-end test builds its program with rustc's MIPS backend and needs the
-`rust-src` component (`rustup component add rust-src`).
+What the graphics card does: drawing by the graphics synthesizer, antialiasing
+included, and, for 16 macroblocks or more at once, the inverse cosine transform
+of video and turning it into colours. Reading the video's bit stream, single
+macroblocks, vector microprograms and sound are done on the processor.
+Microprograms are interpreted, not lifted.
+
+With the disc's modules running, the memory cards are the images `card1.ps2` and
+`card2.ps2` in the folder `game.mc` beside the program, or in what `--save`
+names. Without them, a card is a folder of ordinary files: `game.mc`, and
+`game.mc2` for the second slot.
+
+This has been tested with programs written for that. The one commercial game
+tried gets through its controller and memory card prompts, then stays black and
+silent. It has not reached play. Missing are:
+
+* whatever that game waits for, which is not yet known;
+* modules that are not `.IRX` files on the disc: those packed inside a game's own
+  archives, and those only in the boot ROM.
 
 ## Nintendo 64
 
@@ -300,11 +406,12 @@ Jump tables are always recovered, since finding code depends on it.
 | `lift-arm7tdmi` | Selects the layers that make up an ARM7TDMI |
 | `lift-6502` | The 6502 and 2A03, with undocumented instructions, the 65SC02 and HuC6280, and a small assembler |
 | `lift-x86` | x86 from the 8086 to Skylake, in real, protected and long mode |
-| `lift-mips` | MIPS I as in the PlayStation, the MIPS III of the Nintendo 64; a branch and its delay slot lift as one instruction |
+| `lift-mips` | MIPS I as in the PlayStation, the MIPS III of the Nintendo 64, the PlayStation 2's R5900 and vector units; a branch and its delay slot lift as one instruction |
 | `lift-ps1` | PS-X EXE files, disc images and ISO 9660 |
+| `lift-ps2`, `ps2-machine`, `ps2-runtime` | PlayStation 2 programs, the console around the CPU, and the library that recompiled programs link to |
 | `lift-n64`, `n64-machine`, `n64-runtime` | Nintendo 64 ROMs, the console around the CPU, and the library that recompiled programs link to |
 | `ps1-machine`, `ps1-runtime` | The PlayStation hardware and BIOS, and the library that recompiled programs link to |
-| `lift-gpu` | The tiled rasterizer in wgpu compute shaders that the 3D consoles share |
+| `lift-gpu` | Drawing in wgpu compute shaders: a tiled rasterizer for the 3D consoles, a line compositor for the 2D ones |
 | `lift-formats` | ELF and PE loaders; recognises Mach-O, NDS and WebAssembly |
 | `pe-runtime` | The glue between lifted x86 code and Windows |
 | `lift-gba` | GBA ROM format, memory map, embedded data |
@@ -357,6 +464,33 @@ is always interpreted, and no boot ROM of it is needed.
 sound, interrupts, DMA, controllers and save memory, interpreted and
 recompiled.
 
+## Chips on the cartridge
+
+The processors on cartridges are recompiled too. What `lift` cannot find in
+their code, or what they run from RAM, is interpreted; `--verbose` on the built
+program says how much. `LIFT_CHIP_CHECK=1` runs the interpreter beside the
+recompiled code of the Cx4, SVP, DSP, ST01x and Harmony, and reports any
+difference.
+
+| Chip | Console | Found by | Tried with |
+| --- | --- | --- | --- |
+| Super FX | SNES | header | Star Fox |
+| SA-1 | SNES | header | Super Mario RPG, up to the file select |
+| Cx4 | SNES | header | test cartridge only |
+| SVP | Mega Drive | header | test cartridge only |
+| DSP-1 to DSP-4 | SNES | header and title | test firmware only |
+| ST010, ST011, ST018 | SNES | header | test firmware only for the ST018; none for the ST01x |
+| DPC+, CDF, CDFJ, CDFJ+ | Atari 2600 | signature of the driver | test cartridges for DPC+ and CDFJ only |
+
+The DSP and ST chips keep their program inside, so they need a firmware dump of
+your own. Put it beside the ROM as `dsp1.rom`, `dsp1b.rom`, `dsp2.rom`,
+`dsp3.rom`, `dsp4.rom`, `st010.rom`, `st011.rom` (8 KB for a DSP, 52 KB for an
+ST01x) or `st018.rom` (160 KB), or append it to the ROM. It becomes part of the
+program that is built.
+
+Timing of these chips is approximate. The Harmony's ARM takes the 6507 no time,
+and of the ARM it runs only Thumb code, which is what its drivers call.
+
 ## Sega Mega Drive
 
 ```powershell
@@ -377,7 +511,9 @@ recompiled.
 
 Finding all code in a binary is undecidable, so the lifter does not depend on
 it. Code that was missed, or that a program copies to RAM, is interpreted at run
-time using the same instruction definitions. See `lift-llvm` for how calls,
+time using the same instruction definitions. (Game Boy Advance routines that the
+trial run sees copied from the cartridge to RAM are lifted, and used while RAM
+holds the same bytes.) See `lift-llvm` for how calls,
 interrupts and context switches are handled.
 
 With bank switching, one address can hold different code at different times.
@@ -443,6 +579,7 @@ The PlayStation keeps them differently:
 
 * PlayStation: the `.sav` file is the memory card in the first slot and `.2.sav` the one in the second, in the
   usual 128 KB layout of raw card images.
+* PlayStation 2: a card image or a folder for each card, described [above](#playstation-2).
 
 The Mega Drive's EEPROM cartridges are known by their product codes, so a game that is not in the list in
 `crates/lift-megadrive/src/eeprom.rs` may not save.
@@ -451,30 +588,33 @@ A Game Boy Color program runs in colour; `--with dmg` runs it on an original Gam
 
 ## Not supported yet
 
-* Super Nintendo: cartridges with a coprocessor (Super FX, SA-1, DSP and others), the
+* Super Nintendo: the S-DD1, SPC7110, OBC1 and S-RTC chips, the
   mouse and light guns, changes to the picture within a line, and interlace.
   Sound is interpolated differently from the original and timing is not
   cycle-exact. Only tested with a program written for that, not with commercial
   games or test ROMs.
-* Mega Drive: cartridges over 4 MB (which switch banks), add-ons
+* Mega Drive: bank switching other than Super Street Fighter II's (as unlicensed cartridges have), add-ons
   such as the CD drive and 32X, interlace, the Master System mode, changes to the
   picture within a line and the SSG-EG envelopes of the FM chip. The FM sound and
   the timing of the CPU, the Z80 and DMA are approximate. Only tested with a
   program written for that, not with commercial games or test ROMs.
 * Game Boy: the link cable (a transfer finds nobody there), the infrared port, the Super Game Boy,
-  other bank controllers, changes to the picture within a line, the `HALT` bug, and boot ROMs. Only
+  unlicensed bank controllers, the flash memory of the MBC6, the clocks of the HuC3 and TAMA5, the Camera's sensor, changes to the picture within a line, the `HALT` bug, and boot ROMs. Only
   tested with programs written for that, not with commercial games or test ROMs.
 * Master System: the Game Gear, the FM sound unit, the light gun and paddles,
-  the older TMS9918 video modes, the 224 and 240-line pictures, the Korean
-  mappers, PAL timing and cycle-exact timing. ROMs without a header are
+  the older TMS9918 video modes, the 224 and 240-line pictures, other
+  unlicensed mappers, PAL timing and cycle-exact timing. ROMs without a header are
   identified by how they start. Only tested with a program written for that, not
   with commercial games or test ROMs.
 * GBA: the link port, the sound driver in the BIOS, and
   cycle-exact timing.
-* NES: other mappers, adapters for four players, the light gun, and PAL timing.
-* Atari: paddles, analogue positions of the 5200's stick, light guns, DPC and E7 cartridges, 5200
-  bank switching, and PAL colours.
+* NES: other mappers, the sound of the MMC5 and of the VRC6, VRC7, Namco 163 and
+  Sunsoft boards, adapters for four players, the light gun, and PAL timing. Most boards are tested only
+  by switching their banks, not with games.
+* Atari: paddles, analogue positions of the 5200's stick, light guns, the original DPC and FE cartridges, 5200
+  bank switching, the 7800's banked RAM, YM2151, Souper and bankset boards, and PAL colours.
 * PlayStation: see [above](#playstation).
+* PlayStation 2: see [above](#playstation-2).
 * Nintendo 64: see [above](#nintendo-64).
 * PC Engine: the graphics on some music discs (CD+G), and discs as anything but
   `.cue` sheets with `BINARY` or `WAVE` files. Six-button controllers follow a

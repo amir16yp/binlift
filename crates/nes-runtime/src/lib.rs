@@ -7,6 +7,8 @@
 
 mod apu;
 mod cart;
+mod eeprom;
+mod mmc5;
 mod ppu;
 
 use apu::Apu;
@@ -103,7 +105,12 @@ impl Bus for Nes {
                 *pad = *pad >> 1 | 0x80;
                 0x40 | v
             }
-            0x6000..=0x7fff => self.cart.ram[a as usize & 0x1fff],
+            0x4020..=0x7fff => {
+                self.cart.clock(now);
+                let v = self.cart.read_low(a).unwrap_or((a >> 8) as u8);
+                self.cart.was_read(a);
+                v
+            }
             0x8000.. => self.cart.prg(a),
             // Nothing answers; the bus keeps the last byte of the address.
             _ => (a >> 8) as u8,
@@ -135,14 +142,16 @@ impl Bus for Nes {
                 self.sync_apu(now);
                 self.apu.write(a, v, now, &|a| self.cart.prg(a));
             }
-            0x6000..=0x7fff => {
-                self.cart.ram[a as usize & 0x1fff] = v;
-                self.cart.ram_written = true;
+            0x4020..=0x7fff => {
+                self.sync_ppu(now);
+                self.cart.clock(now);
+                self.cart.write_low(a, v);
             }
             0x8000.. => {
                 self.sync_ppu(now);
                 // It may be playing samples from the bank.
                 self.sync_apu(now);
+                self.cart.clock(now);
                 self.cart.write_register(a, v);
             }
             _ => {}
@@ -152,7 +161,7 @@ impl Bus for Nes {
     fn peek(&self, a: u16) -> Option<u8> {
         match a {
             0..=0x1fff => Some(self.ram[a as usize & 0x7ff]),
-            0x6000..=0x7fff => Some(self.cart.ram[a as usize & 0x1fff]),
+            0x6000..=0x7fff => self.cart.read_low(a),
             0x8000.. => Some(self.cart.prg(a)),
             _ => None,
         }
@@ -169,6 +178,7 @@ impl Bus for Nes {
     fn sync(&mut self, now: u64) {
         self.sync_ppu(now);
         self.sync_apu(now);
+        self.cart.clock(now);
     }
 
     fn next_event(&self) -> u64 {
@@ -184,7 +194,13 @@ impl Bus for Nes {
                 _ => u64::MAX,
             });
         }
-        (self.dots + dots).div_ceil(3).min(self.apu.next_event())
+        if let Some(line) = self.cart.awaited_line().filter(|_| self.ppu.rendering()) {
+            let at = self.ppu.line as u64 * ppu::DOTS + self.ppu.dot as u64;
+            let target = line as u64 * ppu::DOTS + 5;
+            let frame = ppu::LINES * ppu::DOTS;
+            dots = dots.min(if at < target { target - at } else { frame - at + target });
+        }
+        (self.dots + dots).div_ceil(3).min(self.apu.next_event()).min(self.cart.next_irq())
     }
 
     fn take_stall(&mut self) -> u32 {

@@ -19,6 +19,21 @@ pub enum Mapper {
     Mbc2,
     Mbc3,
     Mbc5,
+    /// An MBC1 wired for several games of 256 KB each.
+    Mbc1Multi,
+    /// Hudson's chips, with an infrared port.
+    HuC1,
+    HuC3,
+    /// The Game Boy Camera, without its sensor.
+    Camera,
+    /// Unlicensed boards that switch all 32 KB, by the address written to.
+    WisdomTree,
+    /// A collection with a menu, which confines the chip to one game.
+    Mmm01,
+    Mbc6,
+    Mbc7,
+    /// Bandai's chip in the Tamagotchi games.
+    Tama5,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -40,18 +55,35 @@ impl Header {
         if b.len() < 2 * BANK || b[0x104..0x10c] != LOGO {
             return None;
         }
+        // The menu of an MMM01 collection, at its end, is what runs first.
+        let b = &b[menu(b)..];
         let kind = b[0x147];
         let mapper = match kind {
+            // Wisdom Tree cartridges do not say that they have a controller.
+            0x00 if b.len() > 2 * BANK && b.len().is_multiple_of(2 * BANK) => Mapper::WisdomTree,
             0x00 | 0x08 | 0x09 => Mapper::None,
+            // Collections have a second logo where the second game starts.
+            0x01..=0x03 if b.len() == 64 * BANK && b[0x10 * BANK + 0x104..].starts_with(&LOGO) => Mapper::Mbc1Multi,
             0x01..=0x03 => Mapper::Mbc1,
+            0x0b..=0x0d => Mapper::Mmm01,
+            0x20 => Mapper::Mbc6,
+            0x22 => Mapper::Mbc7,
+            0xfd => Mapper::Tama5,
             0x05 | 0x06 => Mapper::Mbc2,
             0x0f..=0x13 => Mapper::Mbc3,
             0x19..=0x1e => Mapper::Mbc5,
+            0xfc => Mapper::Camera,
+            0xfe => Mapper::HuC3,
+            0xff => Mapper::HuC1,
             _ => return Some(Err(format!("Game Boy cartridge type {kind:#04x} is not supported yet"))),
         };
         let ram_len = match (mapper, b[0x149]) {
             // 512 nibbles inside the controller.
             (Mapper::Mbc2, _) => 512,
+            (Mapper::Camera, _) => 0x2_0000,
+            (Mapper::Mbc6, _) => 0x8000,
+            (Mapper::Mbc7, _) => 256,
+            (Mapper::Tama5, _) => 32,
             (_, 1) => 0x800,
             (_, 2) => 0x2000,
             (_, 3) => 0x8000,
@@ -63,7 +95,7 @@ impl Header {
             mapper,
             colour: b[0x143] & 0x80 != 0,
             ram_len,
-            battery: matches!(kind, 0x03 | 0x06 | 0x09 | 0x0f | 0x10 | 0x13 | 0x1b | 0x1e),
+            battery: matches!(kind, 0x03 | 0x06 | 0x09 | 0x0f | 0x10 | 0x13 | 0x1b | 0x1e | 0x0d | 0x20 | 0x22 | 0xfc | 0xfd | 0xfe | 0xff),
             clock: matches!(kind, 0x0f | 0x10),
             rumble: matches!(kind, 0x1c..=0x1e),
         }))
@@ -73,13 +105,34 @@ impl Header {
     pub fn windows(&self, banks: usize) -> Vec<Window> {
         let w = |range, fixed, usual| Window { range, fixed, usual };
         // A large MBC1 cartridge can switch the lower half, too.
-        let low = if self.mapper == Mapper::Mbc1 && banks > 32 {
+        let moves = match self.mapper {
+            Mapper::Mbc1 => banks > 32,
+            Mapper::Mbc1Multi | Mapper::WisdomTree | Mapper::Mmm01 => true,
+            _ => false,
+        };
+        let low = if moves {
             w(0..0x4000, None, Some(0))
         } else {
             w(0..0x4000, Some(0), None)
         };
+        // The MBC6 switches each half of this by itself.
+        if self.mapper == Mapper::Mbc6 {
+            return vec![low, w(0x4000..0x6000, None, None), w(0x6000..0x8000, None, None)];
+        }
         let high = w(0x4000..0x8000, (self.mapper == Mapper::None).then_some(1), None);
         vec![low, high]
+    }
+}
+
+/// Where the header of the program that starts is: at the last 32 KB for an
+/// MMM01, else at the beginning.
+pub fn menu(b: &[u8]) -> usize {
+    let at = b.len().saturating_sub(2 * BANK);
+    let there = at > 0 && b[at..].get(0x104..0x10c) == Some(LOGO.as_slice());
+    if there && matches!(b[at + 0x147], 0x0b..=0x0d) {
+        at
+    } else {
+        0
     }
 }
 
@@ -120,7 +173,7 @@ impl BinaryFormat for GameBoyRom {
         if let Ok(h) = header {
             evidence.push(format!("{:?} mapper", h.mapper));
         }
-        let format = if b[0x143] & 0x80 != 0 { "Game Boy Color ROM" } else { "Game Boy ROM" };
+        let format = if b[menu(b) + 0x143] & 0x80 != 0 { "Game Boy Color ROM" } else { "Game Boy ROM" };
         Some(Detection { format, isa: Isa::Sm83, confidence: if good { 96 } else { 70 }, evidence })
     }
 
@@ -133,40 +186,49 @@ impl BinaryFormat for GameBoyRom {
         if h.mapper == Mapper::None && banks != 2 {
             return Err(format!("a cartridge without bank controller cannot have {} bytes", b.len()));
         }
+        // The bank that holds the program that starts.
+        let start = menu(b) / BANK;
         let segments = b
             .chunks(BANK)
             .enumerate()
             .map(|(n, bank)| Segment {
                 name: format!("rom{n}"),
-                addr: (n as u64) << 16 | if n == 0 { 0 } else { BANK as u64 },
+                // In a collection, every game has a first bank of its own.
+                addr: (n as u64) << 16
+                    | if n == 0 || n == start || h.mapper == Mapper::Mmm01 && bank[0x104..0x10c] == LOGO {
+                        0
+                    } else {
+                        BANK as u64
+                    },
                 bytes: bank.to_vec(),
                 executable: true,
                 read_only: true,
             })
             .collect();
-        let entry = CodeAddr::new(0x100, 0);
+        let first = (start as u64) << 16;
+        let entry = CodeAddr::new(first | 0x100, 0);
         let mut functions = vec![Symbol { at: entry, name: "start".into() }];
         // Interrupt handlers, where the cartridge has any.
         for (at, name) in [(0x40, "vblank"), (0x48, "stat"), (0x50, "timer"), (0x58, "serial"), (0x60, "joypad")] {
-            if b[at] != 0xff && b[at] != 0 {
-                functions.push(Symbol { at: CodeAddr::new(at as u64, 0), name: name.into() });
+            let op = b[start * BANK + at];
+            if op != 0xff && op != 0 {
+                functions.push(Symbol { at: CodeAddr::new(first | at as u64, 0), name: name.into() });
             }
         }
         Ok(Image {
             format: if h.colour { "Game Boy Color ROM" } else { "Game Boy ROM" },
             isa: Isa::Sm83,
             platform: PlatformId::GameBoy,
-            title: title(b),
+            title: title(&b[menu(b)..]),
             segments,
             volatile: vec![],
             banking: Some(Banking {
                 windows: h.windows(banks),
                 canonical,
-                switch: (h.mapper != Mapper::None).then_some(Switch {
-                    mask: 0xffff,
-                    first: 0,
-                    last: 0x7fff,
-                    on_read: false,
+                switch: (h.mapper != Mapper::None).then(|| {
+                    // The TAMA5 takes its commands where RAM would be.
+                    let (first, last) = if h.mapper == Mapper::Tama5 { (0xa000, 0xbfff) } else { (0, 0x7fff) };
+                    Switch { mask: 0xffff, first, last, on_read: false }
                 }),
             }),
             entry,
@@ -179,6 +241,10 @@ pub struct GameBoy;
 
 impl Platform for GameBoy {
     /// The SM83 backend counts cycles itself.
+    fn exact_interrupts(&self) -> bool {
+        true
+    }
+
     fn cycles(&self, _: CodeAddr, _: u32) -> u32 {
         0
     }
@@ -218,9 +284,30 @@ mod tests {
     }
 
     #[test]
+    fn a_call_goes_to_the_bank_just_selected() {
+        let mut b = rom(0x11, 8, 0);
+        let mut put = |at: usize, code: &[u8]| b[at..at + code.len()].copy_from_slice(code);
+        // RST $10 switches banks.
+        put(0x10, &[0xea, 0x00, 0x20, 0xc9]);
+        put(0x100, &[0xc3, 0x50, 0x01]);
+        // LD A,3; RST $10; CALL $4000; CALL $4010; JR -2
+        put(0x150, &[0x3e, 0x03, 0xd7, 0xcd, 0x00, 0x40, 0xcd, 0x10, 0x40, 0x18, 0xfe]);
+        for bank in 1..8 {
+            put(bank * BANK, &[0x3c, 0xc9]);
+            put(bank * BANK + 0x10, &[0x3d, 0xc9]);
+        }
+        let image = GameBoyRom.load(&b).unwrap();
+        let p = lift_analysis::discover(&lift_sm83::SM83, &GameBoy, &image, &Default::default());
+        for cpu in [0x4000, 0x4010] {
+            let banks: Vec<u64> = p.functions.keys().filter(|f| f.addr & 0xffff == cpu).map(|f| f.addr >> 16).collect();
+            assert_eq!(banks, [3], "{cpu:#x}");
+        }
+    }
+
+    #[test]
     fn rejects_what_it_cannot_run() {
-        assert!(GameBoyRom.load(&rom(0x22, 2, 0)).unwrap_err().contains("0x22"));
-        assert!(GameBoyRom.load(&rom(0, 4, 0)).is_err());
+        assert!(GameBoyRom.load(&rom(0x04, 2, 0)).unwrap_err().contains("0x04"));
+        assert!(GameBoyRom.load(&rom(0, 3, 0)).is_err());
         assert!(GameBoyRom.detect(&[0; 0x8000]).is_none());
         assert_eq!(GameBoyRom.detect(&rom(0, 2, 0)).unwrap().confidence, 96);
     }

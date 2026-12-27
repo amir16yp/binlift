@@ -20,6 +20,14 @@ pub enum Mapper {
     Sega,
     /// Registers at `$0000`, `$4000` and `$8000`.
     Codemasters,
+    /// Korean: one register at `$A000` for the third slot.
+    Korean,
+    /// Korean, after the MSX: four registers at `$0000` for banks of 8 KB.
+    Msx,
+    /// The same chip, starting up with the last bank at `$0000`.
+    Nemesis,
+    /// The Australian 4 PAK All Action: registers at `$3FFE`, `$7FFF`, `$BFFF`.
+    FourPak,
 }
 
 impl Mapper {
@@ -28,22 +36,58 @@ impl Mapper {
         let word = |at: usize| rom.get(at..at + 2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
         // Codemasters cartridges have their checksum and what it lacks to zero.
         let (sum, rest) = (word(0x7fe6), word(0x7fe8));
+        // How often the program stores to an address: `ld (nn), a`.
+        let stores = |a: u16| rom.windows(3).filter(|w| w[0] == 0x32 && u16::from_le_bytes([w[1], w[2]]) == a).count();
+        let large = rom.len() > 3 * BANK;
         if rom.len() > 2 * BANK && sum != 0 && sum.wrapping_add(rest) == 0 {
             Mapper::Codemasters
-        } else if rom.len() > 3 * BANK {
+        } else if large && stores(0x3ffe) > 0 && stores(0x7fff) > 0 && stores(0xbfff) > 0 {
+            Mapper::FourPak
+        } else if large && stores(0xffff) == 0 && stores(2) > 0 && stores(3) > 0 {
+            // Nemesis starts with `di` in its last bank instead of its first.
+            let last = rom[(rom.len() - 1) / 0x2000 * 0x2000];
+            if rom[0] != 0xf3 && last == 0xf3 {
+                Mapper::Nemesis
+            } else {
+                Mapper::Msx
+            }
+        } else if large && stores(0xffff) == 0 && stores(0xa000) > 0 {
+            Mapper::Korean
+        } else if large {
             Mapper::Sega
         } else {
             Mapper::None
         }
     }
 
-    /// The parts of the address space that hold ROM.
-    pub fn windows(self) -> Vec<Window> {
+    /// The size of the banks the chip switches.
+    pub fn bank_size(self) -> usize {
+        match self {
+            Mapper::Msx | Mapper::Nemesis => BANK / 2,
+            _ => BANK,
+        }
+    }
+
+    /// The parts of the address space that hold ROM, for `banks` of them.
+    pub fn windows(self, banks: usize) -> Vec<Window> {
         let w = |range, fixed, usual| Window { range, fixed, usual };
         let slot = |range, bank: u64| match self {
             Mapper::None => w(range, Some(bank), None),
             _ => w(range, None, (bank < 2).then_some(bank)),
         };
+        if self.bank_size() < BANK {
+            // Six slots of 8K; the first two never move.
+            let fixed = |n: u64| if self == Mapper::Nemesis && n == 0 { banks as u64 - 1 } else { n };
+            return (0..6u64)
+                .map(|n| {
+                    let range = n * 0x2000..(n + 1) * 0x2000;
+                    w(range, (n < 2).then(|| fixed(n)), (n >= 2).then_some(n))
+                })
+                .collect();
+        }
+        if self == Mapper::Korean {
+            return vec![w(0..0x4000, Some(0), None), w(0x4000..0x8000, Some(1), None), w(0x8000..0xc000, None, Some(2))];
+        }
         let mut all = vec![];
         if self == Mapper::Sega {
             // The first kilobyte, with the interrupt handlers, never moves.
@@ -63,6 +107,9 @@ impl Mapper {
             Mapper::None => None,
             Mapper::Sega => at(0xfffc, 0xffff),
             Mapper::Codemasters => at(0, 0xbfff),
+            Mapper::Korean => at(0xa000, 0xa000),
+            Mapper::Msx | Mapper::Nemesis => at(0, 3),
+            Mapper::FourPak => at(0x3ffe, 0xbfff),
         }
     }
 }
@@ -93,6 +140,26 @@ pub fn canonical(a: u64) -> u64 {
     } else {
         a
     }
+}
+
+/// Where a bank of 8 KB is normally seen. Those that move go to the slot most
+/// of their jumps lead to.
+fn small_home(mapper: Mapper, n: usize, banks: usize, bank: &[u8]) -> u64 {
+    if mapper == Mapper::Nemesis && n == banks - 1 {
+        return 0;
+    }
+    if n < 6 {
+        return n as u64 * 0x2000;
+    }
+    let mut votes = [0u32; 4];
+    for w in bank.windows(3).filter(|w| matches!(w[0], 0xc3 | 0xcd)) {
+        let slot = u16::from_le_bytes([w[1], w[2]]) as usize / 0x2000;
+        if let Some(v) = slot.checked_sub(2).and_then(|s| votes.get_mut(s)) {
+            *v += 1;
+        }
+    }
+    let best = (0..4).rev().max_by_key(|&s| votes[s]).unwrap_or(0);
+    (best as u64 + 2) * 0x2000
 }
 
 pub struct MasterSystemRom;
@@ -128,15 +195,18 @@ impl BinaryFormat for MasterSystemRom {
             return Err("Game Gear cartridges are not supported yet".into());
         }
         let mapper = Mapper::of(rom);
+        let size = mapper.bank_size();
+        let banks = rom.len().div_ceil(size);
         let segments = rom
-            .chunks(BANK)
+            .chunks(size)
             .enumerate()
             .map(|(n, bank)| {
                 let mut bytes = bank.to_vec();
-                bytes.resize(BANK, 0xff);
+                bytes.resize(size, 0xff);
+                let home = if size < BANK { small_home(mapper, n, banks, &bytes) } else { base(n) };
                 Segment {
                     name: format!("rom{n}"),
-                    addr: (n as u64) << 16 | base(n),
+                    addr: (n as u64) << 16 | home,
                     bytes,
                     executable: true,
                     read_only: true,
@@ -158,7 +228,7 @@ impl BinaryFormat for MasterSystemRom {
             title: String::new(),
             segments,
             volatile: vec![],
-            banking: Some(Banking { windows: mapper.windows(), canonical, switch: mapper.switch() }),
+            banking: Some(Banking { windows: mapper.windows(banks), canonical, switch: mapper.switch() }),
             entry,
             functions,
         })
@@ -169,6 +239,10 @@ pub struct MasterSystem;
 
 impl Platform for MasterSystem {
     /// The Z80 backend counts cycles itself.
+    fn exact_interrupts(&self) -> bool {
+        true
+    }
+
     fn cycles(&self, _: CodeAddr, _: u32) -> u32 {
         0
     }
@@ -216,5 +290,21 @@ mod tests {
         assert_eq!(Mapper::of(&codemasters), Mapper::Codemasters);
         assert_eq!(Mapper::of(&rom(8, 4)), Mapper::Sega);
         assert_eq!(Mapper::of(&rom(3, 4)), Mapper::None);
+
+        let storing = |addresses: &[u16]| {
+            let mut b = rom(8, 4);
+            for (n, a) in addresses.iter().enumerate() {
+                b[0x100 + n * 3..][..3].copy_from_slice(&[0x32, *a as u8, (a >> 8) as u8]);
+            }
+            b
+        };
+        assert_eq!(Mapper::of(&storing(&[0xa000])), Mapper::Korean);
+        assert_eq!(Mapper::of(&storing(&[0xa000, 0xffff])), Mapper::Sega);
+        assert_eq!(Mapper::of(&storing(&[2, 3])), Mapper::Msx);
+        assert_eq!(Mapper::of(&storing(&[0x3ffe, 0x7fff, 0xbfff])), Mapper::FourPak);
+        let msx = MasterSystemRom.load(&storing(&[2, 3])).unwrap();
+        assert_eq!(msx.segments.len(), 16);
+        assert_eq!(msx.resolve(msx.entry, 0x2000), Some(0x1_2000));
+        assert_eq!(msx.resolve(msx.entry, 0x4000), None, "can be switched");
     }
 }

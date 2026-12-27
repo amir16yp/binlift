@@ -33,6 +33,9 @@ pub enum Isa {
     Allegrex,
     /// The 64-bit, big endian MIPS III CPU of the Nintendo 64.
     Vr4300,
+    /// The Emotion Engine's CPU in the PlayStation 2: MIPS III with 128-bit
+    /// registers and its own instructions.
+    R5900,
     /// The big endian CPU of the Mega Drive.
     M68000,
     PowerPc,
@@ -60,6 +63,7 @@ impl fmt::Display for Isa {
             Isa::Mips => "MIPS I (R3000A)",
             Isa::Allegrex => "MIPS (PSP Allegrex)",
             Isa::Vr4300 => "MIPS III (VR4300)",
+            Isa::R5900 => "MIPS R5900 (PS2 Emotion Engine)",
             Isa::M68000 => "Motorola 68000",
             Isa::PowerPc => "PowerPC",
             Isa::RiscV => "RISC-V",
@@ -86,6 +90,7 @@ pub enum PlatformId {
     PlayStation,
     Psp,
     N64,
+    Ps2,
     Generic,
 }
 
@@ -203,7 +208,9 @@ impl Image {
     /// Whether `s` holds code that was loaded to RAM, tables included.
     fn in_code_ram(&self, s: &Segment, cpu: u64) -> bool {
         let banked = self.banking.is_some() && (0x200..0x1_0000).contains(&cpu);
-        s.executable && (banked || matches!(self.platform, PlatformId::PlayStation | PlatformId::Psp | PlatformId::N64))
+        // The N64's data is unpacked next to its code, tables and variables alike.
+        let data = self.platform == PlatformId::N64 && !s.read_only;
+        data || s.executable && (banked || matches!(self.platform, PlatformId::PlayStation | PlatformId::Psp | PlatformId::N64 | PlatformId::Ps2))
     }
 
     /// All code that CPU address `addr` might refer to, most likely first.
@@ -229,3 +236,7 @@ impl Image {
         self.segment(addr).is_some_and(|s| s.executable)
     }
 }
+
+/// Where data segments describe lifted copies of code that runs in RAM: this,
+/// plus the number of the piece times 2^32, plus its RAM address.
+pub const RAM_CODE: u64 = 1 << 48;

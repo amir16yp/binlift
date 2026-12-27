@@ -1,6 +1,9 @@
 //! Scanline renderer.
 
+mod hardware;
+
 use crate::{HEIGHT, WIDTH};
+use hardware::Hardware;
 
 /// Marks a transparent layer pixel; real colours have 15 bits.
 const CLEAR: u16 = 0x8000;
@@ -17,6 +20,10 @@ pub struct Ppu {
     /// Internal reference points of BG2 and BG3, advanced every line.
     affine: [[i32; 2]; 2],
     mode: u8,
+    /// Video memory was written since a line was recorded for the card.
+    pub changed: bool,
+    /// The graphics card, if it draws.
+    hardware: Option<Box<Hardware>>,
 }
 
 /// VRAM is 96 KiB in a 128 KiB window; the upper 32 KiB repeat.
@@ -70,6 +77,21 @@ impl Ppu {
             picture: Picture(vec![0; WIDTH * HEIGHT].into()),
             affine: [[0; 2]; 2],
             mode: 0,
+            changed: true,
+            hardware: None,
+        }
+    }
+
+    /// Draw with the graphics card from now on. Returns its name.
+    pub fn use_hardware(&mut self) -> Result<&'static str, String> {
+        self.hardware = Some(Box::new(Hardware::new()?));
+        Ok(lift_gpu::Rasterizer::adapter().unwrap_or("the graphics card"))
+    }
+
+    /// Complete the lines that the graphics card has yet to draw.
+    pub fn finish(&mut self) {
+        if let Some(h) = &mut self.hardware {
+            h.draw(&mut self.picture.0);
         }
     }
 
@@ -103,11 +125,24 @@ impl Ppu {
     pub fn render_line(&mut self, y: usize, regs: &Regs) {
         let control = regs[0];
         self.mode = (control & 7) as u8;
-        let mut line = [0u16; WIDTH];
-        if control & 0x80 != 0 {
-            line.fill(0x7fff);
-        } else {
-            self.compose(y, regs, &mut line);
+        match self.hardware.take() {
+            // With the graphics card the line is drawn later, by `finish`.
+            Some(mut h) => {
+                h.line(self, y, regs);
+                self.changed = false;
+                self.hardware = Some(h);
+            }
+            None => {
+                let mut line = [0u16; WIDTH];
+                if control & 0x80 != 0 {
+                    line.fill(0x7fff);
+                } else {
+                    self.compose(y, regs, &mut line);
+                }
+                for (p, c) in self.picture.0[y * WIDTH..][..WIDTH].iter_mut().zip(line) {
+                    *p = rgb(c);
+                }
+            }
         }
         for bg in 0..2 {
             // PB and PD step the reference point to the next line.
@@ -115,9 +150,6 @@ impl Ppu {
                 let step = regs[(0x22 + 0x10 * bg + 4 * axis) / 2] as i16 as i32;
                 self.affine[bg][axis] = self.affine[bg][axis].wrapping_add(step);
             }
-        }
-        for (p, c) in self.picture.0[y * WIDTH..][..WIDTH].iter_mut().zip(line) {
-            *p = rgb(c);
         }
     }
 

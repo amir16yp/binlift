@@ -7,6 +7,9 @@ use std::ops::Range;
 
 pub fn formats() -> Vec<&'static dyn BinaryFormat> {
     let mut v: Vec<&'static dyn BinaryFormat> = vec![
+        // Before the plain ELF loader and the PlayStation, which they also match.
+        &lift_ps2::Ps2Elf,
+        &lift_ps2::Ps2Disc,
         &lift_formats::Elf,
         &lift_formats::PeFile,
         &lift_gba::GbaRom,
@@ -60,6 +63,7 @@ pub fn architecture(isa: Isa) -> Option<&'static dyn Architecture> {
         Isa::Mips => Some(&lift_mips::R3000A),
         Isa::Allegrex => Some(&lift_mips::ALLEGREX),
         Isa::Vr4300 => Some(&lift_mips::vr4300::VR4300),
+        Isa::R5900 => Some(&lift_mips::r5900::EE),
         Isa::X86_16 => Some(&lift_x86::REAL_MODE),
         Isa::X86 => Some(&lift_x86::PROTECTED_MODE),
         Isa::X86_64 => Some(&lift_x86::LONG_MODE),
@@ -82,6 +86,7 @@ pub fn platform(id: PlatformId) -> &'static dyn Platform {
         PlatformId::PcEngine => &lift_pce::PcEngine,
         PlatformId::PlayStation => &lift_ps1::PlayStation,
         PlatformId::N64 => &lift_n64::Nintendo64,
+        PlatformId::Ps2 => &lift_ps2::PlayStation2,
         PlatformId::Psp | PlatformId::Generic => &Bare,
     }
 }
@@ -114,6 +119,7 @@ pub fn runtime_library(platform: PlatformId) -> Option<&'static str> {
         PlatformId::MegaDrive => Some("megadrive_runtime"),
         PlatformId::PlayStation => Some("ps1_runtime"),
         PlatformId::N64 => Some("n64_runtime"),
+        PlatformId::Ps2 => Some("ps2_runtime"),
         PlatformId::Psp | PlatformId::Generic => None,
     }
 }

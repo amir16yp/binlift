@@ -40,25 +40,6 @@ pub struct Function {
     pub blocks: BTreeMap<CodeAddr, Block>,
 }
 
-impl Function {
-    /// Blocks the dispatcher may enter directly: the entry, every point where
-    /// a call or trap resumes, and every loop header.
-    pub fn entry_points(&self) -> BTreeSet<CodeAddr> {
-        let mut out = BTreeSet::from([self.at]);
-        for b in self.blocks.values() {
-            match &b.last().flow {
-                Flow::Call { ret, .. } | Flow::IndirectCall { ret, .. } | Flow::Syscall { next: ret, .. } => {
-                    out.insert(*ret);
-                }
-                _ => {}
-            }
-            out.extend(b.successors().into_iter().filter(|s| *s <= b.at));
-        }
-        out.retain(|a| self.blocks.contains_key(a));
-        out
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct Program {
     pub entry: CodeAddr,
@@ -66,6 +47,9 @@ pub struct Program {
     /// Constant pool words, merged and sorted.
     pub literal_pools: Vec<Range<u64>>,
     pub jump_tables: Vec<JumpTable>,
+    /// Functions that nothing leads to, taken for code because of where they
+    /// are. They are lifted, but may well be data.
+    pub guessed: BTreeSet<CodeAddr>,
 }
 
 #[derive(Clone, Debug)]
@@ -77,10 +61,16 @@ pub struct JumpTable {
 }
 
 impl Program {
-    /// Address ranges covered by lifted instructions, merged and sorted.
+    /// Address ranges covered by lifted instructions that are known to be code,
+    /// merged and sorted.
     pub fn code_ranges(&self) -> Vec<Range<u64>> {
         merge(
-            self.functions.values().flat_map(|f| f.blocks.values()).map(|b| b.at.addr..b.last().next().addr).collect(),
+            self.functions
+                .values()
+                .filter(|f| !self.guessed.contains(&f.at))
+                .flat_map(|f| f.blocks.values())
+                .map(|b| b.at.addr..b.last().next().addr)
+                .collect(),
         )
     }
 }

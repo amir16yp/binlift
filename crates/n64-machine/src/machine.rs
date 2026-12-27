@@ -3,6 +3,7 @@
 
 use crate::io::{self, Io, SRAM};
 use crate::rdp::Rdp;
+use crate::rsp::native::Native;
 use crate::rsp::Rsp;
 use crate::saves::{self, Flash};
 use lift_core::eval::{Evaluator, Host as Guest, Next};
@@ -36,6 +37,10 @@ const EXIT: u32 = 0xffff_ff00;
 const STOPPED: u32 = 0xffff_fff0;
 /// Where interrupts and exceptions go.
 const VECTOR: u32 = 0x8000_0180;
+/// Where the CPU goes when the TLB has no entry for an address.
+const REFILL: u32 = 0x8000_0000;
+/// Where a handler returns to when it was called from the middle of an access.
+const RETRY: u32 = 0xffff_ff10;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Event {
@@ -43,6 +48,19 @@ pub(crate) enum Event {
     Si,
     Dp,
     Ai,
+}
+
+/// Whether an instruction has a delay slot.
+fn is_branch(word: u32) -> bool {
+    match word >> 26 {
+        // `jr` and `jalr`.
+        0 => matches!(word & 63, 8 | 9),
+        // Branches on the sign, jumps and the other branches.
+        1..=7 | 20..=23 => true,
+        // Branches on the floating point condition.
+        17 => word >> 21 & 31 == 8,
+        _ => false,
+    }
 }
 
 struct Cached {
@@ -85,6 +103,12 @@ pub struct Machine {
     save: Option<PathBuf>,
     pub(crate) io: Io,
     pub(crate) rsp: Rsp,
+    /// Its recompiled microcode.
+    pub(crate) native: Native,
+    /// Instructions it has run ahead of its time.
+    pub(crate) rsp_ahead: u64,
+    /// Its instructions that ran recompiled, and interpreted.
+    pub(crate) rsp_ran: [u64; 2],
     pub(crate) rdp: Rdp,
     /// The time up to which the signal processor has run.
     rsp_at: u64,
@@ -208,6 +232,9 @@ impl Machine {
             save: host.config.save.clone(),
             io: Io::default(),
             rsp: Rsp::default(),
+            native: Native::new(),
+            rsp_ahead: 0,
+            rsp_ran: [0; 2],
             rdp: Rdp::default(),
             rsp_at: 0,
             pif: [0; 64],
@@ -369,12 +396,43 @@ impl Machine {
         })
     }
 
-    fn mapped(&mut self, a: u32) -> Option<u32> {
+    /// The physical address of a load or store. A missing page is loaded by the
+    /// program's own handler, which is called from here: lifted code cannot
+    /// leave an instruction and repeat it.
+    fn mapped(&mut self, a: u32, store: bool) -> Option<u32> {
+        let p = self.physical(a);
+        if p.is_some() || self.stop {
+            return p;
+        }
+        if self.cpu.sr & SR_EXL == 0 {
+            let saved = (self.cpu.pc, self.cp0[13], self.cp0[14]);
+            self.tlb_miss(a, store, RETRY, false);
+            self.run_until(Some(RETRY));
+            (self.cpu.pc, self.cp0[13], self.cp0[14]) = saved;
+        }
         let p = self.physical(a);
         if p.is_none() {
-            self.crash(&format!("access to the unmapped address {a:#010x} (TLB misses are not delivered)"));
+            self.crash(&format!("access to the unmapped address {a:#010x}, which the program did not map"));
         }
         p
+    }
+
+    /// Raise the exception for an address the TLB does not translate.
+    fn tlb_miss(&mut self, a: u32, store: bool, from: u32, delay_slot: bool) {
+        let hi = (a & !0x1fff) | (self.cp0[10] as u32 & 0xff);
+        let matches = self.tlb.iter().any(|e| (a ^ e.hi as u32) & !(e.mask as u32 | 0x1fff) == 0);
+        let nested = self.cpu.sr & SR_EXL != 0;
+        self.cp0[8] = a as i32 as u64;
+        self.cp0[10] = hi as i32 as u64;
+        self.cp0[4] = self.cp0[4] & !0x007f_fff0 | ((a >> 13) << 4) as u64;
+        self.exception(if store { 3 } else { 2 }, from);
+        if !nested {
+            self.cp0[13] |= (delay_slot as u64) << 31;
+            // An entry that is there but not valid is not a refill.
+            if !matches {
+                self.cpu.pc = REFILL;
+            }
+        }
     }
 
     fn memory(&self, p: u32, size: usize) -> Option<&[u8]> {
@@ -394,7 +452,7 @@ impl Machine {
 
     /// Read `size` bytes, most significant first.
     fn read(&mut self, a: u32, size: u32) -> u64 {
-        let Some(p) = self.mapped(a) else { return 0 };
+        let Some(p) = self.mapped(a, false) else { return 0 };
         if let Some(bytes) = self.memory(p, size as usize) {
             return bytes.iter().fold(0, |v, &b| v << 8 | b as u64);
         }
@@ -417,7 +475,7 @@ impl Machine {
     }
 
     fn write(&mut self, a: u32, size: u32, v: u64) {
-        let Some(p) = self.mapped(a) else { return };
+        let Some(p) = self.mapped(a, true) else { return };
         let bytes = &v.to_be_bytes()[8 - size as usize..];
         let (memory, at): (&mut [u8], usize) = if (p as usize) < RAM {
             (&mut self.ram, p as usize)
@@ -686,6 +744,7 @@ impl Machine {
         self.samples.clear();
         self.write_saves();
         let frame = Frame { width: crate::WIDTH, height: crate::HEIGHT, pixels: &self.picture };
+        self.host.interpreted(self.interpreted + self.rsp_ran[1]);
         match self.host.present(frame) {
             Some(inputs) => self.inputs = inputs,
             None => self.stop = true,
@@ -734,6 +793,8 @@ impl Machine {
         self.write_saves();
         if self.host.config.verbose {
             eprintln!("{} frames, {} instructions interpreted", self.host.frame, self.interpreted);
+            let [native, stepped] = self.rsp_ran;
+            eprintln!("signal processor: {native} instructions recompiled, {stepped} interpreted");
             let mut missed: Vec<_> = self.missed.iter().collect();
             missed.sort_by_key(|(k, n)| (std::cmp::Reverse(**n), **k));
             for (entry, n) in missed.iter().take(20) {
@@ -778,8 +839,10 @@ impl Machine {
         if from >= o.len {
             return false;
         }
-        let n = (o.len - from).min(COMPARED) as usize;
-        let ram = (pc & 0x1fff_ffff) as usize;
+        // As far as the page reaches: the next one may be elsewhere or absent.
+        let n = (o.len - from).min(COMPARED).min(0x1000 - (pc & 0xfff)) as usize;
+        let Some(ram) = self.physical(pc) else { return false };
+        let ram = ram as usize;
         let rom = (o.rom + from) as usize;
         self.ram.get(ram..ram + n).is_some_and(|code| self.rom.get(rom..rom + n) == Some(code))
     }
@@ -822,9 +885,17 @@ impl Machine {
     fn interpret_one(&mut self) {
         let pc = self.cpu.pc;
         let Some(word) = self.fetch(pc) else {
+            if pc % 4 == 0 && self.physical(pc).is_none() {
+                return self.tlb_miss(pc, false, pc, false);
+            }
             return self.crash(&format!("execution left memory at {pc:#010x}"));
         };
-        let words = (word, self.fetch(pc.wrapping_add(4)).unwrap_or(0));
+        let next_pc = pc.wrapping_add(4);
+        // A jump or branch is not begun while its delay slot is absent.
+        if self.physical(next_pc).is_none() && is_branch(word) {
+            return self.tlb_miss(next_pc, false, pc, true);
+        }
+        let words = (word, self.fetch(next_pc).unwrap_or(0));
         let slot = (pc as usize >> 2) % CACHE;
         // Compare the instruction words, so loaded code may change freely.
         let insn = match &self.cache[slot] {

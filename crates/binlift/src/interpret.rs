@@ -27,6 +27,11 @@ pub fn interpret(bytes: &[u8], mut config: Config) -> Result<()> {
         n64_machine::interpret(&image, config).map_err(run)?.run();
         return Ok(());
     }
+    if image.platform == PlatformId::Ps2 {
+        config.fps = ps2_machine::FPS;
+        ps2_machine::interpret(&image, config).map_err(run)?.run();
+        return Ok(());
+    }
     anyhow::ensure!(
         !matches!(image.platform, PlatformId::Generic | PlatformId::Gba),
         "{} files cannot be interpreted",

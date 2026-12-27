@@ -183,6 +183,25 @@ impl Triangle {
         (self.top >> 2).max(top as i32)..((self.low + 3) >> 2).min(bottom as i32)
     }
 
+    /// Pixels that no line of the triangle goes outside of. The edges are
+    /// straight, so it is enough to look where each starts and ends.
+    fn bounds(&self, r: &Rdp) -> Bounds {
+        let lines = self.lines(r);
+        if lines.is_empty() {
+            return lift_gpu::NOTHING;
+        }
+        let turn = ((self.middle + 3) >> 2).clamp(lines.start, lines.end - 1);
+        let spans = [lines.start, (turn - 1).max(lines.start), turn, lines.end - 1]
+            .into_iter()
+            .filter_map(|y| self.span(r, y));
+        let (mut left, mut right) = (i64::MAX, 0);
+        for (x0, x1, _) in spans {
+            (left, right) = (left.min(x0), right.max(x1));
+        }
+        let narrow = |x: i64| x.clamp(0, u32::MAX as i64) as u32;
+        Bounds { left: narrow(left), right: narrow(right), top: lines.start as u32, bottom: lines.end as u32 }
+    }
+
     /// The pixels of line `y`, and where the major edge is.
     fn span(&self, r: &Rdp, y: i32) -> Option<(i64, i64, i64)> {
         let sub = y * 4;
@@ -455,10 +474,11 @@ impl Rdp {
         }
     }
 
-    fn load_palette(&mut self, tile: usize, [left, _, right, _]: [u32; 4], ram: &mut [u8]) {
+    fn load_palette(&mut self, tile: usize, [left, top, right, _]: [u32; 4], ram: &mut [u8]) {
         let t = self.tiles[tile];
         let count = ((right >> 2).saturating_sub(left >> 2) + 1).min(256);
-        let source = self.texture.address + (left >> 2) * 2;
+        // The first colour can lie rows further on, in an image of any width.
+        let source = self.texture.address + ((top >> 2) * self.texture.width + (left >> 2)) * 2;
         self.loading(source, source + 2 * count, ram);
         for n in 0..count {
             // Each colour fills 8 bytes, one copy for each of four texels.
@@ -916,6 +936,7 @@ mod tests {
     fn same(commands: &[&[u64]], ram: &[u8]) -> usize {
         let mut hardware = Rdp::default();
         if let Err(e) = hardware.use_hardware() {
+            assert!(lift_gpu::Rasterizer::adapter().is_none(), "the shader does not load: {e}");
             eprintln!("skipped: {e}");
             return usize::MAX;
         }
@@ -992,7 +1013,10 @@ mod tests {
                     let left = random(r) & 1 << 23;
                     let edge = |r: &mut u64, from: u32| {
                         let x = (from << 16) + random(r) % (32 << 16);
-                        word(x, (random(r) % (1 << 16)).wrapping_sub(1 << 15))
+                        // Now and then so flat that following an edge needs more
+                        // than 32 bits to follow.
+                        let step = (random(r) % (1 << 16)).wrapping_sub(1 << 15);
+                        word(x, if random(r) % 8 == 0 { step << 8 } else { step })
                     };
                     // The major edge on its own side of the other two.
                     let (major, minor) = if left != 0 { (0, 32) } else { (32, 0) };

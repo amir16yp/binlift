@@ -151,6 +151,7 @@ fn ram_reset(g: &mut Gba, flags: u32) {
             region.fill(0);
         }
     }
+    g.ppu.changed = true;
     let mut clear = |bit: u32, from: u32, to: u32| {
         if flags >> bit & 1 != 0 {
             for a in (from..to).step_by(2) {

@@ -36,6 +36,8 @@ lift-mips.workspace = true
 lift-ps1.workspace = true
 ps1-machine.workspace = true
 lift-n64.workspace = true
+lift-ps2.workspace = true
+ps2-machine.workspace = true
 n64-machine.workspace = true
 lynx-runtime.workspace = true
 mos6502-machine.workspace = true
@@ -45,6 +47,7 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha1 = "0.10"
 
 [lints]
 workspace = true

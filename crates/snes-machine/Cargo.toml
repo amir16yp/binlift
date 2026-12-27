@@ -6,9 +6,11 @@ edition.workspace = true
 
 [dependencies]
 lift-core.workspace = true
+lift-arm.workspace = true
 lift-65816.workspace = true
 lift-snes.workspace = true
 lift-runtime.workspace = true
+lift-gpu.workspace = true
 
 [lints]
 workspace = true

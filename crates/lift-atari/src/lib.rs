@@ -5,6 +5,7 @@
 //! concludes is stored in the image as a [`HEADER`] segment for the runtime.
 
 pub mod a2600;
+pub mod harmony;
 pub mod a5200;
 pub mod a7800;
 
@@ -48,6 +49,10 @@ macro_rules! untimed_platform {
         pub struct $name;
         impl lift_core::Platform for $name {
             /// The 6502 backend counts cycles itself.
+            fn exact_interrupts(&self) -> bool {
+                true
+            }
+
             fn cycles(&self, _: lift_core::CodeAddr, _: u32) -> u32 {
                 0
             }

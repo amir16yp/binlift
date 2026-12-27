@@ -3,6 +3,10 @@
 //! Not modelled: the write queue and its slots, interlaced modes and the
 //! Master System mode.
 
+mod hardware;
+
+use hardware::Hardware;
+
 pub const WIDTH: usize = 320;
 
 /// Master clocks per line.
@@ -41,6 +45,10 @@ pub struct Vdp {
     pub frame_ready: bool,
     pub pixels: Vec<u32>,
     pub height: usize,
+    /// Video memory was written since a line was recorded for the card.
+    changed: bool,
+    /// The graphics card, if it draws.
+    hardware: Option<Box<Hardware>>,
 }
 
 /// The eight levels of a colour, as the output stage makes them.
@@ -83,6 +91,21 @@ impl Vdp {
             frame_ready: false,
             pixels: vec![0; WIDTH * height],
             height,
+            changed: true,
+            hardware: None,
+        }
+    }
+
+    /// Draw with the graphics card from now on. Returns its name.
+    pub fn use_hardware(&mut self) -> Result<&'static str, String> {
+        self.hardware = Some(Box::new(Hardware::new()?));
+        Ok(lift_gpu::Rasterizer::adapter().unwrap_or("the graphics card"))
+    }
+
+    /// Complete the lines of `pixels` that the graphics card has yet to draw.
+    pub fn complete(&mut self) {
+        if let Some(h) = &mut self.hardware {
+            h.draw(&mut self.pixels);
         }
     }
 
@@ -191,6 +214,8 @@ impl Vdp {
     /// A write to the control port. Returns a transfer that needs the CPU's
     /// memory.
     pub fn control(&mut self, v: u16) -> Option<Dma> {
+        // It may start a copy within video memory.
+        self.changed |= self.half;
         if !self.half {
             if v & 0xc000 == 0x8000 {
                 let n = (v >> 8 & 0x1f) as usize;
@@ -274,6 +299,7 @@ impl Vdp {
     }
 
     pub fn write_data(&mut self, v: u16) {
+        self.changed = true;
         self.half = false;
         self.put(v);
         if std::mem::take(&mut self.fill) {
@@ -349,7 +375,8 @@ impl Vdp {
         };
         let scroll = self.word(table + entry * 4 + which * 2) as usize & 0x3ff;
         for (x, pixel) in out.iter_mut().enumerate().take(width) {
-            let vscroll = if self.regs[11] & 4 != 0 { self.vsram[(x / 16 * 2 + which).min(39)] } else { self.vsram[which] };
+            let vscroll =
+                if self.regs[11] & 4 != 0 { self.vsram[(x / 16 * 2 + which).min(39)] } else { self.vsram[which] };
             let px = (x + across * 8 * 4 - scroll) % (across * 8);
             let py = (line + vscroll as usize) % (down * 8);
             let at = base + ((py / 8) * across + px / 8) * 2;
@@ -450,6 +477,16 @@ impl Vdp {
         let width = if self.h40() { 320 } else { 256 };
         let background = self.regs[7] & 63;
         let shown = self.regs[1] & 0x40 != 0 && line < self.visible() as usize;
+        if let Some(mut h) = self.hardware.take() {
+            h.line(self, line, shown);
+            self.changed = false;
+            self.hardware = Some(h);
+            // The program can read what the sprites did.
+            if shown {
+                self.sprites(line, width, &mut [Pixel::default(); WIDTH]);
+            }
+            return;
+        }
         let mut row = [0; WIDTH];
         if shown {
             let mut a = [Pixel::default(); WIDTH];

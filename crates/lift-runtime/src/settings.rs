@@ -182,8 +182,7 @@ impl Bindings {
             let names = |b: &Binding| b.pad.iter().map(|p| p.name()).collect::<Vec<_>>();
             at.insert("pad".into(), own().map(|b| (b.action.name(), json!(names(b)))).collect());
         }
-        let text = format!("{:#}\n", Value::Object(document));
-        std::fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))
+        write(path, document)
     }
 
     /// Bind a key to one action only, taking it away from any other.
@@ -202,6 +201,32 @@ impl Bindings {
         }
         self.0[row].pad.push(input);
     }
+}
+
+/// Whether the performance display is on. It is one setting for all platforms.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub fn load_hud(path: &Path) -> Result<bool, String> {
+    match read(path)?.get("hud") {
+        None => Ok(false),
+        Some(v) => v.as_bool().ok_or_else(|| format!("{}: \"hud\" must be true or false", path.display())),
+    }
+}
+
+/// Write it and keep the rest of the file.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub fn save_hud(path: &Path, on: bool) -> Result<(), String> {
+    let mut document = read(path)?;
+    // Do not add to a file what goes without saying.
+    if on || document.contains_key("hud") {
+        document.insert("hud".into(), on.into());
+        write(path, document)?;
+    }
+    Ok(())
+}
+
+fn write(path: &Path, document: Map<String, Value>) -> Result<(), String> {
+    let text = format!("{:#}\n", Value::Object(document));
+    std::fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 /// Where in the file the settings of a player are.
@@ -348,6 +373,22 @@ pub(crate) mod tests {
         let v = Value::Object(read(&f.0).unwrap());
         assert_eq!((&v["other"], &v["platforms"]["pad"]["x"]), (&json!(1), &json!(2)));
         assert_eq!(v["platforms"]["nds"]["keys"]["A"][0], "K");
+    }
+
+    #[test]
+    fn the_performance_display() {
+        let f = File::new("hud", r#"{"other":1}"#);
+        assert_eq!(load_hud(&f.0), Ok(false));
+        save_hud(&f.0, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&f.0).unwrap(), r#"{"other":1}"#);
+        save_hud(&f.0, true).unwrap();
+        Bindings::defaults(&PAD).save(&f.0, &PAD).unwrap();
+        assert_eq!(load_hud(&f.0), Ok(true));
+        save_hud(&f.0, false).unwrap();
+        assert_eq!(load_hud(&f.0), Ok(false));
+        assert_eq!(read(&f.0).unwrap()["other"], 1);
+        let bad = File::new("hud-bad", r#"{"hud":"yes"}"#);
+        assert!(load_hud(&bad.0).unwrap_err().contains("true or false"));
     }
 
     #[test]

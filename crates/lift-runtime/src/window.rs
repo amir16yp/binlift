@@ -2,9 +2,10 @@
 
 use crate::gamepads::Gamepads;
 use crate::host::{Backend, Config, Frame, Inputs};
+use crate::hud::{Hud, Sample as Timing};
 use crate::menu::{Menu, Outcome};
 use crate::pad::PadInput;
-use crate::settings::{Action, Bindings, Controller};
+use crate::settings::{load_hud, save_hud, Action, Bindings, Controller};
 use crate::sound::{Sample, RATE};
 use crate::speaker::{Speaker, TARGET};
 use minifb::{Key, MouseButton, MouseMode, ScaleMode, WindowOptions};
@@ -56,6 +57,15 @@ pub struct Window {
     /// Seconds per frame, and when the next one is due.
     period: f64,
     due: Instant,
+    /// The performance display, if it is on.
+    hud: Option<Hud>,
+    /// When the guest was last let go on, and how long showing took.
+    resumed: Instant,
+    displayed: Duration,
+    /// Instructions the guest has interpreted, and how many of them earlier
+    /// frames account for.
+    interpreted: u64,
+    counted: u64,
 }
 
 impl Window {
@@ -78,6 +88,7 @@ impl Window {
         // Frame rates are not whole numbers, so do the timing here.
         window.set_target_fps(0);
         let keys = lookup(&bindings);
+        let hud = load_hud(&path)?.then(|| Hud::new(config.fps.max(1.0), Instant::now()));
         let speaker = if config.mute { None } else { Speaker::open().map_err(|e| eprintln!("{e}")).ok() };
         Ok(Window {
             window,
@@ -93,6 +104,11 @@ impl Window {
             speaker,
             period: 1.0 / config.fps.max(1.0),
             due: Instant::now(),
+            hud,
+            resumed: Instant::now(),
+            displayed: Duration::ZERO,
+            interpreted: 0,
+            counted: 0,
         })
     }
 
@@ -113,11 +129,7 @@ impl Window {
 
     /// Show a picture and handle window events. `false` if the window is gone.
     fn show(&mut self, f: Frame) -> bool {
-        if let Err(e) = self.window.update_with_buffer(f.pixels, f.width, f.height) {
-            eprintln!("display error: {e}");
-            return false;
-        }
-        self.window.is_open()
+        update(&mut self.window, f)
     }
 
     fn held(&self, player: usize, action: Action) -> bool {
@@ -131,7 +143,7 @@ impl Window {
     /// `false` if the window was closed instead.
     fn menu(&mut self) -> bool {
         let controller = self.controller;
-        let mut menu = Menu::new(&controller, self.bindings.clone());
+        let mut menu = Menu::new(&controller, self.bindings.clone(), self.hud.is_some());
         let mut before = self.window.get_keys();
         let mut pads_before = std::mem::take(&mut self.pads);
         let mut clicked = self.window.get_mouse_down(MouseButton::Left);
@@ -169,9 +181,13 @@ impl Window {
             match outcome {
                 Outcome::Stay => continue,
                 Outcome::Save => {
-                    if let Err(e) = menu.bindings.save(&self.path, &self.controller) {
+                    let saved = menu.bindings.save(&self.path, &self.controller);
+                    if let Err(e) = saved.and_then(|()| save_hud(&self.path, menu.hud)) {
                         menu.error = Some(e);
                         continue;
+                    }
+                    if menu.hud != self.hud.is_some() {
+                        self.hud = menu.hud.then(|| Hud::new(1.0 / self.period, Instant::now()));
                     }
                     self.bindings = menu.bindings;
                     self.keys = lookup(&self.bindings);
@@ -180,9 +196,22 @@ impl Window {
             }
             self.ignored = before;
             self.ignored_pads = pads_before;
+            // The time spent here says nothing about performance.
+            if let Some(hud) = &mut self.hud {
+                hud.restart(Instant::now());
+            }
             return true;
         }
     }
+}
+
+/// Put a picture in the window and handle its events. `false` if it is gone.
+fn update(window: &mut minifb::Window, f: Frame) -> bool {
+    if let Err(e) = window.update_with_buffer(f.pixels, f.width, f.height) {
+        eprintln!("display error: {e}");
+        return false;
+    }
+    window.is_open()
 }
 
 fn lookup(bindings: &Bindings) -> Vec<(Key, usize, Action)> {
@@ -207,8 +236,21 @@ fn unscale((x, y): (f32, f32), window: (usize, usize), picture: (usize, usize)) 
 
 impl Backend for Window {
     fn present(&mut self, f: Frame) -> Option<Inputs> {
+        let emulation = self.resumed.elapsed();
+        let interpreted = self.interpreted - self.counted;
+        self.counted = self.interpreted;
         self.wait();
-        if !self.show(f) {
+        let start = Instant::now();
+        let open = match &mut self.hud {
+            Some(hud) => {
+                let sound = self.speaker.as_ref().map(|s| Duration::from_secs_f64(s.queued() as f64 / RATE as f64));
+                hud.add(start, Timing { emulation, display: self.displayed, sound, interpreted });
+                update(&mut self.window, hud.draw(f))
+            }
+            None => update(&mut self.window, f),
+        };
+        self.displayed = start.elapsed();
+        if !open {
             return None;
         }
         let window = &self.window;
@@ -231,7 +273,12 @@ impl Backend for Window {
                 }
             }
         }
+        self.resumed = Instant::now();
         Some(inputs)
+    }
+
+    fn interpreted(&mut self, total: u64) {
+        self.interpreted = total;
     }
 
     fn play(&mut self, samples: &[Sample]) {

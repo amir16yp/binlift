@@ -539,3 +539,13 @@ fn master_system_banks_interrupts_sprites_and_sound() {
     assert_eq!(p.runs(104, 0xff0000), [(120, 8)], "the sprite");
     assert!(matches!(g.listen(), [440..=441, 440..=441]), "{:?}", g.listen());
 }
+#[test]
+fn nes_interrupts_between_the_same_instructions() {
+    let mut prg = guest!("nes_timing.s");
+    prg.resize(0x4000, 0xff);
+    // The vectors are at the end of the bank.
+    let g = Guest::new("nes_timing", "NES ROM", nes(0, &[prg]));
+    for frames in 10..14 {
+        g.play(frames, &[]);
+    }
+}

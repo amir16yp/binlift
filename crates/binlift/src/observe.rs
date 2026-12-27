@@ -12,7 +12,7 @@
 //! that change from memory. Instructions whose opcode changes are left out, and
 //! the runtime interprets them.
 
-use crate::registry;
+use crate::{progress, registry};
 use anyhow::{anyhow, Context, Result};
 use lift_analysis::{discover, Options};
 use lift_core::*;
@@ -344,6 +344,10 @@ fn volatile(copies: &[Copy]) -> Vec<Range<u64>> {
     program::merge(all.map(|a| a..a + 1).collect())
 }
 
+fn trial_run(options: &Options) {
+    progress::step(format_args!("running the program for {} frames to find code", options.observe));
+}
+
 /// A Mega Drive program is all in its ROM. Running it shows where computed
 /// jumps and calls lead.
 fn add_mega_drive_code(
@@ -351,13 +355,17 @@ fn add_mega_drive_code(
     arch: &dyn Architecture,
     platform: &dyn Platform,
     options: &Options,
+    ram: &mut Ram,
 ) -> Result<Vec<CodeAddr>> {
     if options.observe == 0 {
         return Ok(vec![]);
     }
+    trial_run(options);
     let data = image.segments.iter().map(|s| (s.addr, &*s.bytes.clone().leak())).collect();
     let program = abi::Program { entry: image.entry.addr, functions: &[], data };
-    let mut arrivals = megadrive_machine::observe(program, options.observe).map_err(|e| anyhow!(e))?;
+    let seen = megadrive_machine::observe(program, options.observe).map_err(|e| anyhow!(e))?;
+    ram.banks = seen.switched;
+    let mut arrivals = seen.arrivals;
     // Code that was copied to RAM is left to the interpreter.
     arrivals.retain(|a| image.is_executable(a.addr));
     Ok(entries_for(image, arch, platform, options, &arrivals))
@@ -371,9 +379,10 @@ fn entries_for(
     options: &Options,
     arrivals: &[CodeAddr],
 ) -> Vec<CodeAddr> {
-    let mut options = options.clone();
+    let mut options = Options { sweep: false, ..options.clone() };
     let mut entries = BTreeSet::new();
-    for _ in 0..MAX_ROUNDS {
+    for round in 1..=MAX_ROUNDS {
+        progress::step(format_args!("analysing what was seen, round {round}"));
         let p = discover(arch, platform, image, &options);
         let leaders: HashSet<CodeAddr> = p.functions.values().flat_map(|f| f.blocks.keys().copied()).collect();
         let before = entries.len();
@@ -394,13 +403,19 @@ fn add_snes_code(
     arch: &dyn Architecture,
     platform: &dyn Platform,
     options: &Options,
+    ram: &mut Ram,
 ) -> Result<Vec<CodeAddr>> {
     if options.observe == 0 {
         return Ok(vec![]);
     }
+    trial_run(options);
     let data = image.segments.iter().map(|s| (s.addr, &*s.bytes.clone().leak())).collect();
     let program = abi::Program { entry: image.entry.addr, functions: &[], data };
-    let mut arrivals = snes_machine::observe(program, options.observe).map_err(|e| anyhow!(e))?;
+    let seen = snes_machine::observe(program, options.observe).map_err(|e| anyhow!(e))?;
+    let in_ram = |a: &CodeAddr| matches!(a.addr >> 16, 0x7e | 0x7f) || a.addr & 0x40_0000 == 0 && a.addr & 0xffff < 0x2000;
+    let (other, mut arrivals): (Vec<_>, Vec<_>) = seen.arrivals.into_iter().partition(in_ram);
+    ram.copies = seen.ram;
+    ram.arrivals = other;
     arrivals.retain(|a| lift_snes::add_mirror(image, a.addr));
     Ok(entries_for(image, arch, platform, options, &arrivals))
 }
@@ -441,6 +456,7 @@ fn add_6502_code(
     if options.observe == 0 {
         return Ok(vec![]);
     }
+    trial_run(options);
     let data = image.segments.iter().map(|s| (s.addr, &*s.bytes.clone().leak())).collect();
     let program = abi::Program { entry: image.entry.addr, functions: &[], data };
     let console = registry::console(&program.data).context("no runtime for this platform")?;
@@ -468,18 +484,77 @@ fn add_cartridge_code(
     if options.observe == 0 {
         return Ok(vec![]);
     }
+    trial_run(options);
     let data = image.segments.iter().map(|s| (s.addr, &*s.bytes.clone().leak())).collect();
-    // The GBA has two instruction sets, told apart by the lowest bit.
-    let sets = (image.platform == PlatformId::Gba) as u64;
-    let program = abi::Program { entry: image.entry.addr | image.entry.mode as u64, functions: &[], data };
+    let program = abi::Program { entry: image.entry.addr, functions: &[], data };
     let arrivals = observe(program, options.observe).map_err(|e| anyhow!(e))?;
     // Code in RAM is left to the interpreter.
     let arrivals: Vec<CodeAddr> = arrivals
         .into_iter()
-        .map(|a| CodeAddr::new(a & !sets, (a & sets) as u8))
+        .map(|a| CodeAddr::new(a, 0))
         .filter(|a| image.is_executable(a.addr))
         .collect();
     Ok(entries_for(image, arch, platform, options, &arrivals))
+}
+
+/// A Game Boy program is all in its cartridge, but puts routines in RAM.
+fn add_game_boy_code(
+    image: &Image,
+    arch: &dyn Architecture,
+    platform: &dyn Platform,
+    options: &Options,
+    ram: &mut Ram,
+) -> Result<Vec<CodeAddr>> {
+    if options.observe == 0 {
+        return Ok(vec![]);
+    }
+    trial_run(options);
+    let data = image.segments.iter().map(|s| (s.addr, &*s.bytes.clone().leak())).collect();
+    let program = abi::Program { entry: image.entry.addr, functions: &[], data };
+    let (arrivals, stays) = gb_runtime::observe(program, options.observe).map_err(|e| anyhow!(e))?;
+    let (other, rom): (Vec<CodeAddr>, Vec<CodeAddr>) =
+        arrivals.into_iter().map(|a| CodeAddr::new(a, 0)).partition(|a| a.addr & 0xffff >= 0x8000);
+    ram.copies = stays;
+    ram.arrivals = other;
+    let rom: Vec<CodeAddr> = rom.into_iter().filter(|a| image.is_executable(a.addr)).collect();
+    Ok(entries_for(image, arch, platform, options, &rom))
+}
+
+/// What a trial run saw of code in RAM, for [`crate::overlays`] to find.
+#[derive(Default)]
+pub struct Ram {
+    pub copies: Vec<gba_runtime::RamCode>,
+    pub arrivals: Vec<CodeAddr>,
+    /// The same in switched banks of the Mega Drive: the place, the bank in
+    /// it, and where.
+    pub banks: Vec<(usize, usize, Vec<CodeAddr>)>,
+}
+
+/// A Game Boy Advance program is all in its ROM, but copies some of it to RAM
+/// and runs it there.
+fn add_gba_code(
+    image: &Image,
+    arch: &dyn Architecture,
+    platform: &dyn Platform,
+    options: &Options,
+    ram: &mut Ram,
+) -> Result<Vec<CodeAddr>> {
+    if options.observe == 0 {
+        return Ok(vec![]);
+    }
+    trial_run(options);
+    let data = image.segments.iter().map(|s| (s.addr, &*s.bytes.clone().leak())).collect();
+    // The two instruction sets are told apart by the lowest bit.
+    let program = abi::Program { entry: image.entry.addr | image.entry.mode as u64, functions: &[], data };
+    let seen = gba_runtime::Gba::observe(program, options.observe).map_err(|e| anyhow!(e))?;
+    let (rom, other): (Vec<CodeAddr>, Vec<CodeAddr>) = seen
+        .arrivals
+        .into_iter()
+        .map(|a| CodeAddr::new(a & !1, (a & 1) as u8))
+        .partition(|a| image.is_executable(a.addr));
+    ram.copies = seen.ram;
+    ram.arrivals = other;
+    Ok(entries_for(image, arch, platform, options, &rom))
 }
 
 /// Run the program and add the code it loads to the image. Returns where that
@@ -489,17 +564,20 @@ pub fn add_code(
     arch: &dyn Architecture,
     platform: &dyn Platform,
     options: &Options,
+    ram: &mut Ram,
 ) -> Result<Vec<CodeAddr>> {
+    if image.platform == PlatformId::Gba {
+        return add_gba_code(image, arch, platform, options, ram);
+    }
     if image.platform == PlatformId::MegaDrive {
-        return add_mega_drive_code(image, arch, platform, options);
+        return add_mega_drive_code(image, arch, platform, options, ram);
     }
     if image.platform == PlatformId::Snes {
-        return add_snes_code(image, arch, platform, options);
+        return add_snes_code(image, arch, platform, options, ram);
     }
     use PlatformId::{Atari2600, Atari5200, Atari7800, Nes, PcEngine};
     match image.platform {
-        PlatformId::Gba => return add_cartridge_code(image, arch, platform, options, gba_runtime::Gba::observe),
-        PlatformId::GameBoy => return add_cartridge_code(image, arch, platform, options, gb_runtime::observe),
+        PlatformId::GameBoy => return add_game_boy_code(image, arch, platform, options, ram),
         PlatformId::MasterSystem => return add_cartridge_code(image, arch, platform, options, sms_runtime::observe),
         _ => {}
     }
@@ -508,6 +586,7 @@ pub fn add_code(
         return add_6502_code(image, arch, platform, options);
     }
     let Some(layout) = layout.filter(|_| options.observe > 0) else { return Ok(vec![]) };
+    trial_run(options);
     let Watch { mut copies, last, .. } = watch(image, layout, options)?;
     if copies.is_empty() {
         return Ok(vec![]);
@@ -548,7 +627,7 @@ pub fn add_code(
     }
     let by_image: HashMap<u64, usize> = copies.iter().enumerate().map(|(n, c)| (c.image as u64, n)).collect();
 
-    let mut options = options.clone();
+    let mut options = Options { sweep: false, ..options.clone() };
     let mut entries = BTreeSet::new();
     let mut ends = vec![];
     // Operand bytes that lifted code reads when it runs.
@@ -564,7 +643,8 @@ pub fn add_code(
             c.targets.iter().filter_map(place)
         })
         .collect();
-    for _ in 0..MAX_ROUNDS {
+    for round in 1..=MAX_ROUNDS {
+        progress::step(format_args!("analysing loaded code, round {round}"));
         image.volatile = volatile(&copies);
         let p = discover(arch, platform, image, &options);
         let blocks = || p.functions.values().flat_map(|f| f.blocks.values());

@@ -1,0 +1,13 @@
+[package]
+name = "lift-ps2"
+description = "PlayStation 2 programs and discs for the lifter"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lift-core.workspace = true
+lift-formats.workspace = true
+lift-ps1.workspace = true
+
+[lints]
+workspace = true

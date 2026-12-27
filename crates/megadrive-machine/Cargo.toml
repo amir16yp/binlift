@@ -10,6 +10,7 @@ lift-m68k.workspace = true
 lift-z80.workspace = true
 lift-megadrive.workspace = true
 lift-runtime.workspace = true
+lift-gpu.workspace = true
 sms-runtime.workspace = true
 
 [lints]

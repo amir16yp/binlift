@@ -6,6 +6,7 @@ edition.workspace = true
 
 [dependencies]
 lift-core.workspace = true
+lift-mips.workspace = true
 
 [lints]
 workspace = true

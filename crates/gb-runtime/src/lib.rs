@@ -8,6 +8,7 @@
 //! restrictions on reaching video memory while it is drawn.
 
 mod apu;
+mod boards;
 mod bus;
 mod cart;
 mod ppu;
@@ -15,10 +16,10 @@ mod ppu;
 use bus::Bus;
 use cart::{Cart, CLOCK};
 use lift_core::eval::{Evaluator, Host as Guest, Next};
-use lift_core::{Flow, Architecture, CodeAddr, CodeSource, Lifted, RegId, Ty};
+use lift_core::{Architecture, CodeAddr, CodeSource, Flow, Lifted, RegId, Ty};
 use lift_runtime::abi::Program;
 use lift_runtime::sound::Sample;
-use lift_runtime::{Arrivals, Explorer, Button, Config, Controller, Frame, Host};
+use lift_runtime::{Arrivals, Button, Config, Controller, Explorer, Frame, Host, RamCode, Stays};
 use lift_sm83::{State, HALT, JAM, SM83, STOP, SYNC};
 use ppu::{HEIGHT, LINE, LINES, WIDTH};
 use std::collections::HashMap;
@@ -75,6 +76,10 @@ pub struct Machine {
     pub missed: HashMap<u32, u64>,
     /// Filled in during a trial run.
     watch: Option<Arrivals>,
+    /// What a trial run executed in RAM.
+    stays: Stays,
+    /// Lifted copies of code that runs in RAM: number, address and bytes.
+    ram_code: Vec<(u64, u32, &'static [u8])>,
 }
 
 struct Live<'a>(&'a Bus);
@@ -113,7 +118,7 @@ impl Guest for Machine {
 
 impl Machine {
     pub fn new(program: Program, host: Host) -> Result<Box<Machine>, String> {
-        let saved = host.config.save.as_ref().and_then(|p| std::fs::read(p).ok());
+        let saved = host.config.save.as_ref().and_then(|p| lift_runtime::system::read_file(p));
         let with = &host.config.with;
         if let Some(name) = with.iter().find(|w| EXTRAS.iter().all(|e| e.0 != **w)) {
             let known: String = EXTRAS.iter().map(|(n, what)| format!("\n  {n:<16} {what}")).collect();
@@ -144,7 +149,22 @@ impl Machine {
             interpreted: 0,
             missed: HashMap::new(),
             watch: None,
+            stays: Stays::default(),
+            ram_code: vec![],
         });
+        for &(addr, bytes) in &m.program.data {
+            if addr >= lift_core::image::RAM_CODE {
+                m.ram_code.push(((addr >> 32) & 0xffff, addr as u32, bytes));
+            }
+        }
+        // The processor is the faster one for a picture this small.
+        if m.host.config.hardware && !m.host.config.software {
+            match m.bus.ppu.use_hardware() {
+                Ok(name) if m.host.config.verbose => lift_runtime::report!("drawing on {name}"),
+                Ok(_) => {}
+                Err(e) => lift_runtime::report!("drawing without the graphics card: {e}"),
+            }
+        }
         m.reschedule();
         Ok(m)
     }
@@ -199,7 +219,9 @@ impl Machine {
         self.bus.sync(now);
         self.deadline = self.deadline.wrapping_add(std::mem::take(&mut self.bus.stall) as u64);
         if std::mem::take(&mut self.bus.ppu.frame_done) {
+            self.bus.ppu.complete();
             let frame = Frame { width: WIDTH, height: HEIGHT, pixels: &self.bus.ppu.pixels };
+            self.host.interpreted(self.interpreted);
             match self.host.present(frame) {
                 Some(inputs) => self.bus.set_input(inputs[0]),
                 None => self.stop = true,
@@ -207,6 +229,9 @@ impl Machine {
             self.sound.clear();
             self.bus.apu.take_sound(now, &mut self.sound);
             self.host.play(&self.sound);
+            if lift_runtime::system::autosave_due(self.host.frame) {
+                self.write_save();
+            }
         }
     }
 
@@ -277,20 +302,25 @@ impl Machine {
         }
     }
 
-    pub fn run(&mut self) {
-        self.run_until(None);
+    /// Write what the console keeps without power, if the program changed it.
+    fn write_save(&mut self) {
         let now = self.now();
         if let (Some(path), Some(data)) = (&self.host.config.save, self.bus.cart.save_data(now)) {
-            if let Err(e) = std::fs::write(path, data) {
-                eprintln!("cannot write {}: {e}", path.display());
+            if let Err(e) = lift_runtime::system::write_file(path, data) {
+                lift_runtime::report!("cannot write {}: {e}", path.display());
             }
         }
+    }
+
+    pub fn run(&mut self) {
+        self.run_until(None);
+        self.write_save();
         if self.host.config.verbose {
-            eprintln!("{} frames, {} instructions interpreted", self.host.frame, self.interpreted);
+            lift_runtime::report!("{} frames, {} instructions interpreted", self.host.frame, self.interpreted);
             let mut missed: Vec<_> = self.missed.iter().collect();
             missed.sort_by_key(|(k, n)| (std::cmp::Reverse(**n), **k));
             for (entry, n) in missed.iter().take(20) {
-                eprintln!("  {n:>10} from {entry:#08x}");
+                lift_runtime::report!("  {n:>10} from {entry:#08x}");
             }
         }
     }
@@ -317,7 +347,7 @@ impl Machine {
             if until == Some(pc) {
                 return;
             }
-            if let Some(f) = self.program.lookup(pc as u64) {
+            if let Some(f) = self.lookup(pc) {
                 // SAFETY: `f` was emitted for this ABI and gets a pointer
                 // valid for the whole machine, derived from `self`.
                 unsafe { f(self as *mut Machine as *mut c_void) };
@@ -327,6 +357,19 @@ impl Machine {
                 *self.missed.entry(*missed.get_or_insert(pc)).or_default() += 1;
             }
         }
+    }
+
+    /// The lifted function starting at or continuing from `pc`.
+    fn lookup(&self, pc: u32) -> Option<lift_runtime::abi::LiftedFn> {
+        if pc & 0xffff < 0x8000 {
+            return self.program.lookup(pc as u64);
+        }
+        // Only a copy of what is in memory now will do.
+        self.ram_code.iter().find_map(|&(number, ram, bytes)| {
+            let inside = (pc.wrapping_sub(ram) as usize) < bytes.len();
+            let same = || (0..).zip(bytes).all(|(n, &b)| self.bus.peek((ram as u16).wrapping_add(n)) == Some(b));
+            (inside && same()).then(|| self.program.lookup(number << 32 | pc as u64))?
+        })
     }
 
     fn interpret_one(&mut self) {
@@ -356,6 +399,8 @@ impl Machine {
             }
         };
         if let Some(w) = &mut self.watch {
+            let in_ram = at & 0xffff >= 0x8000;
+            self.stays.runs(at, in_ram.then(|| &bytes[..insn.size as usize]));
             let next = (insn.flow == Flow::Next).then(|| (at + insn.size) as u64);
             w.visit(at as u64, next, bytes[0] == 0xd9);
         }
@@ -383,9 +428,9 @@ impl Machine {
     }
 
     fn crash(&mut self, what: &str) {
-        eprintln!("guest stopped: {what}");
+        lift_runtime::report!("guest stopped: {what}");
         let c = &self.cpu;
-        eprintln!(
+        lift_runtime::report!(
             "  af {:02x}{:02x} bc {:02x}{:02x} de {:02x}{:02x} hl {:02x}{:02x} sp {:04x}",
             c.a,
             c.f(),
@@ -404,13 +449,14 @@ impl Machine {
 
 /// Interpret a program for some pictures and report where it went other than
 /// straight on.
-pub fn observe(program: Program, frames: u64) -> Result<Vec<u64>, String> {
-    let config = Config { frames: Some(frames), headless: true, mute: true, ..Config::default() };
+pub fn observe(program: Program, frames: u64) -> Result<(Vec<u64>, Vec<RamCode>), String> {
+    let config = Config { frames: Some(frames), headless: true, mute: true, software: true, ..Config::default() };
     let host = Host::with_backend(config, Box::new(Explorer::default()));
     let mut m = Machine::new(program, host)?;
     m.watch = Some(Arrivals::default());
     m.run();
-    Ok(m.watch.take().map(|w| w.at.into_iter().collect()).unwrap_or_default())
+    let at = m.watch.take().map(|w| w.at.into_iter().collect()).unwrap_or_default();
+    Ok((at, std::mem::take(&mut m.stays).finish()))
 }
 
 /// Run a program, lifted or not, until the host stops it.

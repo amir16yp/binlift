@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Context as _, Result};
-use binlift::build::build;
-use binlift::{disc, interpret, lift, lift_with, output, rebuild, registry, select_transforms};
+use binlift::build::{build, build_web};
+use binlift::{disc, interpret, lift, lift_with, output, rebuild, registry, select_transforms, symbols};
 use clap::{Args, Parser, Subcommand};
 use lift_analysis::transform::Context;
 use lift_analysis::{identify, Options, TRANSFORMS};
@@ -74,9 +74,17 @@ struct LiftArgs {
     /// lift is then the ROM of the System Card
     #[arg(long, value_name = "FILE")]
     disc: Option<PathBuf>,
+    /// Also make the program buildable for browsers, as WebAssembly (2D
+    /// consoles). `build` then builds that, into a folder
+    #[arg(long)]
+    web: bool,
     /// Runtime library to use instead of the bundled one
     #[arg(long)]
     runtime: Option<PathBuf>,
+    /// Names of functions and variables: a directory of databases, or one of
+    /// them [default: `symbols` here or beside binlift]
+    #[arg(long, value_name = "PATH")]
+    symbols: Option<PathBuf>,
 }
 
 fn parse_hex(s: &str) -> Result<u64, std::num::ParseIntError> {
@@ -91,21 +99,45 @@ fn read(path: &Path) -> Result<Vec<u8>> {
         anyhow::ensure!(!pc_engine, "this disc needs the System Card: give its ROM instead, and add --disc {path}");
     }
     let path = &lift_ps1::disc::image_path(path);
-    std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))
+    let mut bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+    add_firmware(path, &mut bytes);
+    Ok(bytes)
+}
+
+/// A SNES chip with its program inside needs that program: take it from a file
+/// beside the ROM, as if it had been appended.
+fn add_firmware(path: &Path, bytes: &mut Vec<u8>) {
+    let snes = path.extension().is_some_and(|e| ["sfc", "smc", "swc", "fig"].iter().any(|x| e.eq_ignore_ascii_case(x)));
+    let Some((name, size)) = lift_snes::missing_firmware(bytes).filter(|_| snes) else { return };
+    for extension in ["rom", "bin"] {
+        if let Ok(firmware) = std::fs::read(path.with_file_name(format!("{name}.{extension}"))) {
+            if firmware.len() == size {
+                return bytes.extend(firmware);
+            }
+        }
+    }
 }
 
 /// `name` is what the program to build is called, unless the file names itself.
 fn run_lift(file: &Path, dir: &Path, name: &Path, args: &LiftArgs) -> Result<()> {
     let bytes = read(file)?;
-    let arch = registry::architecture(registry::load(&bytes)?.isa);
-    let entries = arch.map_or(vec![], |arch| args.entries.iter().map(|&e| arch.code_pointer(e)).collect());
+    let image = registry::load(&bytes)?;
+    let arch = registry::architecture(image.isa);
+    let database = symbols::find(&bytes, image.platform, args.symbols.as_deref())?;
+    let mut entries: Vec<_> = arch.map_or(vec![], |arch| args.entries.iter().map(|&e| arch.code_pointer(e)).collect());
+    entries.extend(database.iter().flat_map(|d| d.entries()));
     let options =
-        Options { entries, pointers: vec![], scan_pointers: !args.no_pointer_scan, observe: args.observe, disc: args.disc.clone() };
+        Options { entries, pointers: vec![], scan_pointers: !args.no_pointer_scan, observe: args.observe, disc: args.disc.clone(), ..Default::default() };
     let mut l = lift_with(&bytes, &options, &select_transforms(&args.undo)?, args.pdb.as_deref())?;
     if l.image.title.is_empty() {
         l.image.title = name.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     }
+    let named = database.as_ref().map(|d| d.apply(&mut l));
     let m = output::write(&l, dir, args.runtime.as_deref())?;
+    if args.web {
+        let name = m.runtime.as_deref().context("this program has no runtime, so it cannot be built for the web")?;
+        binlift::build::install_web(dir, name, &output::program_name(&m.title))?;
+    }
     if l.image.format == "PE" {
         rebuild::install(dir, &l, &bytes, &output::program_name(&m.title), args.runtime.as_deref())?;
     }
@@ -132,6 +164,12 @@ fn run_lift(file: &Path, dir: &Path, name: &Path, args: &LiftArgs) -> Result<()>
         m.pieces.iter().filter(|p| p.kind == "data").count(),
         l.assets.len() - decoded
     );
+    if let (Some(d), Some(n)) = (&database, &named) {
+        println!("  symbols: {} functions named, {} instructions commented", n.functions, n.comments);
+        for s in &d.sources {
+            println!("    {}: {} ({})", s.id, s.url, s.license);
+        }
+    }
     for (name, sites) in &l.applied {
         println!("  {name}: {sites} sites");
     }
@@ -168,6 +206,7 @@ fn run_detect(file: &Path) -> Result<()> {
     let image = registry::load(&bytes)?;
     println!("instructions {}", image.isa);
     println!("platform     {:?}", image.platform);
+    println!("sha1         {}", symbols::sha1(&bytes, image.platform));
     let guesses = identify(&image);
     if guesses.is_empty() {
         println!("toolchain    unknown");
@@ -186,6 +225,7 @@ fn run_detect(file: &Path) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    binlift::progress::enable();
     match Cli::parse().command {
         Command::Detect { file } => run_detect(&file),
         Command::Lift { file, output, lift } => {
@@ -199,6 +239,7 @@ fn main() -> Result<()> {
             let stem = input.file_stem().context("input has no file name")?;
             let output = match output {
                 Some(output) => output,
+                None if lift.web => PathBuf::from(format!("{}-web", stem.to_string_lossy())),
                 None => {
                     let name = PathBuf::from(stem).with_extension(std::env::consts::EXE_EXTENSION);
                     // A game on a disc finds the image beside it, so that is
@@ -223,7 +264,6 @@ fn main() -> Result<()> {
                 let dir = output.with_extension("lifted");
                 run_disc(&input, &dir, &output)?;
                 build(&dir, &output, &opt_level)?;
-                println!("built {}", output.display());
                 return Ok(());
             }
             let dir = if input.is_dir() {
@@ -233,13 +273,18 @@ fn main() -> Result<()> {
                 run_lift(&input, &dir, &output, &lift)?;
                 dir
             };
-            build(&dir, &output, &opt_level)?;
-            println!("built {}", output.display());
-            Ok(())
+            if lift.web {
+                build_web(&dir, &output, &opt_level)
+            } else {
+                build(&dir, &output, &opt_level)
+            }
         }
         Command::Interp { file, options } => {
             let mut config = lift_runtime::Config::parse(options).map_err(|e| anyhow!(e))?;
             config.title = file.display().to_string();
+            if config.disc.is_none() && file.extension().is_some_and(|e| e.eq_ignore_ascii_case("iso")) {
+                config.disc = Some(file.clone());
+            }
             interpret(&read(&file)?, config)
         }
     }

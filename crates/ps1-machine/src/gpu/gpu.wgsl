@@ -128,6 +128,38 @@ fn triangle(x: i32, y: i32) {
     pixel(x, y, vec3<i32>(mixed[0], mixed[1], mixed[2]), vec2<i32>(mixed[3], mixed[4]));
 }
 
+// Division by a positive number, rounding down.
+fn floored(value: i32, by: i32) -> i32 {
+    var q = value / by;
+    if value % by < 0 {
+        q -= 1;
+    }
+    return q;
+}
+
+// A line has one pixel for each step along the longer of its directions.
+fn line(x: i32, y: i32) {
+    let a = vec2<i32>(signed(9u), signed(10u));
+    let delta = vec2<i32>(signed(16u), signed(17u)) - a;
+    let steps = max(abs(delta.x), abs(delta.y));
+    var n = (y - a.y) * sign(delta.y);
+    if abs(delta.x) >= abs(delta.y) {
+        n = (x - a.x) * sign(delta.x);
+    }
+    if n < 0 || n > steps {
+        return;
+    }
+    let by = max(steps, 1);
+    if a.x + floored(delta.x * n + steps / 2, by) != x || a.y + floored(delta.y * n + steps / 2, by) != y {
+        return;
+    }
+    var colour: vec3<i32>;
+    for (var k = 0u; k < 3u; k++) {
+        colour[k] = signed(11u + k) + floored((signed(18u + k) - signed(11u + k)) * n + steps / 2, by);
+    }
+    pixel(x, y, colour, vec2<i32>(0));
+}
+
 fn shade(record: u32, x: i32, y: i32) {
     primitive = record;
     if x < signed(5u) || x >= signed(6u) || y < signed(7u) || y >= signed(8u) {
@@ -135,6 +167,20 @@ fn shade(record: u32, x: i32, y: i32) {
     }
     if word(0u) == 0u {
         triangle(x, y);
+        return;
+    }
+    if word(0u) == 2u {
+        line(x, y);
+        return;
+    }
+    if word(0u) == 3u {
+        if !(flag(5u) && (color & 0x8000u) != 0u) {
+            var value = video(u32(x - signed(9u)), u32(y - signed(10u)));
+            if flag(4u) {
+                value |= 0x8000u;
+            }
+            color = value;
+        }
         return;
     }
     var across = x - signed(9u);

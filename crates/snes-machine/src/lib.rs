@@ -3,13 +3,20 @@
 //! delivering interrupts.
 //!
 //! Effects within a line are seen from the next line on, as pictures are drawn
-//! a line at a time. Coprocessors, light guns and mice are not provided.
+//! a line at a time. Of the coprocessors there are the Super FX, SA-1 and Cx4, and the DSP, ST010,
+//! ST011 and ST018 with their firmware; light guns and mice are not provided.
 
 mod apu;
 mod bus;
+mod cx4;
 mod dsp;
+mod gsu;
+mod necdsp;
 mod ppu;
+mod sa1;
+mod second;
 mod spc700;
+mod st018;
 
 pub use bus::Bus;
 use lift_65816::state::{State, MODE_E, MODE_RESET};
@@ -18,7 +25,7 @@ use lift_core::eval::{Evaluator, Host as Guest, Next};
 use lift_core::{Architecture, CodeAddr, CodeSource, Lifted, RegId, Ty};
 use lift_runtime::abi::Program;
 use lift_runtime::sound::Sample;
-use lift_runtime::{Button, Config, Controller, Explorer, Frame, Host};
+use lift_runtime::{Button, Config, Controller, Explorer, Frame, Host, Stays};
 use lift_snes::{Mapping, HEADER};
 pub use ppu::{HEIGHT, WIDTH};
 use std::collections::{BTreeSet, HashMap};
@@ -54,8 +61,18 @@ struct Cached {
 #[derive(Default)]
 struct Watch {
     arrivals: BTreeSet<u64>,
+
     expected: u64,
+    ram: Stays,
 }
+
+/// What a trial run saw.
+pub struct Observed {
+    /// Where execution went other than straight on, with the modes.
+    pub arrivals: Vec<CodeAddr>,
+    pub ram: Vec<lift_runtime::RamCode>,
+}
+
 
 /// `cpu` must stay first: lifted code gets a pointer to it, and the FFI layer
 /// turns that back into a pointer to the whole machine.
@@ -77,7 +94,14 @@ pub struct Machine {
     /// interpreted before it returned.
     pub missed: HashMap<u64, u64>,
     watch: Option<Watch>,
+    /// The guest PC that [`YIELD`] stands in for.
+    resume: u32,
+    /// Lifted copies of code that runs in work memory: number, address, bytes.
+    ram_code: Vec<(u64, u32, &'static [u8])>,
 }
+
+/// The guest PC while the SA-1 hands back: as [`STOPPED`], but it goes on.
+const YIELD: u32 = 0xffff_fff1;
 
 struct Live<'a>(&'a Bus);
 impl CodeSource for Live<'_> {
@@ -121,6 +145,11 @@ struct Cartridge {
     ram: usize,
     pal: bool,
     battery: bool,
+    superfx: bool,
+    sa1: bool,
+    cx4: bool,
+    dsp: Option<necdsp::Firmware>,
+    st018: Option<st018::Firmware>,
 }
 
 fn cartridge(data: &[(u64, &[u8])]) -> Result<Cartridge, String> {
@@ -130,10 +159,45 @@ fn cartridge(data: &[(u64, &[u8])]) -> Result<Cartridge, String> {
     let mapping = match header[0] {
         0 => Mapping::LoRom,
         1 => Mapping::HiRom,
-        _ => Mapping::ExHiRom,
+        2 => Mapping::ExHiRom,
+        3 => Mapping::Sa1,
+        _ => Mapping::ExLoRom,
     };
     let rom = lift_snes::rom_of(mapping, word(1), data.iter().copied());
-    Ok(Cartridge { rom, mapping, ram: word(8), pal: header[5] != 0, battery: matches!(header[7] & 15, 2 | 5 | 6) })
+    let superfx = lift_snes::is_superfx(header[7]);
+    let sa1 = mapping == Mapping::Sa1;
+    let firmware = data.iter().find(|d| d.0 == lift_snes::FIRMWARE);
+    let dsp = firmware.and_then(|d| necdsp::Firmware::parse(d.1));
+    let st018 = firmware.and_then(|d| st018::Firmware::parse(d.1));
+    let ram = match word(8) {
+        0 if sa1 => 0x4_0000,
+        // The larger chips keep their own memory alive.
+        _ if dsp.as_ref().is_some_and(|f| f.large) => 0x1000,
+        n => n,
+    };
+    let cx4 = lift_snes::is_cx4(header[7], header.get(12).copied().unwrap_or(0));
+    Ok(Cartridge { superfx, sa1, cx4, dsp, st018, rom, mapping, ram, pal: header[5] != 0, battery: matches!(header[7] & 15, 2 | 5 | 6 | 10) })
+}
+
+/// The console around a cartridge, with what is on its board.
+fn bus(cart: Cartridge) -> Bus {
+    let mut bus = Bus::new(cart.rom, cart.mapping, cart.ram, cart.pal);
+    if cart.superfx {
+        bus.add_superfx();
+    }
+    if cart.sa1 {
+        bus.sa1 = Some(Box::new(sa1::Sa1::new()));
+    }
+    if cart.cx4 {
+        bus.add_cx4();
+    }
+    if let Some(firmware) = cart.dsp {
+        bus.add_dsp(firmware);
+    }
+    if let Some(firmware) = cart.st018 {
+        bus.add_st018(firmware);
+    }
+    bus
 }
 
 impl Machine {
@@ -146,12 +210,20 @@ impl Machine {
         if !cart.battery {
             config.save = None;
         }
-        let mut bus = Bus::new(cart.rom, cart.mapping, cart.ram, cart.pal);
-        if let Some(saved) = config.save.as_ref().and_then(|p| std::fs::read(p).ok()) {
+        let mut bus = bus(cart);
+        if let Some(saved) = config.save.as_ref().and_then(|p| lift_runtime::system::read_file(p)) {
             let n = saved.len().min(bus.sram.len());
             bus.sram[..n].copy_from_slice(&saved[..n]);
+            bus.restore_chips();
         }
         let host = Host::open(config, CONTROLLER, WIDTH, HEIGHT)?;
+        if !host.config.software {
+            match bus.ppu.use_hardware() {
+                Ok(name) if host.config.verbose => lift_runtime::report!("drawing on {name}"),
+                Ok(_) => {}
+                Err(e) => lift_runtime::report!("drawing without the graphics card: {e}"),
+            }
+        }
         Ok(Self::with_host(program, bus, host))
     }
 
@@ -170,7 +242,14 @@ impl Machine {
             interpreted: 0,
             missed: HashMap::new(),
             watch: None,
+            resume: 0,
+            ram_code: vec![],
         });
+        for &(addr, bytes) in &m.program.data {
+            if addr >= lift_core::image::RAM_CODE {
+                m.ram_code.push(((addr >> 32) & 0xffff, addr as u32, bytes));
+            }
+        }
         m.reschedule();
         m
     }
@@ -183,15 +262,31 @@ impl Machine {
     fn reschedule(&mut self) {
         let now = self.now();
         // While an interrupt is pending, look at the mask before every block.
-        let event = if self.bus.irq || self.bus.nmi { now } else { self.bus.next_event().max(now) };
+        let event = if self.bus.irq_line() || self.bus.nmi { now } else { self.bus.next_event().max(now) };
         // The budget is exhausted when it is negative, not when it is zero.
         let cycles = (event - now) as i32 - 1;
         self.cpu.budget = cycles;
         self.deadline = now.wrapping_add(cycles as i64 as u64);
     }
 
+    /// The time of an access to `a`. Before a register is reached, the lines
+    /// that have passed have held the CPU up: how soon the main loop notices
+    /// them differs between lifted and interpreted code, and must not show.
+    fn time_of(&mut self, a: u32) -> u64 {
+        if a & 0x40_0000 == 0 && (0x2000..0x6000).contains(&(a & 0xffff)) {
+            let now = self.now();
+            self.bus.sync(now);
+            self.deadline = self.deadline.wrapping_add(self.bus.take_stall());
+        }
+        self.now()
+    }
+
     pub fn load(&mut self, a: u32) -> u8 {
-        let now = self.now();
+        if self.bus.sa1_side {
+            return self.sa1_load(a & 0xff_ffff);
+        }
+        self.sa1_meet(a);
+        let now = self.time_of(a);
         let v = self.bus.read(a & 0xff_ffff, now);
         // Only registers can change what happens next.
         if a & 0x40_0000 == 0 && (0x2000..0x6000).contains(&(a & 0xffff)) {
@@ -201,7 +296,11 @@ impl Machine {
     }
 
     pub fn store(&mut self, a: u32, v: u8) {
-        let now = self.now();
+        if self.bus.sa1_side {
+            return self.sa1_store(a & 0xff_ffff, v);
+        }
+        self.sa1_meet(a);
+        let now = self.time_of(a);
         self.bus.write(a & 0xff_ffff, v, now);
         if a & 0x40_0000 == 0 && (0x2000..0x6000).contains(&(a & 0xffff)) {
             self.deadline = self.deadline.wrapping_add(self.bus.take_stall());
@@ -214,7 +313,9 @@ impl Machine {
         let now = self.now();
         self.bus.sync(now);
         self.deadline = self.deadline.wrapping_add(self.bus.take_stall());
+        self.sa1_run(self.now());
         if std::mem::take(&mut self.bus.frame_ready) {
+            self.host.interpreted(self.interpreted + self.bus.superfx_counts().map_or(0, |c| c[1]));
             let frame = Frame { width: WIDTH, height: HEIGHT, pixels: self.bus.picture() };
             match self.host.present(frame) {
                 Some(inputs) => self.bus.set_input(&inputs),
@@ -224,6 +325,9 @@ impl Machine {
             self.sound.clear();
             self.bus.apu.take_sound(&mut self.sound);
             self.host.play(&self.sound);
+            if lift_runtime::system::autosave_due(self.host.frame) {
+                self.write_save();
+            }
         }
     }
 
@@ -258,7 +362,7 @@ impl Machine {
     fn poll_interrupts(&mut self) {
         if std::mem::take(&mut self.bus.nmi) {
             self.interrupt(0xffea, 0xfffa);
-        } else if self.bus.irq && self.cpu.i == 0 {
+        } else if self.bus.irq_line() && self.cpu.i == 0 {
             self.interrupt(0xffee, 0xfffe);
         }
     }
@@ -266,6 +370,9 @@ impl Machine {
     /// The budget ran out: let the hardware catch up and deliver interrupts.
     /// May change the PC, which makes lifted callers unwind.
     pub fn tick(&mut self) {
+        if self.bus.sa1_side {
+            return self.sa1_tick();
+        }
         self.catch_up();
         if self.stop {
             self.cpu.pc = STOPPED;
@@ -285,7 +392,10 @@ impl Machine {
 
     /// `WAI`: sleep until an interrupt is requested, masked or not.
     pub fn wait(&mut self) {
-        while !(self.bus.nmi || self.bus.irq || self.stop) {
+        if self.bus.sa1_side {
+            return self.sa1_wait();
+        }
+        while !(self.bus.nmi || self.bus.irq_line() || self.stop) {
             self.idle();
         }
         if self.stop {
@@ -298,25 +408,43 @@ impl Machine {
 
     /// `STP`: nothing but a reset wakes the CPU again. Pictures go on.
     pub fn halt(&mut self) {
+        if self.bus.sa1_side {
+            return self.sa1_halt();
+        }
         while !self.stop {
             self.idle();
         }
         self.cpu.pc = STOPPED;
     }
 
-    pub fn run(&mut self) {
-        self.run_until(None);
+    /// Write what the console keeps without power, if the program changed it.
+    fn write_save(&mut self) {
+        self.bus.keep_chips();
         if let (Some(path), true) = (&self.host.config.save, self.bus.sram_written) {
-            if let Err(e) = std::fs::write(path, &self.bus.sram) {
-                eprintln!("cannot write {}: {e}", path.display());
+            if let Err(e) = lift_runtime::system::write_file(path, &self.bus.sram) {
+                lift_runtime::report!("cannot write {}: {e}", path.display());
             }
         }
+    }
+
+    pub fn run(&mut self) {
+        self.run_until(None);
+        self.write_save();
         if self.host.config.verbose {
-            eprintln!("{} frames, {} instructions interpreted", self.host.frame, self.interpreted);
+            lift_runtime::report!("{} frames, {} instructions interpreted", self.host.frame, self.interpreted);
+            if let Some(sa1) = &self.bus.sa1 {
+                lift_runtime::report!("SA-1: {} instructions interpreted", sa1.interpreted);
+            }
+            if let Some([native, stepped]) = self.bus.superfx_counts() {
+                lift_runtime::report!("Super FX: {native} instructions recompiled, {stepped} interpreted");
+            }
+            for (name, [native, stepped]) in self.bus.chip_counts() {
+                lift_runtime::report!("{name}: {native} instructions recompiled, {stepped} interpreted");
+            }
             let mut missed: Vec<_> = self.missed.iter().collect();
             missed.sort_by_key(|(k, n)| (std::cmp::Reverse(**n), **k));
             for (entry, n) in missed.iter().take(20) {
-                eprintln!("  {n:>10} from {:#08x} in mode {}", *entry & 0xff_ffff, *entry >> 24);
+                lift_runtime::report!("  {n:>10} from {:#08x} in mode {}", *entry & 0xff_ffff, *entry >> 24);
             }
         }
     }
@@ -332,18 +460,35 @@ impl Machine {
         }
     }
 
+    /// The lifted function starting at or continuing from `at`.
+    fn lookup(&self, at: u64) -> Option<lift_runtime::abi::LiftedFn> {
+        let pc = at as u32 & 0xff_ffff;
+        // Switched banks do not show what was lifted.
+        if self.bus.remapped(pc) {
+            return None;
+        }
+        if self.bus.ram(pc, 1).is_none() {
+            return self.program.lookup(at);
+        }
+        // Only a copy of what is in memory now will do.
+        self.ram_code.iter().find_map(|&(number, ram, bytes)| {
+            let inside = (pc.wrapping_sub(ram) as usize) < bytes.len();
+            (inside && self.bus.ram(ram, bytes.len()) == Some(bytes)).then(|| self.program.lookup(number << 32 | at))?
+        })
+    }
+
     /// Execute from the guest PC until it equals `until` or the host stops.
     /// Guest state lives entirely in `self`, so it does not matter which host
     /// frame ends up executing which guest code.
     fn run_until(&mut self, until: Option<u64>) {
         // Entry of the current stretch of interpreted code.
         let mut missed = None;
-        while !self.stop {
+        while !self.stop && self.cpu.pc != YIELD {
             let at = key(self.cpu.pc, self.cpu.mode);
             if until == Some(at) {
                 return;
             }
-            if let Some(f) = self.program.lookup(at) {
+            if let Some(f) = self.lookup(at) {
                 // SAFETY: `f` was emitted for this ABI and gets a pointer
                 // valid for the whole machine, derived from `self`.
                 unsafe { f(self as *mut Machine as *mut c_void) };
@@ -385,13 +530,22 @@ impl Machine {
             }
         };
         if let Some(w) = &mut self.watch {
-            if at != w.expected {
+            // The SA-1 has no work memory, and its slices come in the middle
+            // of the other CPU's stays there.
+            if !self.bus.sa1_side {
+                w.ram.runs(pc, self.bus.ram(pc, insn.size as usize));
+            }
+            // What the SA-1 runs from its own memory cannot be lifted.
+            if at != w.expected && !(self.bus.sa1_side && self.bus.rom_offset(pc).is_none()) {
                 w.arrivals.insert(at);
             }
             // A return from an interrupt may lead anywhere, any time.
             w.expected = if first == 0x40 { u64::MAX } else { key(insn.next().addr as u32, mode) };
         }
-        self.interpreted += 1;
+        match &mut self.bus.sa1 {
+            Some(sa1) if self.bus.sa1_side => sa1.interpreted += 1,
+            _ => self.interpreted += 1,
+        }
         let mut eval = std::mem::take(&mut self.eval);
         let next = eval.step(&insn, self);
         self.eval = eval;
@@ -413,14 +567,32 @@ impl Machine {
     }
 
     fn crash(&mut self, what: &str) {
-        eprintln!("guest stopped: {what}");
+        lift_runtime::report!("guest stopped: {what}");
         let c = &self.cpu;
-        eprintln!("  a {:04x} x {:04x} y {:04x} s {:04x} p {:02x} db {:02x}", c.a, c.x, c.y, c.s, c.p(), c.db);
+        lift_runtime::report!("  a {:04x} x {:04x} y {:04x} s {:04x} p {:02x} db {:02x}", c.a, c.x, c.y, c.s, c.p(), c.db);
         self.stop = true;
         self.cpu.pc = STOPPED;
     }
 }
 
+/// Recompile the code of the chip on a program's cartridge to LLVM IR: what a
+/// trial run of `frames` pictures enters, and what that leads to. Returns the
+/// chip's name, the name of the module and the module, or `None` if there is
+/// no chip with code of its own.
+pub fn recompile_coprocessor(program: Program, frames: u64) -> Result<Option<(&'static str, &'static str, String)>, String> {
+    let cart = cartridge(&program.data)?;
+    if !(cart.superfx || cart.cx4 || cart.dsp.is_some() || cart.st018.is_some()) {
+        return Ok(None);
+    }
+    let rom = cart.rom.clone();
+    let mut bus = bus(cart);
+    bus.watch_chips();
+    let config = Config { frames: Some(frames), headless: true, mute: true, ..Config::default() };
+    let host = Host::with_backend(config, Box::new(Explorer::default()));
+    let mut m = Machine::with_host(program, bus, host);
+    m.run();
+    Ok(m.bus.chip_source(&rom))
+}
 /// Run a program, lifted or not, until the host stops it.
 pub fn play(program: Program, config: Config) -> Result<(), String> {
     Machine::new(program, config)?.run();
@@ -430,15 +602,75 @@ pub fn play(program: Program, config: Config) -> Result<(), String> {
 /// Interpret a program for some pictures and report where it went other than
 /// straight on: the addresses, with their modes, that lifted code should be
 /// able to start at.
-pub fn observe(program: Program, frames: u64) -> Result<Vec<CodeAddr>, String> {
-    let cart = cartridge(&program.data)?;
-    let bus = Bus::new(cart.rom, cart.mapping, cart.ram, cart.pal);
+pub fn observe(program: Program, frames: u64) -> Result<Observed, String> {
+    let bus = bus(cartridge(&program.data)?);
     let config = Config { frames: Some(frames), headless: true, mute: true, ..Config::default() };
     let host = Host::with_backend(config, Box::new(Explorer::default()));
     let mut m = Machine::with_host(program, bus, host);
     m.watch = Some(Watch::default());
     m.run();
-    let arrivals = m.watch.take().map(|w| w.arrivals).unwrap_or_default();
+    let watch = m.watch.take().unwrap_or_default();
     let shift = lift_65816::state::LAYOUT.mode_shift;
-    Ok(arrivals.into_iter().map(|k| CodeAddr::new(k & 0xff_ffff, (k >> shift) as u8)).collect())
+    let arrivals = watch.arrivals.into_iter().map(|k| CodeAddr::new(k & 0xff_ffff, (k >> shift) as u8)).collect();
+    Ok(Observed { arrivals, ram: watch.ram.finish() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lift_core::BinaryFormat;
+
+    /// A cartridge of 32K with `code` at `$8000` and `second` at `$8100`.
+    fn cartridge_with(map: u8, chip: u8, code: &[u8], second: &[u8]) -> Vec<u8> {
+        let mut rom = vec![0; 0x8000];
+        rom[..code.len()].copy_from_slice(code);
+        rom[0x100..0x100 + second.len()].copy_from_slice(second);
+        rom[0x7fc0..0x7fc4].copy_from_slice(b"TEST");
+        rom[0x7fd5..0x7fd9].copy_from_slice(&[map, chip, 0x05, 0x03]);
+        rom[0x7fdc..0x7fe0].copy_from_slice(&[0xff, 0xff, 0, 0]);
+        rom[0x7ffc..0x7ffe].copy_from_slice(&[0, 0x80]);
+        rom
+    }
+
+    fn run_for(rom: &[u8], frames: u64) -> Box<Machine> {
+        let image = lift_snes::SnesRom.load(rom).unwrap();
+        let data = image.segments.into_iter().map(|s| (s.addr, &*s.bytes.leak())).collect();
+        let program = Program { entry: image.entry.addr, functions: &[], data };
+        let bus = bus(cartridge(&program.data).unwrap());
+        let config = Config { frames: Some(frames), headless: true, mute: true, ..Config::default() };
+        let host = Host::with_backend(config, Box::new(Explorer::default()));
+        let mut m = Machine::with_host(program, bus, host);
+        m.run();
+        m
+    }
+
+    #[test]
+    fn the_sa1_runs_beside_the_cpu() {
+        // Set its reset vector, release it, wait for its answer in I-RAM, keep it.
+        let code = [
+            0x78, 0xa9, 0x00, 0x8d, 0x03, 0x22, 0xa9, 0x81, 0x8d, 0x04, 0x22, 0xa9, 0x00, 0x8d, 0x00, 0x22, //
+            0xad, 0x00, 0x30, 0xc9, 0x42, 0xd0, 0xf9, 0x8d, 0x10, 0x00, 0xdb,
+        ];
+        // Count to $42 and leave that in I-RAM.
+        let second = [0x78, 0xa9, 0x00, 0x18, 0x69, 0x01, 0xc9, 0x42, 0xd0, 0xf9, 0x8d, 0x00, 0x30, 0xdb];
+        let m = run_for(&cartridge_with(0x23, 0x34, &code, &second), 2);
+        assert_eq!(m.bus.ram(0x7e_0010, 1), Some(&[0x42][..]));
+        assert!(m.bus.sa1.as_ref().is_some_and(|s| s.stopped && s.interpreted > 100));
+    }
+
+    #[test]
+    fn the_cx4_runs_a_program_from_the_cartridge() {
+        // Base $008100, start at 0, wait until it is done, keep R0.
+        let code = [
+            0x78, 0x9c, 0x49, 0x7f, 0xa9, 0x81, 0x8d, 0x4a, 0x7f, 0x9c, 0x4b, 0x7f, 0x9c, 0x4f, 0x7f, //
+            0xad, 0x5e, 0x7f, 0x29, 0x40, 0xd0, 0xf9, 0xad, 0x80, 0x7f, 0x8d, 0x10, 0x00, 0xdb,
+        ];
+        // ld a,0; add a,3; cmp a,30; skip if z; jmp 1; st r0,a; halt
+        let second = [0x00, 0x64, 0x03, 0x84, 0x1e, 0x54, 0x01, 0x26, 0x01, 0x08, 0x60, 0xe0, 0x00, 0xfc];
+        let mut rom = cartridge_with(0x20, 0xf3, &code, &second);
+        rom[0x7fbf] = 0x10;
+        let m = run_for(&rom, 2);
+        assert_eq!(m.bus.ram(0x7e_0010, 1), Some(&[30][..]));
+        assert_eq!(m.bus.chip_counts()[0].0, "Cx4");
+    }
 }

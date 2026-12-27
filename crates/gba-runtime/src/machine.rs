@@ -9,10 +9,10 @@ use lift_arm::{lift, state, ArmState};
 use lift_arm7tdmi::ARM7TDMI;
 use lift_core::eval::{Evaluator, Host as Guest, Next};
 use lift_core::{Architecture, CodeAddr, CodeSource, Flow, Lifted, Platform, RegId, Ty};
-use lift_runtime::abi::Program;
+use lift_runtime::abi::{LiftedFn, Program};
 use lift_runtime::sound::Sample;
 use lift_runtime::{Arrivals, Config, Explorer, Host};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::rc::Rc;
 
@@ -58,7 +58,27 @@ pub struct Gba {
     pub(crate) debug_on: bool,
     /// Filled in during a trial run.
     watch: Option<Arrivals>,
+    /// Instructions that a trial run executed in RAM: those of each stay there,
+    /// and of the one that is going on.
+    ran_in_ram: BTreeSet<RamCode>,
+    stay: RamCode,
+    /// Lifted copies of code that runs in RAM: number, address and bytes.
+    ram_code: Vec<(u64, u32, &'static [u8])>,
 }
+
+/// Instructions by address.
+pub type RamCode = BTreeMap<u32, Vec<u8>>;
+
+/// What a trial run saw.
+pub struct Observed {
+    /// Where execution went other than straight on, with the instruction set
+    /// in the lowest bit.
+    pub arrivals: Vec<u64>,
+    pub ram: Vec<RamCode>,
+}
+
+/// More ways through RAM than this are not worth remembering.
+const MAX_STAYS: usize = 1 << 14;
 
 struct Live<'a>(&'a Gba);
 impl CodeSource for Live<'_> {
@@ -132,11 +152,26 @@ impl Gba {
             debug_text: [0; 256],
             debug_on: false,
             watch: None,
+            ran_in_ram: BTreeSet::new(),
+            stay: RamCode::new(),
+            ram_code: vec![],
         });
-        for (addr, bytes) in g.program.data.clone() {
-            g.map(addr as u32, bytes);
+        // The card is no faster for these pictures, so it has to be asked for.
+        if g.host.config.hardware && !g.host.config.software {
+            match g.ppu.use_hardware() {
+                Ok(name) if g.host.config.verbose => lift_runtime::report!("drawing on {name}"),
+                Ok(_) => {}
+                Err(e) => lift_runtime::report!("drawing without the graphics card: {e}"),
+            }
         }
-        let saved = g.host.config.save.as_ref().and_then(|p| std::fs::read(p).ok());
+        for (addr, bytes) in g.program.data.clone() {
+            if addr >= lift_gba::RAM_CODE {
+                g.ram_code.push(((addr >> 32) & 0xffff, addr as u32, bytes));
+            } else {
+                g.map(addr as u32, bytes);
+            }
+        }
+        let saved = g.host.config.save.as_ref().and_then(|p| lift_runtime::system::read_file(p));
         g.save = Save::detect(&g.rom, saved);
         // The state the boot ROM leaves behind.
         g.cpu.set_banked_sp(state::MODE_SVC, 0x0300_7fe0);
@@ -154,20 +189,59 @@ impl Gba {
         let host = Host::open(config, crate::CONTROLLER, crate::WIDTH, crate::HEIGHT)?;
         let mut g = Gba::new(program, host);
         g.map(lift_gba::ROM as u32, rom);
-        let saved = g.host.config.save.as_ref().and_then(|p| std::fs::read(p).ok());
+        let saved = g.host.config.save.as_ref().and_then(|p| lift_runtime::system::read_file(p));
         g.save = Save::detect(&g.rom, saved);
         Ok(g)
     }
 
-    /// Interpret a cartridge for some pictures and report where it went other
-    /// than straight on, with the instruction set in the lowest bit.
-    pub fn observe(program: Program, frames: u64) -> Result<Vec<u64>, String> {
-        let config = Config { frames: Some(frames), headless: true, mute: true, ..Config::default() };
+    /// Interpret a cartridge for some pictures and report what it did.
+    pub fn observe(program: Program, frames: u64) -> Result<Observed, String> {
+        let config = Config { frames: Some(frames), headless: true, mute: true, software: true, ..Config::default() };
         let host = Host::with_backend(config, Box::new(Explorer::default()));
         let mut g = Gba::new(program, host);
         g.watch = Some(Arrivals::default());
         g.run();
-        Ok(g.watch.take().map(|w| w.at.into_iter().collect()).unwrap_or_default())
+        let arrivals = g.watch.take().map(|w| w.at.into_iter().collect()).unwrap_or_default();
+        g.left_ram();
+        Ok(Observed { arrivals, ram: std::mem::take(&mut g.ran_in_ram).into_iter().collect() })
+    }
+
+    /// Stays are kept apart, as routines that are copied to the stack are at
+    /// changing addresses and overlap each other.
+    fn saw_in_ram(&mut self, at: u32, size: u8) {
+        let Some(bytes) = self.ram_bytes(at, size as usize).map(<[u8]>::to_vec) else { return };
+        if self.stay.get(&at).is_some_and(|b| *b != bytes) {
+            self.left_ram();
+        }
+        self.stay.insert(at, bytes);
+    }
+
+    fn left_ram(&mut self) {
+        let stay = std::mem::take(&mut self.stay);
+        if !stay.is_empty() && self.ran_in_ram.len() < MAX_STAYS {
+            self.ran_in_ram.insert(stay);
+        }
+    }
+    fn ram_bytes(&self, at: u32, len: usize) -> Option<&[u8]> {
+        let (mem, from): (&[u8], usize) = match at >> 24 {
+            2 => (&self.ewram, at as usize & 0x3_ffff),
+            3 => (&self.iwram, at as usize & 0x7fff),
+            _ => return None,
+        };
+        mem.get(from..from + len)
+    }
+
+    /// The lifted function starting at or continuing from key.
+    fn lookup(&self, key: u64) -> Option<LiftedFn> {
+        if !matches!(key >> 24, 2 | 3) {
+            return self.program.lookup(key);
+        }
+        // Only a copy of what is in memory now will do.
+        let pc = key as u32 & !1;
+        self.ram_code.iter().find_map(|&(number, ram, bytes)| {
+            let inside = (pc.wrapping_sub(ram) as usize) < bytes.len();
+            (inside && self.ram_bytes(ram, bytes.len()) == Some(bytes)).then(|| self.program.lookup(number << 32 | key))?
+        })
     }
 
     fn map(&mut self, addr: u32, bytes: &[u8]) {
@@ -209,19 +283,24 @@ impl Gba {
         self.cpu.t as u32
     }
 
-    pub fn run(&mut self) {
-        self.run_until(None);
+    /// Write what the console keeps without power, if the program changed it.
+    pub(crate) fn write_save(&mut self) {
         if let (Some(path), Some(data)) = (&self.host.config.save, self.save.modified()) {
-            if let Err(e) = std::fs::write(path, data) {
-                eprintln!("cannot write {}: {e}", path.display());
+            if let Err(e) = lift_runtime::system::write_file(path, data) {
+                lift_runtime::report!("cannot write {}: {e}", path.display());
             }
         }
+    }
+
+    pub fn run(&mut self) {
+        self.run_until(None);
+        self.write_save();
         if self.host.config.verbose {
-            eprintln!("{} frames, {} instructions interpreted", self.host.frame, self.interpreted);
+            lift_runtime::report!("{} frames, {} instructions interpreted", self.host.frame, self.interpreted);
             let mut missed: Vec<_> = self.missed.iter().collect();
             missed.sort_by_key(|(k, n)| (std::cmp::Reverse(**n), **k));
             for (entry, n) in missed.iter().take(20) {
-                eprintln!("  {n:>10} from {entry:#010x}");
+                lift_runtime::report!("  {n:>10} from {entry:#010x}");
             }
         }
     }
@@ -247,7 +326,7 @@ impl Gba {
             if until == Some(key) {
                 return;
             }
-            if let Some(f) = self.program.lookup(key) {
+            if let Some(f) = self.lookup(key) {
                 // SAFETY: `f` was emitted for this ABI and gets a pointer
                 // valid for the whole machine, derived from `self`.
                 unsafe { f(self as *mut Gba as *mut c_void) };
@@ -281,6 +360,13 @@ impl Gba {
         if let Some(w) = &mut self.watch {
             let next = (insn.flow == Flow::Next).then(|| (at.addr + insn.size as u64) | at.mode as u64);
             w.visit(at.addr | at.mode as u64, next, false);
+        }
+        if self.watch.is_some() {
+            if matches!(at.addr >> 24, 2 | 3) {
+                self.saw_in_ram(at.addr as u32, insn.size as u8);
+            } else {
+                self.left_ram();
+            }
         }
         self.interpreted += 1;
         self.cpu.budget -= lift_gba::Gba.cycles(at, insn.size) as i32;
@@ -344,8 +430,8 @@ impl Gba {
     }
 
     pub(crate) fn crash(&mut self, what: &str) {
-        eprintln!("guest stopped: {what}");
-        eprintln!("  registers {:08x?} cpsr {:08x}", self.cpu.r, self.cpu.cpsr());
+        lift_runtime::report!("guest stopped: {what}");
+        lift_runtime::report!("  registers {:08x?} cpsr {:08x}", self.cpu.r, self.cpu.cpsr());
         self.stop = true;
         self.cpu.r[15] = STOPPED;
     }

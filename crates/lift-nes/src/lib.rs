@@ -15,7 +15,10 @@ pub const CHR: u64 = 0x1000_0000;
 const MAGIC: &[u8] = b"NES\x1a";
 
 /// The cartridge boards that are supported, by iNES mapper number.
-pub const MAPPERS: [u16; 10] = [0, 1, 2, 3, 4, 7, 11, 34, 66, 71];
+pub const MAPPERS: [u16; 58] = [
+    0, 1, 2, 3, 4, 5, 7, 9, 10, 11, 13, 16, 18, 19, 21, 22, 23, 24, 25, 26, 30, 32, 33, 34, 65, 66, 67, 68, 69, 70, 71, 73,
+    75, 76, 78, 79, 80, 85, 86, 87, 88, 89, 93, 94, 95, 101, 113, 118, 119, 140, 146, 152, 154, 159, 184, 206, 232, 240,
+];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Header {
@@ -47,6 +50,20 @@ impl Header {
         })
     }
 
+    /// The lowest address at which a write can switch program banks.
+    pub fn first_register(&self) -> u16 {
+        match self.mapper {
+            240 => 0x4020,
+            79 | 113 | 146 => 0x4100,
+            5 => 0x5100,
+            16 => 0x6000,
+            86 | 140 => 0x6000,
+            34 if self.chr_len > 0x2000 => 0x7ffd,
+            80 => 0x7ef0,
+            _ => 0x8000,
+        }
+    }
+
     /// Size of the units in which program ROM is switched, and the windows.
     /// Only windows that no mapper register can change count as fixed.
     pub fn windows(&self) -> (usize, Vec<Window>) {
@@ -61,16 +78,39 @@ impl Header {
                 let usual = (self.prg_len <= 0x4_0000).then(|| last(0x4000));
                 (0x4000, vec![w(0x8000..0xc000, None, None), w(0xc000..0x1_0000, None, usual)])
             }
-            2 | 71 => {
+            // 16K switched at $8000, the last bank at $C000.
+            2 | 10 | 16 | 159 | 30 | 67 | 68 | 70 | 71 | 73 | 78 | 89 | 93 | 94 | 152 => {
                 let l = last(0x4000);
                 (0x4000, vec![w(0x8000..0xc000, None, None), w(0xc000..0x1_0000, Some(l), None)])
             }
-            4 => {
-                let l = last(0x2000);
+            // MMC5: even the last bank can be moved.
+            5 => {
                 let v = vec![
                     w(0x8000..0xa000, None, None),
                     w(0xa000..0xc000, None, None),
-                    w(0xc000..0xe000, None, Some(l - 1)),
+                    w(0xc000..0xe000, None, None),
+                    w(0xe000..0x1_0000, None, Some(last(0x2000))),
+                ];
+                (0x2000, v)
+            }
+            // Both halves move, a block at a time.
+            232 => (0x4000, vec![w(0x8000..0xc000, None, None), w(0xc000..0x1_0000, None, Some(3))]),
+            // Four windows of 8K.
+            4 | 9 | 18 | 19 | 21..=26 | 32 | 33 | 65 | 69 | 75 | 76 | 80 | 85 | 88 | 95 | 118 | 119 | 154 | 206 => {
+                let l = last(0x2000);
+                let fixed = |n: u64| Some(l - n);
+                // Which of the two middle and lower windows never move.
+                let (a, c) = match self.mapper {
+                    9 => ((fixed(2), None), (fixed(1), None)),
+                    33 | 76 | 88 | 95 | 154 | 206 => ((None, None), (fixed(1), None)),
+                    // These can swap $8000 and $C000.
+                    4 | 21..=23 | 25 | 32 | 65 | 118 | 119 => ((None, None), (None, fixed(1))),
+                    _ => ((None, None), (None, None)),
+                };
+                let v = vec![
+                    w(0x8000..0xa000, None, None),
+                    w(0xa000..0xc000, a.0, a.1),
+                    w(0xc000..0xe000, c.0, c.1),
                     w(0xe000..0x1_0000, Some(l), None),
                 ];
                 (0x2000, v)
@@ -117,7 +157,8 @@ impl BinaryFormat for NesRom {
         let chr = chr.get(..h.chr_len).ok_or("the pattern ROM is incomplete")?;
 
         let (size, windows) = h.windows();
-        if h.prg_len % size != 0 || h.mapper == 4 && h.prg_len < 0x8000 {
+        let unbanked = matches!(h.mapper, 0 | 3) && h.prg_len > 0x8000;
+        if unbanked || h.prg_len % size != 0 || size == 0x2000 && h.prg_len < 0x8000 {
             return Err(format!("mapper {} cannot have {} bytes of program ROM", h.mapper, h.prg_len));
         }
         let mut segments = Vec::new();
@@ -187,7 +228,7 @@ impl BinaryFormat for NesRom {
             banking: Some(Banking {
                 windows,
                 canonical: if h.prg_len <= 0x4000 { small_rom } else { ram_mirror },
-                switch: (!fixed).then_some(Switch { mask: 0xffff, first: 0x8000, last: 0xffff, on_read: false }),
+                switch: (!fixed).then(|| Switch { mask: 0xffff, first: h.first_register(), last: 0xffff, on_read: false }),
             }),
             entry: entry.ok_or("the reset vector does not point into the cartridge")?,
             functions,
@@ -199,6 +240,10 @@ pub struct Nes;
 
 impl Platform for Nes {
     /// The 6502 backend counts cycles itself.
+    fn exact_interrupts(&self) -> bool {
+        true
+    }
+
     fn cycles(&self, _: CodeAddr, _: u32) -> u32 {
         0
     }
@@ -248,7 +293,7 @@ mod tests {
 
     #[test]
     fn rejects_what_it_cannot_run() {
-        assert!(NesRom.load(&rom(5, 1, &[0; 0x4000])).unwrap_err().contains("mapper 5"));
+        assert!(NesRom.load(&rom(6, 1, &[0; 0x4000])).unwrap_err().contains("mapper 6"));
         assert!(NesRom.load(&rom(0, 2, &[0; 0x4000])).is_err());
         assert!(NesRom.detect(b"GBA").is_none());
     }

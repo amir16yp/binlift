@@ -13,6 +13,9 @@ use std::ops::Range;
 /// Where the image says how the cartridge is wired. The runtime reads it.
 pub const HEADER: u64 = 0x1000_0000;
 
+/// Where the image keeps the firmware of a chip that has its program inside.
+pub const FIRMWARE: u64 = 0x1100_0000;
+
 /// How ROM and save memory appear in the address space.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mapping {
@@ -22,15 +25,22 @@ pub enum Mapping {
     HiRom,
     /// HiROM with more than 4 MB.
     ExHiRom,
+    /// As the SA-1 maps it until a program switches banks: 32K banks in the
+    /// upper halves, and the same ROM in whole banks from `C0`.
+    Sa1,
+    /// LoROM with more than 4 MB, which only programs made after the
+    /// console's time use.
+    ExLoRom,
 }
 
 impl Mapping {
     /// Where the internal header of such a cartridge is in the file.
     fn header_at(self) -> usize {
         match self {
-            Mapping::LoRom => 0x7fc0,
+            Mapping::LoRom | Mapping::Sa1 => 0x7fc0,
             Mapping::HiRom => 0xffc0,
             Mapping::ExHiRom => 0x40_ffc0,
+            Mapping::ExLoRom => 0x40_7fc0,
         }
     }
 
@@ -47,16 +57,26 @@ impl Mapping {
             return None;
         }
         let at = match self {
-            Mapping::LoRom => {
+            Mapping::LoRom | Mapping::ExLoRom => {
                 if low < 0x8000 && bank & 0x7f >= 0x70 {
                     return None;
                 }
-                (bank as usize & 0x7f) << 15 | low & 0x7fff
+                // The first 4 MB are in the upper banks.
+                let beyond = if self == Mapping::ExLoRom && bank < 0x80 { 0x40_0000 } else { 0 };
+                beyond | (bank as usize & 0x7f) << 15 | low & 0x7fff
             }
             Mapping::HiRom => (bank as usize & 0x3f) << 16 | low,
             Mapping::ExHiRom => {
                 let beyond = if bank < 0x80 { 0x40_0000 } else { 0 };
                 beyond | (bank as usize & 0x3f) << 16 | low
+            }
+            Mapping::Sa1 if bank >= 0xc0 => (bank as usize & 0x3f) << 16 | low,
+            Mapping::Sa1 => {
+                if whole && bank < 0x80 || low < 0x8000 {
+                    return None;
+                }
+                let n = (bank as usize & 0x3f) | (bank as usize & 0x80) >> 1;
+                n << 15 | low & 0x7fff
             }
         };
         Some(mirror(at, size))
@@ -89,6 +109,8 @@ pub struct Header {
     pub fast: bool,
     /// Cartridge type: what else is on the board.
     pub chip: u8,
+    /// Which custom chip, where `chip` says it is one.
+    pub subtype: u8,
     /// Bytes of save or work memory on the cartridge.
     pub ram: usize,
     pub pal: bool,
@@ -97,17 +119,19 @@ pub struct Header {
 impl Header {
     /// Find the header and say how sure that is, from 0 to 100.
     pub fn parse(rom: &[u8]) -> Option<(Header, u8)> {
-        let found = [Mapping::LoRom, Mapping::HiRom, Mapping::ExHiRom].into_iter().filter_map(|mapping| {
+        let found = [Mapping::LoRom, Mapping::HiRom, Mapping::ExHiRom, Mapping::ExLoRom].into_iter().filter_map(|mapping| {
             let h = rom.get(mapping.header_at()..mapping.header_at() + 0x40)?;
             let word = |n: usize| u16::from_le_bytes([h[n], h[n + 1]]);
             let reset = word(0x3c);
             let map = h[0x15];
             let expected = match mapping {
-                Mapping::LoRom => 0,
+                Mapping::LoRom | Mapping::ExLoRom => 0,
                 Mapping::HiRom => 1,
                 Mapping::ExHiRom => 5,
+                Mapping::Sa1 => 3,
             };
-            let mapped = map & 0xe0 == 0x20 && (map & 0x0f == expected || mapping == Mapping::LoRom && map & 0x0f == 2);
+            let low = matches!(mapping, Mapping::LoRom | Mapping::ExLoRom);
+            let mapped = map & 0xe0 == 0x20 && (map & 0x0f == expected || low && map & 0x0f == 2);
             let checked = word(0x1c) ^ word(0x1e) == 0xffff;
             let named = h[..21].iter().all(|&c| c == 0 || (0x20..0x7f).contains(&c) || c >= 0xa0);
             if reset < 0x8000 || !(checked || mapped && named) || h[0x17] > 0x0f || h[0x18] > 0x08 {
@@ -120,15 +144,81 @@ impl Header {
                 title: title.trim().into(),
                 fast: map & 0x10 != 0,
                 chip: h[0x16],
+                subtype: mapping.header_at().checked_sub(1).map_or(0, |at| rom[at]),
                 ram: if h[0x18] == 0 { 0 } else { 0x400 << h[0x18] },
                 pal: (0x02..=0x0c).contains(&h[0x19]) || h[0x19] == 0x11,
             };
             let confidence = if checked && mapped { 90 } else if checked { 70 } else { 40 };
             Some((score, header, confidence))
         });
-        let best = found.max_by_key(|f| f.0)?;
-        Some((best.1, best.2))
+        let (_, mut header, confidence) = found.max_by_key(|f| f.0)?;
+        if header.mapping == Mapping::LoRom && is_sa1(header.chip) && rom[0x7fd5] & 0x0f == 3 {
+            header.mapping = Mapping::Sa1;
+        }
+        Some((header, confidence))
     }
+}
+
+impl Header {
+    /// The name and size of the firmware that the chip on the board needs, if
+    /// it has its program inside. Which chip it is, only the title tells.
+    pub fn firmware(&self, rom_size: usize) -> Option<(&'static str, usize)> {
+        let titled = |t: &str| self.title.starts_with(t);
+        if self.chip >> 4 == 0 && self.chip & 0x0f >= 3 {
+            let name = if titled("DUNGEON MASTER") {
+                "dsp2"
+            } else if titled("SD") && self.title.contains("GX") {
+                "dsp3"
+            } else if titled("TOP GEAR 3000") || titled("PLANETS CHAMP TG3000") {
+                "dsp4"
+            } else if titled("PILOTWINGS") {
+                "dsp1"
+            } else {
+                "dsp1b"
+            };
+            Some((name, 0x2000))
+        } else if self.chip == 0xf6 && self.subtype == 0x01 {
+            // The smaller of the two games is the one with the ST011.
+            Some((if rom_size <= 0x8_0000 { "st011" } else { "st010" }, 0xd000))
+        } else if self.chip == 0xf5 && self.subtype == 0x02 {
+            Some(("st018", 0x2_8000))
+        } else {
+            None
+        }
+    }
+}
+
+/// A dump without the firmware that some have at their end, and the firmware.
+fn split_firmware(rom: &[u8]) -> (&[u8], &[u8]) {
+    let Some((header, _)) = Header::parse(rom) else { return (rom, &[]) };
+    match header.firmware(rom.len()) {
+        // Cartridge ROMs are whole numbers of 128K.
+        Some((_, size)) if rom.len() > size && (rom.len() - size) % 0x2_0000 == 0 => rom.split_at(rom.len() - size),
+        _ => (rom, &[]),
+    }
+}
+
+/// The firmware a file needs and does not have at its end: its usual name, and
+/// its size.
+pub fn missing_firmware(file: &[u8]) -> Option<(&'static str, usize)> {
+    let (rom, firmware) = split_firmware(strip_copier_header(file));
+    let (header, _) = Header::parse(rom)?;
+    header.firmware(rom.len()).filter(|_| firmware.is_empty())
+}
+
+/// Whether a cartridge of this type has a Super FX on its board.
+pub fn is_superfx(chip: u8) -> bool {
+    matches!(chip, 0x13 | 0x14 | 0x15 | 0x1a)
+}
+
+/// Whether a cartridge of this type has an SA-1 on its board.
+pub fn is_sa1(chip: u8) -> bool {
+    matches!(chip, 0x33..=0x36)
+}
+
+/// Whether a cartridge has a Cx4 on its board.
+pub fn is_cx4(chip: u8, subtype: u8) -> bool {
+    chip == 0xf3 && subtype == 0x10
 }
 
 /// Copiers put 512 bytes of their own in front.
@@ -142,7 +232,12 @@ pub fn strip_copier_header(file: &[u8]) -> &[u8] {
 
 /// The segment that shows ROM in a whole bank, or its upper half.
 fn bank_segment(mapping: Mapping, rom: &[u8], bank: u32) -> Option<Segment> {
-    let start = if mapping != Mapping::LoRom && bank & 0x40 != 0 { 0 } else { 0x8000 };
+    let whole = match mapping {
+        Mapping::LoRom | Mapping::ExLoRom => false,
+        Mapping::Sa1 => bank >= 0xc0,
+        _ => bank & 0x40 != 0,
+    };
+    let start = if whole { 0 } else { 0x8000 };
     let addr = bank << 16 | start;
     let len = 0x1_0000 - start;
     let bytes: Option<Vec<u8>> = (0..len).map(|n| mapping.rom_offset(addr + n, rom.len()).map(|o| rom[o])).collect();
@@ -155,20 +250,27 @@ fn bank_segment(mapping: Mapping, rom: &[u8], bank: u32) -> Option<Segment> {
     })
 }
 
+/// How the cartridge of an image is wired, and the size of its ROM.
+pub fn wiring(image: &Image) -> Option<(Mapping, usize)> {
+    let mapping = match image.bytes(HEADER, 1)?[0] {
+        0 => Mapping::LoRom,
+        1 => Mapping::HiRom,
+        2 => Mapping::ExHiRom,
+        3 => Mapping::Sa1,
+        4 => Mapping::ExLoRom,
+        _ => return None,
+    };
+    let b = image.bytes(HEADER + 1, 4)?;
+    Some((mapping, u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize))
+}
+
 /// Add the bank that code at `addr` runs in, if it is a mirror of ROM that the
 /// image does not have yet. True if `addr` is then in the image.
 pub fn add_mirror(image: &mut Image, addr: u64) -> bool {
     if image.is_executable(addr) {
         return true;
     }
-    let mapping = image.bytes(HEADER, 1).and_then(|b| match b[0] {
-        0 => Some(Mapping::LoRom),
-        1 => Some(Mapping::HiRom),
-        2 => Some(Mapping::ExHiRom),
-        _ => None,
-    });
-    let Some(mapping) = mapping else { return false };
-    let size = image.bytes(HEADER + 1, 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let Some((mapping, size)) = wiring(image) else { return false };
     let rom = rom_of(mapping, size, image.segments.iter().map(|s| (s.addr, &s.bytes[..])));
     let Some(segment) = bank_segment(mapping, &rom, (addr >> 16) as u32 & 0xff) else { return false };
     let there = segment.range().contains(&addr);
@@ -205,12 +307,20 @@ impl BinaryFormat for SnesRom {
     }
 
     fn load(&self, b: &[u8]) -> Result<Image, String> {
-        let rom = strip_copier_header(b);
+        let (rom, firmware) = split_firmware(strip_copier_header(b));
         let (h, _) = Header::parse(rom).ok_or("no SNES cartridge header")?;
-        if h.chip & 0x0f >= 3 {
+        let needs = h.firmware(rom.len());
+        if let Some((name, size)) = needs.filter(|_| firmware.is_empty()) {
+            return Err(format!(
+                "this cartridge has a chip with its program inside: put its firmware, {name}.rom of {size} bytes, \
+                 beside the ROM, or append it to the ROM"
+            ));
+        }
+        let known = needs.is_some() || is_superfx(h.chip) || h.mapping == Mapping::Sa1 || is_cx4(h.chip, h.subtype);
+        if h.chip & 0x0f >= 3 && !known {
             let chip = match h.chip >> 4 {
                 0 => "DSP",
-                1 => "Super FX",
+                1 => "this kind of Super FX",
                 2 => "OBC1",
                 3 => "SA-1",
                 4 => "S-DD1",
@@ -228,9 +338,16 @@ impl BinaryFormat for SnesRom {
                 (0..count).map(|n| if base + n & 0xfe == 0x7e { base + n | 0x80 } else { base + n }).collect()
             }
             Mapping::HiRom => (0..(rom.len() >> 16).max(1) as u32).map(|n| 0xc0 + n).collect(),
+            // Banks 00 to 3F, then 80 to BF.
+            Mapping::Sa1 => (0..(rom.len() / 0x8000).clamp(1, 0x80) as u32).map(|n| n + (n & 0x40)).collect(),
             Mapping::ExHiRom => {
                 let count = (rom.len() >> 16) as u32;
                 (0..count).map(|n| if n < 0x40 { 0xc0 + n } else { n }).collect()
+            }
+            // Banks 80 to FF, then what is left from 00 on.
+            Mapping::ExLoRom => {
+                let count = (rom.len() / 0x8000) as u32;
+                (0..count).map(|n| if n < 0x80 { 0x80 + n } else { n - 0x80 }).collect()
             }
         };
         // The vectors lead into bank 0.
@@ -240,7 +357,23 @@ impl BinaryFormat for SnesRom {
         let mut header = vec![h.mapping as u8];
         header.extend((rom.len() as u32).to_le_bytes());
         header.extend([h.pal as u8, h.fast as u8, h.chip]);
-        header.extend((h.ram as u32).to_le_bytes());
+        // The Super FX's RAM is named in the longer header, which the first
+        // games lack.
+        let ram = if is_superfx(h.chip) {
+            let at = h.mapping.header_at();
+            match rom[at - 3] {
+                n @ 5..=7 if rom[at + 0x1a] == 0x33 => 0x400 << n,
+                _ => 0x8000,
+            }
+        } else {
+            h.ram
+        };
+        header.extend((ram as u32).to_le_bytes());
+        header.push(h.subtype);
+        if !firmware.is_empty() {
+            let bytes = firmware.to_vec();
+            segments.push(Segment { name: "firmware".into(), addr: FIRMWARE, bytes, executable: false, read_only: true });
+        }
         segments.push(Segment { name: "header".into(), addr: HEADER, bytes: header, executable: false, read_only: true });
 
         let mut image = Image {
@@ -278,6 +411,9 @@ impl Platform for Snes {
     fn cycles(&self, _: CodeAddr, _: u32) -> u32 {
         0
     }
+    fn exact_interrupts(&self) -> bool {
+        true
+    }
     fn extract_assets(&self, _: &Image, _: &[Range<u64>]) -> Vec<Asset> {
         vec![]
     }
@@ -311,6 +447,17 @@ mod tests {
     }
 
     #[test]
+    fn large_lorom() {
+        let bytes = rom(Mapping::ExLoRom, 0x32, 0x60_0000);
+        assert_eq!(Header::parse(&bytes).unwrap().0.mapping, Mapping::ExLoRom);
+        let at = |a| Mapping::ExLoRom.rom_offset(a, bytes.len());
+        assert_eq!([0x80_8000, 0x00_8000, 0xc0_8000].map(at), [Some(0), Some(0x40_0000), Some(0x20_0000)]);
+        let image = SnesRom.load(&bytes).unwrap();
+        assert!(image.is_executable(0x80_8000) && image.is_executable(0x3f_8000));
+        assert_eq!(wiring(&image), Some((Mapping::ExLoRom, 0x60_0000)));
+    }
+
+    #[test]
     fn detects_and_loads() {
         for (mapping, map, size) in [(Mapping::LoRom, 0x20, 0x8000), (Mapping::HiRom, 0x31, 0x1_0000)] {
             let mut bytes = rom(mapping, map, size);
@@ -323,8 +470,27 @@ mod tests {
         }
         assert!(SnesRom.detect(&[0; 0x8000]).is_none());
         let mut chip = rom(Mapping::LoRom, 0x20, 0x8000);
+        chip[0x7fd6] = 0x43;
+        assert!(SnesRom.load(&chip).unwrap_err().contains("S-DD1"));
+        chip[0x7fd6] = 0x34;
+        chip[0x7fd5] = 0x23;
+        let image = SnesRom.load(&chip).unwrap();
+        assert_eq!(wiring(&image), Some((Mapping::Sa1, 0x8000)));
         chip[0x7fd6] = 0x13;
-        assert!(SnesRom.load(&chip).unwrap_err().contains("Super FX"));
+        assert!(SnesRom.load(&chip).is_ok());
+    }
+
+    #[test]
+    fn firmware_is_asked_for_or_taken_from_the_end() {
+        let mut bytes = rom(Mapping::LoRom, 0x20, 0x2_0000);
+        bytes[0x7fd6] = 0x05;
+        assert!(SnesRom.load(&bytes).unwrap_err().contains("dsp1b.rom"));
+        assert_eq!(missing_firmware(&bytes), Some(("dsp1b", 0x2000)));
+        bytes.extend([7; 0x2000]);
+        assert_eq!(missing_firmware(&bytes), None);
+        let image = SnesRom.load(&bytes).unwrap();
+        assert_eq!(image.bytes(FIRMWARE, 2), Some(&[7, 7][..]));
+        assert_eq!(wiring(&image), Some((Mapping::LoRom, 0x2_0000)));
     }
 
     #[test]

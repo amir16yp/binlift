@@ -2,9 +2,10 @@
 //!
 //! An image has the program where it is loaded in RAM, and at [`HEADER`] the
 //! registers it starts with. Programs that games load from the disc while they
-//! run (overlays) are not part of it; the runtime interprets them.
+//! run (overlays) are not part of it; see [overlays].
 
 pub mod disc;
+pub mod overlays;
 
 use lift_core::*;
 use std::io::Cursor;

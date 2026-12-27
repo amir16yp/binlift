@@ -7,7 +7,7 @@
 # it and -g adds to it. Prefer build.cmd: when this file is called directly,
 # PowerShell splits unquoted flags at some characters, such as "." and ",".
 $ErrorActionPreference = "Stop"
-$output = "$PSScriptRoot\@NAME@.exe"
+$output = "$PSScriptRoot\@OUTPUT@"
 $jobs = [Math]::Max(1, [int]($env:NUMBER_OF_PROCESSORS / 2))
 $flags = @("-O2"@FIXED@)
 for ($i = 0; $i -lt $args.Count; $i++) {
@@ -40,14 +40,25 @@ $script:failed = $false
 function Wait-One {
     $done = @($script:running | Where-Object { $_.HasExited })
     if ($done.Count -eq 0) { Start-Sleep -Milliseconds 20; return }
-    foreach ($p in $done) { if ($p.ExitCode -ne 0) { $script:failed = $true } }
+    foreach ($p in $done) {
+        $script:finished++
+        if ($p.ExitCode -ne 0) { $script:failed = $true; Write-Host "  failed $($p.Source)" }
+        else { Write-Host "  [$script:finished/$($pending.Count)] compiled $($p.Source)" }
+    }
     $script:running = @($script:running | Where-Object { $done -notcontains $_ })
 }
+$pending = @()
 foreach ($s in $sources) {
     $o = "$obj\$($s.BaseName).o"
     $objects += $o
     # The data file has further inputs, so always rebuild it.
     if ($s.Extension -eq ".ll" -and (Test-Path -LiteralPath $o) -and (Get-Item -LiteralPath $o).LastWriteTime -gt $s.LastWriteTime) { continue }
+    $pending += $s
+}
+$script:finished = 0
+Write-Host "compiling $($pending.Count) of $($sources.Count) modules, $jobs at a time"
+foreach ($s in $pending) {
+    $o = "$obj\$($s.BaseName).o"
     while ($script:running.Count -ge $jobs) { Wait-One }
     if ($script:failed) { break }
     $fixed = if ($s.Extension -eq ".c") { "-std=c23" } else { "-Wno-override-module" }
@@ -55,6 +66,7 @@ foreach ($s in $sources) {
     $line = "/d /s /c `"$(Quote $clang) $(Quote "@$rsp") $fixed -Wno-unused-command-line-argument -c $(Quote $s.FullName) -o $(Quote "$o.tmp") && move /y $(Quote "$o.tmp") $(Quote $o) >nul`""
     $p = Start-Process -FilePath $env:ComSpec -ArgumentList $line -NoNewWindow -PassThru
     $null = $p.Handle # keeps the exit code available
+    $p | Add-Member -NotePropertyName Source -NotePropertyValue $s.Name
     $script:running += $p
 }
 while ($script:running.Count) { Wait-One }
@@ -63,6 +75,7 @@ if ($script:failed) { Write-Host "compilation failed"; exit 1 }
 # A response file avoids the command line length limit.
 $list = "$obj\link.rsp"
 [IO.File]::WriteAllLines($list, [string[]]@($objects + $runtime | ForEach-Object { Quote ($_ -replace '\\', '/') }))
+Write-Host "linking"
 @LINK@
 if ($LASTEXITCODE -ne 0) { Write-Host "linking failed"; exit 1 }
 Write-Host "built $output"

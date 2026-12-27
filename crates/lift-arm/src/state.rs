@@ -17,7 +17,7 @@ pub const CPSR_T: u32 = 0x20;
 
 /// Generated code addresses these fields by offset; see [`REGISTERS`].
 #[repr(C)]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ArmState {
     /// Registers of the current mode. `r[15]` is the address of the next
     /// instruction, without prefetch offset.

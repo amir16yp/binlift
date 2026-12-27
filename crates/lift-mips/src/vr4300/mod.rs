@@ -100,7 +100,7 @@ impl Architecture for Vr4300 {
     }
     fn is_data(&self, code: &dyn CodeSource, at: CodeAddr) -> bool {
         // A pointer into RAM reads as a load relative to the zero register.
-        word(code, at.addr).is_some_and(|w| w >> 24 == 0x80 && w & 0x00ff_ffff < 0x80_0000)
+        word(code, at.addr).is_some_and(|w| w >> 21 == 0x400)
     }
     fn code_pointer(&self, value: u64) -> CodeAddr {
         CodeAddr::new(value & 0xffff_fffc, 0)
@@ -139,10 +139,43 @@ impl Architecture for Vr4300 {
             .take_while(|&t| t % 4 == 0 && t.abs_diff(at.addr) < 0x2000)
             .collect()
     }
+    fn alignment(&self, _mode: u8) -> u64 {
+        4
+    }
     fn is_prologue(&self, code: &dyn CodeSource, at: CodeAddr) -> bool {
         let Some(w) = word(code, at.addr) else { return false };
         // A function without a frame begins where the one before it returned.
         let after_return = w != 0 && at.addr.checked_sub(8).and_then(|a| word(code, a)) == Some(RETURN);
         opens_frame(w) || after_return
+    }
+    fn function_start(&self, code: &dyn CodeSource, at: CodeAddr) -> Start {
+        crate::function_start(code, at)
+    }
+    fn follows_end(&self, code: &dyn CodeSource, at: CodeAddr) -> bool {
+        crate::follows_end(code, at)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Word(u32);
+
+    impl CodeSource for Word {
+        fn fetch16(&self, _: u64) -> Option<u16> {
+            Some((self.0 >> 16) as u16)
+        }
+        fn fetch32(&self, _: u64) -> Option<u32> {
+            Some(self.0)
+        }
+    }
+
+    #[test]
+    fn a_byte_load_is_not_a_pointer() {
+        let at = CodeAddr::new(0, 0);
+        // A pointer, then `lb v1, 7(v0)`, which begins with the same byte.
+        assert!(VR4300.is_data(&Word(0x8003_1000), at));
+        assert!(!VR4300.is_data(&Word(0x8043_0007), at));
     }
 }

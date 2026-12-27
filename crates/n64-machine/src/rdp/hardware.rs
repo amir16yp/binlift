@@ -137,34 +137,24 @@ impl Hardware {
         self.batch.push(&record, area);
     }
 
+    /// The card steps the edges itself; here only the pixels that the triangle
+    /// cannot leave are found.
     pub(super) fn triangle(&mut self, r: &Rdp, t: &Triangle) {
-        // The span of each line, worked out here as the edges need 64 bits.
-        let mut spans = vec![];
-        let mut area = lift_gpu::NOTHING;
-        let lines = t.lines(r);
-        let first_line = lines.start;
-        for y in lines {
-            let (x0, x1, major) = t.span(r, y).unwrap_or((0, 0, 0));
-            spans.extend([x0 as u32, x1 as u32, major as u32]);
-            if x0 < x1 {
-                let line = Bounds { left: x0 as u32, top: y as u32, right: x1 as u32, bottom: y as u32 + 1 };
-                area = area.union(line);
-            }
-        }
+        let area = t.bounds(r);
         if area.is_empty() {
             return;
         }
         let state = self.state(r, t.tile);
-        let at = self.batch.data.len() as u32;
-        self.batch.data.extend(spans);
         let gradients = self.batch.data.len() as u32;
         let flat = |g: &Gradient| [g.base as u32, g.dx as u32, g.edge as u32];
         let shade = t.shade.unwrap_or_default();
         let texture = t.texture.unwrap_or_default();
         self.batch.data.extend(shade.iter().chain(&texture).chain([&t.depth]).flat_map(flat));
         let flags = t.shade.is_some() as u32 | (t.texture.is_some() as u32) << 1;
+        let [left, _, right, _] = r.scissor;
+        let [(xl, dl), (xh, dh), (xm, dm)] = t.edges;
         let mut record = [0; STRIDE];
-        record[..12].copy_from_slice(&[
+        record[..22].copy_from_slice(&[
             TRIANGLE,
             state,
             area.left,
@@ -172,16 +162,25 @@ impl Hardware {
             area.top,
             area.bottom,
             flags,
-            at,
+            t.top as u32,
             gradients,
-            first_line as u32,
+            t.middle as u32,
             t.slope,
-            (t.top >> 2) as u32,
+            t.low as u32,
+            xl as u32,
+            dl as u32,
+            xh as u32,
+            dh as u32,
+            xm as u32,
+            dm as u32,
+            t.major_left as u32,
+            left,
+            right.min(r.colour.width),
+            0,
         ]);
         self.note_depth(r);
         self.batch.push(&record, area);
     }
-
     /// Draw what has been collected.
     pub(super) fn flush(&mut self, r: &Rdp, ram: &mut [u8]) {
         let area = self.batch.area();

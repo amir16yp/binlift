@@ -15,24 +15,39 @@ pub struct Options {
     pub pointers: Vec<CodeAddr>,
     /// Treat data words that point at function prologues as entry points.
     pub scan_pointers: bool,
+    /// Look for functions that nothing leads to where known code ends.
+    pub sweep: bool,
     /// For programs that load their code while they run: the number of pictures
     /// to watch them for.
     pub observe: u64,
     /// The disc in the drive meanwhile.
     pub disc: Option<std::path::PathBuf>,
+    /// Hears how far analysis is.
+    pub watch: Option<Watch>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { entries: vec![], pointers: vec![], scan_pointers: true, observe: 7200, disc: None }
+        Options { entries: vec![], pointers: vec![], scan_pointers: true, sweep: true, observe: 7200, disc: None, watch: None }
     }
 }
 
 /// How far back to look for the bounds check of an indirect jump.
 const MAX_PATH: usize = 64;
 
+/// How many bytes before a call to look for the bank switch.
+const MAX_LOOK_BACK: u64 = 24;
+
 /// Longest function considered as a compiler's switch helper.
 const MAX_HELPER: usize = 16;
+
+/// So many guesses in a row may fail before the sweep gives up on a gap. This
+/// gets past the constants and tables between functions, but not far into data.
+const MAX_MISSES: usize = 8;
+
+/// Compilers keep a program's code together, so a function that nothing leads
+/// to, and all it leads to, lies this close to code that something does lead to.
+const NEAR: u64 = 0x8000;
 
 /// Instructions reached from one entry point.
 #[derive(Default)]
@@ -53,9 +68,16 @@ struct Walk {
 struct Walker<'a> {
     arch: &'a dyn Architecture,
     image: &'a Image,
+    watch: Option<Watch>,
 }
 
 impl Walker<'_> {
+    fn report(&self, what: &'static str, done: usize, total: usize) {
+        if let Some(watch) = self.watch {
+            watch(what, done, total);
+        }
+    }
+
     fn walk(&self, entry: CodeAddr, functions: &BTreeSet<CodeAddr>) -> Walk {
         let mut w = Walk::default();
         let mut work = vec![(entry, None)];
@@ -159,7 +181,75 @@ impl Walker<'_> {
             }
             _ => return,
         };
-        w.maybe.extend(self.image.candidates(i.at, addr).into_iter().map(|a| CodeAddr::new(a, i.at.mode)));
+        let mut all = self.image.candidates(i.at, addr);
+        if all.len() > 1 {
+            if let Some(bank) = self.selected_bank(i.at) {
+                if all.iter().any(|a| a >> 16 == bank) {
+                    all.retain(|a| a >> 16 == bank);
+                }
+            }
+        }
+        w.maybe.extend(all.into_iter().map(|a| CodeAddr::new(a, i.at.mode)));
+    }
+
+    /// The bank that the program has just switched to on the way to `at`, if it
+    /// is a constant. Only the Game Boy's bank controllers are understood.
+    fn selected_bank(&self, at: CodeAddr) -> Option<u64> {
+        if self.image.platform != PlatformId::GameBoy {
+            return None;
+        }
+        // The instructions that run into this one, decoded from the bytes
+        // before it: a function that was guessed may start in the middle.
+        let before = (1..=MAX_LOOK_BACK.min(at.addr & 0xffff)).rev().find_map(|back| {
+            let mut run = Vec::new();
+            let mut next = CodeAddr::new(at.addr - back, at.mode);
+            while next.addr < at.addr {
+                let i = self.arch.lift(self.image, next)?;
+                next = i.next();
+                // Calls and traps come back to the instruction after them.
+                let returns = matches!(i.flow, Flow::Call { .. } | Flow::IndirectCall { .. } | Flow::Syscall { .. });
+                if returns || i.falls_through() {
+                    run.push(i);
+                } else {
+                    run.clear();
+                }
+            }
+            (next == at).then_some(run)
+        })?;
+        let mut path = Path::new(self.arch, self.image);
+        path.watch_switch(0x2000..0x3000);
+        let mut bank = None;
+        for i in &before {
+            path.run(&Step { insn: i, taken: false });
+            let Flow::Call { target, .. } = i.flow else {
+                // What is in another bank is taken to return to this one.
+                if matches!(i.flow, Flow::IndirectCall { .. }) {
+                    path.forget();
+                }
+                bank = path.take_switch().unwrap_or(bank);
+                continue;
+            };
+            // A short subroutine may be what does the switching.
+            let mut next = target;
+            let mut returned = false;
+            for _ in 0..MAX_HELPER {
+                let Some(h) = self.arch.lift(self.image, next) else { break };
+                next = h.next();
+                // Writing the bank number is a trap.
+                if !matches!(h.flow, Flow::Next | Flow::Syscall { .. }) {
+                    returned = matches!(h.flow, Flow::Indirect { .. });
+                    break;
+                }
+                path.run(&Step { insn: &h, taken: false });
+            }
+            let switched = path.take_switch();
+            // Longer ones are taken to leave the bank as they found it.
+            if returned {
+                bank = switched.unwrap_or(bank);
+            }
+            path.forget();
+        }
+        bank
     }
 
     /// Symbolic state on arrival at `at`, along the way it was first reached.
@@ -253,28 +343,183 @@ impl Walker<'_> {
         i.flow = Flow::Indirect { target, mode, known: r.targets };
     }
 
+    /// Whether what was walked from a guessed address reads like a function:
+    /// it is made of valid instructions that are nothing else already, never
+    /// runs off into something else, and ends somewhere.
+    fn plausible(
+        &self,
+        w: &Walk,
+        covered: &[std::ops::Range<u64>],
+        near: &[std::ops::Range<u64>],
+        functions: &BTreeSet<CodeAddr>,
+    ) -> bool {
+        let known = |a: CodeAddr| w.insns.contains_key(&a) || functions.contains(&a);
+        !w.hit_undefined
+            && !w.unlikely
+            && w.insns.keys().chain(&w.callees).all(|a| within(near, a.addr) || functions.contains(a))
+            && !w.insns.keys().any(|a| within(covered, a.addr))
+            && w.insns.len() > 1
+            && w.insns.values().any(|i| !i.falls_through())
+            && w.insns.values().all(|i| {
+                let target = match i.flow {
+                    Flow::Jump(t) => self.image.is_executable(t.addr),
+                    _ => true,
+                };
+                target && (!i.falls_through() || known(i.next()))
+            })
+    }
+
+    /// Guess where functions that nothing leads to begin: compilers and
+    /// programmers put them one after another, so look where known code ends.
+    /// `ends` has the addresses at which it does, with the decoder mode.
+    fn sweep(
+        &self,
+        ends: &BTreeSet<CodeAddr>,
+        covered: &[std::ops::Range<u64>],
+        near: &[std::ops::Range<u64>],
+        functions: &BTreeSet<CodeAddr>,
+        rejected: &mut BTreeSet<CodeAddr>,
+    ) -> Vec<CodeAddr> {
+        let mut found = Vec::new();
+        for (number, &end) in ends.iter().enumerate() {
+            self.report("gaps searched for more functions", number, ends.len());
+            let n = covered.partition_point(|r| r.end <= end.addr);
+            if covered.get(n).is_some_and(|r| r.contains(&end.addr)) {
+                continue;
+            }
+            let Some(s) = self.image.segment(end.addr).filter(|s| self.searchable(s)) else { continue };
+            let limit = covered.get(n).map_or(u64::MAX, |r| r.start).min(s.range().end);
+            let align = self.arch.alignment(end.mode);
+            let mut at = end.addr;
+            let mut misses = 0;
+            while at < limit && misses < MAX_MISSES {
+                // Skip what fills the space between functions.
+                let padding = |a: &u64| matches!(s.bytes[(*a - s.addr) as usize], 0 | 0xff);
+                let Some(next) = (at..limit).find(|a| !padding(a)) else { break };
+                at = (next - next % align).max(at);
+                let c = CodeAddr::new(at, end.mode);
+                if !rejected.contains(&c) && !functions.contains(&c) {
+                    if self.plausible(&self.walk(c, functions), covered, near, functions) {
+                        found.push(c);
+                        break;
+                    }
+                    rejected.insert(c);
+                }
+                misses += 1;
+                // Try again after the next instruction that does not go on.
+                while at < limit {
+                    let Some(i) = self.arch.lift(self.image, CodeAddr::new(at, end.mode)) else {
+                        at += align;
+                        break;
+                    };
+                    at = i.next().addr;
+                    if !i.falls_through() {
+                        break;
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// Look all through the code, as Ghidra does, for what reads like the
+    /// start of a function after the end of something else: of the code, the
+    /// constants or the padding before it, or with a pointer to it in data.
+    /// `known` is what is code or constants already.
+    fn pattern_search(
+        &self,
+        known: &[std::ops::Range<u64>],
+        near: &[std::ops::Range<u64>],
+        functions: &BTreeSet<CodeAddr>,
+        rejected: &mut BTreeSet<CodeAddr>,
+        follow_pointers: bool,
+    ) -> Vec<CodeAddr> {
+        let pointed: BTreeSet<CodeAddr> =
+            self.words().filter(|(a, _)| follow_pointers && !within(known, *a)).map(|(_, w)| self.arch.code_pointer(w)).collect();
+        let mut found = Vec::new();
+        // What the candidates so far take up, so that no other starts inside.
+        let mut claimed: BTreeMap<u64, u64> = BTreeMap::new();
+        for s in self.image.segments.iter().filter(|s| self.searchable(s)) {
+            for &mode in self.arch.modes() {
+                let align = self.arch.alignment(mode);
+                for at in (s.range().start.next_multiple_of(align)..s.range().end).step_by(align as usize) {
+                    if at % 0x4_0000 == 0 {
+                        self.report("bytes searched for function starts", (at - s.addr) as usize, s.bytes.len());
+                    }
+                    let c = CodeAddr::new(at, mode);
+                    if within(known, at) || !within(near, at) || claimed.range(..=at).next_back().is_some_and(|(_, &end)| at < end) {
+                        continue;
+                    }
+                    let start = self.arch.function_start(self.image, c);
+                    let likely = start == Start::Anywhere
+                        || start == Start::AfterEnd
+                            && (pointed.contains(&c)
+                                || at.checked_sub(1).is_some_and(|a| within(known, a))
+                                || self.arch.follows_end(self.image, c));
+                    if !likely || functions.contains(&c) || rejected.contains(&c) {
+                        continue;
+                    }
+                    let w = self.walk(c, functions);
+                    if self.plausible(&w, known, near, functions) {
+                        claimed.extend(w.insns.values().map(|i| (i.at.addr, i.next().addr)));
+                        found.push(c);
+                    } else {
+                        rejected.insert(c);
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether guesses may be made in a segment. Memory that changes holds too
+    /// many things that only look like code. The 2600's segments are all ROM;
+    /// some are not marked so because a cartridge's chip answers for a few bytes.
+    fn searchable(&self, s: &Segment) -> bool {
+        let rom = s.read_only || self.image.platform == PlatformId::Atari2600;
+        s.executable && (rom || self.image.volatile.is_empty())
+    }
+
+    /// The aligned words of the image and where they are.
+    fn words(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.image.segments.iter().flat_map(|s| {
+            s.bytes.chunks_exact(4).enumerate().map(|(i, w)| {
+                let w = w.try_into().unwrap();
+                let w = if self.image.big_endian() { u32::from_be_bytes(w) } else { u32::from_le_bytes(w) };
+                (s.addr + 4 * i as u64, w as u64)
+            })
+        })
+    }
+
     fn pointer_candidates(&self, covered: &[std::ops::Range<u64>]) -> Vec<CodeAddr> {
         let in_code = |a: u64| {
             let n = covered.partition_point(|r| r.end <= a);
             covered.get(n).is_some_and(|r| r.contains(&a))
         };
-        let words = self.image.segments.iter().flat_map(|s| {
-            s.bytes
-                .chunks_exact(4)
-                .enumerate()
-                .map(|(i, w)| {
-                    let w = w.try_into().unwrap();
-                    let w = if self.image.big_endian() { u32::from_be_bytes(w) } else { u32::from_le_bytes(w) };
-                    (s.addr + 4 * i as u64, w)
-                })
-        });
-        let found: BTreeSet<CodeAddr> = words
+        let found: BTreeSet<CodeAddr> = self
+            .words()
             .filter(|(a, _)| !in_code(*a))
-            .map(|(_, w)| self.arch.code_pointer(w as u64))
+            .map(|(_, w)| self.arch.code_pointer(w))
             .filter(|t| self.image.is_executable(t.addr) && !in_code(t.addr) && self.arch.is_prologue(self.image, *t))
             .collect();
         found.into_iter().collect()
     }
+}
+
+/// The constant memory that an instruction reads at a fixed address.
+fn constants_read<'a>(image: &'a Image, i: &'a Lifted) -> impl Iterator<Item = std::ops::Range<u64>> + 'a {
+    i.pre.iter().chain(&i.body).filter_map(|s| match s {
+        Stmt::Let(_, ty, Expr::Load(Val::Const(a, _))) if image.read_const_from(i.at, *a, *ty).is_some() => {
+            let a = image.resolve(i.at, *a).unwrap_or(*a);
+            Some(a..a + ty.bytes() as u64)
+        }
+        _ => None,
+    })
+}
+
+/// Whether sorted, merged ranges hold an address.
+fn within(ranges: &[std::ops::Range<u64>], a: u64) -> bool {
+    ranges.get(ranges.partition_point(|r| r.end <= a)).is_some_and(|r| r.start <= a)
 }
 
 fn build(at: CodeAddr, name: String, w: Walk) -> Function {
@@ -339,9 +584,11 @@ fn installed_handlers(p: &Program, arch: &dyn Architecture, vectors: &[u64], ima
 }
 
 pub fn discover(arch: &dyn Architecture, platform: &dyn Platform, image: &Image, opts: &Options) -> Program {
-    let p = discover_from(arch, image, opts);
+    // Guesses must not count as installing handlers, so they come last.
+    let plain = Options { sweep: false, ..opts.clone() };
+    let p = discover_from(arch, image, &plain);
     let handlers = installed_handlers(&p, arch, platform.vectors(), image);
-    if handlers.is_empty() {
+    if handlers.is_empty() && !opts.sweep {
         return p;
     }
     let mut opts = opts.clone();
@@ -350,12 +597,19 @@ pub fn discover(arch: &dyn Architecture, platform: &dyn Platform, image: &Image,
 }
 
 fn discover_from(arch: &dyn Architecture, image: &Image, opts: &Options) -> Program {
-    let walker = Walker { arch, image };
+    let walker = Walker { arch, image, watch: opts.watch };
     let names: HashMap<CodeAddr, &str> = image.functions.iter().map(|s| (s.at, s.name.as_str())).collect();
 
     let mut functions = BTreeSet::new();
     let mut covered = Vec::new();
     let mut rejected = BTreeSet::new();
+    let mut ends = BTreeSet::new();
+    let mut table_data = Vec::new();
+    // Constants that instructions read from among the code.
+    let mut pools = Vec::new();
+    // The functions there were before any guessing.
+    let mut sure = None;
+    let mut near = Vec::new();
     let mut work: Vec<CodeAddr> = vec![image.entry];
     work.extend(image.functions.iter().map(|s| s.at));
     work.extend(&opts.entries);
@@ -368,8 +622,12 @@ fn discover_from(arch: &dyn Architecture, image: &Image, opts: &Options) -> Prog
                 continue;
             }
             functions.insert(f);
+            walker.report("functions found", functions.len(), 0);
             let w = walker.walk(f, &functions);
             covered.extend(w.insns.values().map(|i| i.at.addr..i.next().addr));
+            table_data.extend(w.tables.iter().flat_map(|t| t.data.iter().cloned()));
+            ends.extend(w.insns.values().filter(|i| !i.falls_through()).map(|i| i.next()));
+            pools.extend(w.insns.values().flat_map(|i| constants_read(image, i)));
             work.extend(w.callees);
             for c in w.maybe {
                 if functions.contains(&c) || rejected.contains(&c) {
@@ -404,30 +662,41 @@ fn discover_from(arch: &dyn Architecture, image: &Image, opts: &Options) -> Prog
                 }
             }
         }
+        // Guesses come once nothing else is left to follow, the surer first.
+        if work.is_empty() && opts.sweep {
+            if sure.is_none() {
+                sure = Some(functions.clone());
+                let around = covered.iter().map(|r| r.start.saturating_sub(NEAR)..r.end.saturating_add(NEAR));
+                near = merge(around.collect());
+            }
+            let taken = merge(covered.iter().chain(&table_data).chain(&pools).cloned().collect());
+            work = walker.pattern_search(&taken, &near, &functions, &mut rejected, opts.scan_pointers);
+            if work.is_empty() {
+                work = walker.sweep(&ends, &taken, &near, &functions, &mut rejected);
+            }
+        }
         if work.is_empty() {
             break;
         }
     }
 
     // Then rebuild them all with complete knowledge of the boundaries.
-    let mut p = Program { entry: image.entry, functions: BTreeMap::new(), literal_pools: vec![], jump_tables: vec![] };
+    let mut p = Program { entry: image.entry, functions: BTreeMap::new(), literal_pools: vec![], jump_tables: vec![], guessed: BTreeSet::new() };
+    if let Some(sure) = sure {
+        p.guessed = functions.difference(&sure).copied().collect();
+    }
     let mut tables = BTreeMap::new();
-    for &f in &functions {
+    for (number, &f) in functions.iter().enumerate() {
+        walker.report("functions rebuilt", number, functions.len());
         let mut w = walker.walk(f, &functions);
         if w.insns.is_empty() {
             continue;
         }
-        tables.extend(std::mem::take(&mut w.tables).into_iter().map(|t| (t.at, t)));
-        for i in w.insns.values() {
-            for s in i.pre.iter().chain(&i.body) {
-                if let Stmt::Let(_, ty, Expr::Load(Val::Const(a, _))) = s {
-                    if image.read_const_from(i.at, *a, *ty).is_some() {
-                        let a = image.resolve(i.at, *a).unwrap_or(*a);
-                        p.literal_pools.push(a..a + ty.bytes() as u64);
-                    }
-                }
-            }
-        }
+        // What a guess reads is not taken to be anything but data.
+        let guessed = p.guessed.contains(&f);
+        let found = std::mem::take(&mut w.tables);
+        tables.extend(found.into_iter().filter(|_| !guessed).map(|t| (t.at, t)));
+        p.literal_pools.extend(w.insns.values().filter(|_| !guessed).flat_map(|i| constants_read(image, i)));
         let name = names.get(&f).map_or_else(|| format!("sub_{:08x}", f.addr), |n| n.to_string());
         p.functions.insert(f, build(f, name, w));
     }

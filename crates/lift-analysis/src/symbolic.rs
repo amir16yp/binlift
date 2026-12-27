@@ -78,6 +78,10 @@ pub struct Path<'a> {
     from: CodeAddr,
     /// Conditions known to hold (true) or fail (false) on this path.
     conds: Vec<(Id, bool)>,
+    /// Addresses that switch banks when written.
+    switch: Range<u64>,
+    /// The latest write there, and the value if it is a constant.
+    switched: Option<Option<u64>>,
 }
 
 impl<'a> Path<'a> {
@@ -92,7 +96,26 @@ impl<'a> Path<'a> {
             bytes: HashMap::new(),
             from,
             conds: vec![],
+            switch: 0..0,
+            switched: None,
         }
+    }
+
+    /// Notice what is written to these addresses.
+    pub fn watch_switch(&mut self, addresses: Range<u64>) {
+        self.switch = addresses;
+    }
+
+    /// The bank selected by the latest such write, `Some(None)` if it is not
+    /// known which, and `None` if there was no write since the last call.
+    pub fn take_switch(&mut self) -> Option<Option<u64>> {
+        self.switched.take()
+    }
+
+    /// Something else ran, so nothing is known about the registers.
+    pub fn forget(&mut self) {
+        self.regs.clear();
+        self.bytes.clear();
     }
 
     fn push(&mut self, n: Node) -> Id {
@@ -253,6 +276,9 @@ impl<'a> Path<'a> {
                 }
                 Stmt::Store { addr, val } => {
                     let (a, v) = (self.val(tmps, *addr), self.val(tmps, *val));
+                    if self.constant(a).is_some_and(|a| self.switch.contains(&a)) {
+                        self.switched = Some(self.constant(v).filter(|_| guard.is_none()));
+                    }
                     match (val.ty(), guard) {
                         (Ty::I8, None) => _ = self.bytes.insert(a, v),
                         (Ty::I8, Some(_)) => _ = self.bytes.remove(&a),
@@ -321,7 +347,9 @@ impl<'a> Path<'a> {
                 (leaf, ty, false)
             }
             (Some(_), Some(_)) => {
-                let (at, ty, below) = self.checked_value(&[target, mode])?;
+                let Some((at, ty, below)) = self.checked_value(&[target, mode]) else {
+                    return self.through_table(i.at, target, mode);
+                };
                 cone = below;
                 (at, ty, true)
             }
@@ -338,7 +366,13 @@ impl<'a> Path<'a> {
                 let value = || self.eval_node(self.nodes[n], |i| values[i], Image::read_table_from);
                 values[n] = if n == leaf { Some(x) } else { value() };
             }
-            let excluded = self.conds.iter().any(|&(c, want)| values[c].is_some_and(|v| (v != 0) != want));
+            // A condition that is constant says nothing about the index. It can
+            // contradict the path: inside a loop, the way first found may take a
+            // branch that only a later pass takes.
+            let excluded = self
+                .conds
+                .iter()
+                .any(|&(c, want)| self.constant(c).is_none() && values[c].is_some_and(|v| (v != 0) != want));
             if excluded {
                 continue;
             }
@@ -360,6 +394,14 @@ impl<'a> Path<'a> {
             }
             bounded = x < window - 1;
             feasible.push((t, reads));
+        }
+
+        // Trying values of the unknown finds only some entries, or none, if
+        // nothing bounds it and another table picks the entry.
+        if !bounded || feasible.is_empty() {
+            if let Some(all) = self.through_table(i.at, target, mode) {
+                return Some(all);
+            }
         }
 
         let mut out = Resolved { targets: vec![], elsewhere: vec![], table: vec![], constant: false };
@@ -407,6 +449,50 @@ impl<'a> Path<'a> {
         out.table = program::merge(out.table);
         // One lone entry of an unbounded "table" is no evidence at all.
         (out.targets.len() + out.elsewhere.len() >= if bounded { 1 } else { 2 }).then_some(out)
+    }
+
+    /// A jump through a table of addresses, at an offset that is itself read
+    /// from a table of bytes or halfwords: `table[small[n]]`. What `n` can be
+    /// may be unknown, but the addresses stand one after another, so all of
+    /// them are taken, up to the first that cannot be code.
+    fn through_table(&self, from: CodeAddr, target: Id, mode: Id) -> Option<Resolved> {
+        let cone = self.cone(target);
+        // The load of an address at a constant plus what another load gave.
+        let (entry, offset, size) = cone.iter().find_map(|&n| {
+            let Node::Load(address, ty) = self.nodes[n] else { return None };
+            let Node::Bin(BinOp::Add, _, offset, base) = self.nodes[address] else { return None };
+            self.constant(base)?;
+            let mut at = offset;
+            // Widening, and scaling to the size of an entry.
+            loop {
+                match self.nodes[at] {
+                    Node::Cast(_, _, _, x) => at = x,
+                    Node::Bin(BinOp::Shl, _, x, by) if self.constant(by).is_some() => at = x,
+                    Node::Load(_, small) if small.bytes() < ty.bytes() => return Some((n, offset, u64::from(ty.bytes()))),
+                    _ => return None,
+                }
+            }
+        })?;
+
+        let mut out = Resolved { targets: vec![], elsewhere: vec![], table: vec![], constant: false };
+        let mut values: Vec<Option<u64>> = vec![None; self.nodes.len()];
+        for index in 0..MAX_UNBOUNDED as u64 {
+            for n in 0..self.nodes.len() {
+                let value = || self.eval_node(self.nodes[n], |i| values[i], Image::read_table_from);
+                values[n] = if n == offset { Some(index * size) } else { value() };
+            }
+            let Some(Ok(t)) = values[target].zip(values[mode]).and_then(|(a, m)| self.locate(from, a, m as u8)) else {
+                break;
+            };
+            let Node::Load(address, _) = self.nodes[entry] else { return None };
+            let read = self.image.resolve(from, values[address]?)?;
+            out.table.push(read..read + size);
+            if !out.targets.contains(&t) {
+                out.targets.push(t);
+            }
+        }
+        out.table = program::merge(out.table);
+        (out.targets.len() >= 2).then_some(out)
     }
 
     /// A value that the path compares with a constant and that is all `roots`

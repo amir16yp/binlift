@@ -101,13 +101,20 @@ impl Architecture for W65816 {
     }
 }
 
-fn disassemble(code: &dyn CodeSource, at: CodeAddr) -> Option<String> {
+/// The instruction at `at`: its operation, addressing mode, operand as one
+/// number, and how many bytes the operand takes.
+pub fn decode(code: &dyn CodeSource, at: CodeAddr) -> Option<(Op, Mode, u32, u32)> {
     let (op, mode) = TABLE[code.fetch8(at.addr)? as usize];
     let len = mode.operand_bytes(at.mode & state::MODE_M != 0, at.mode & state::MODE_X != 0);
     let mut v = 0u32;
     for n in 0..len {
         v |= (code.fetch8(at.addr + 1 + n as u64)? as u32) << (8 * n);
     }
+    Some((op, mode, v, len))
+}
+
+fn disassemble(code: &dyn CodeSource, at: CodeAddr) -> Option<String> {
+    let (op, mode, v, len) = decode(code, at)?;
     let name = op.name();
     let relative = |off: u16| (at.addr as u16).wrapping_add(1 + len as u16).wrapping_add(off);
     Some(match mode {

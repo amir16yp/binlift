@@ -1,4 +1,5 @@
-//! The settings menu, where keys and gamepad buttons are bound to actions.
+//! The settings menu, where keys and gamepad buttons are bound to actions, and
+//! the performance display is turned on and off.
 //!
 //! It draws into a plain pixel buffer and is fed key names, gamepad buttons and
 //! clicks, so it looks and works the same on every system and with every
@@ -26,9 +27,12 @@ const ADD_X: usize = 316;
 const CLEAR_X: usize = 334;
 const FOOTER_TOP: usize = 209;
 const NEXT: &str = "Next player";
-const FOOTER: [(&str, usize); 4] = [("Defaults", 16), (NEXT, 92), ("Save", 220), ("Cancel", 290)];
+/// The entry that switches the performance display, labelled by its state.
+const HUD: &str = "HUD: off";
+const HUD_ON: &str = "HUD: on";
+const FOOTER: [(&str, usize); 5] = [("Defaults", 16), (NEXT, 80), ("Save", 166), ("Cancel", 208), (HUD, 284)];
 /// For platforms with a single player.
-const SHORT_FOOTER: [(&str, usize); 3] = [FOOTER[0], FOOTER[2], FOOTER[3]];
+const SHORT_FOOTER: [(&str, usize); 4] = [FOOTER[0], FOOTER[2], FOOTER[3], FOOTER[4]];
 const HINT_TOP: usize = 227;
 
 const BACK: u32 = 0x1b1e27;
@@ -50,6 +54,8 @@ pub enum Outcome {
 pub struct Menu<'a> {
     controller: &'a Controller,
     pub bindings: Bindings,
+    /// Whether the performance display is to be shown.
+    pub hud: bool,
     player: usize,
     /// A row of the player, or past those an entry of the footer.
     selected: usize,
@@ -64,9 +70,9 @@ pub struct Menu<'a> {
 }
 
 impl<'a> Menu<'a> {
-    pub fn new(controller: &'a Controller, bindings: Bindings) -> Menu<'a> {
+    pub fn new(controller: &'a Controller, bindings: Bindings, hud: bool) -> Menu<'a> {
         let pixels = vec![0; WIDTH * HEIGHT];
-        Menu { controller, bindings, player: 0, selected: 0, page: 0, capture: None, error: None, pixels }
+        Menu { controller, bindings, hud, player: 0, selected: 0, page: 0, capture: None, error: None, pixels }
     }
 
     /// The rows of the player among all bindings.
@@ -215,6 +221,7 @@ impl<'a> Menu<'a> {
                 self.page = 0;
                 self.selected = self.rows() + footer;
             }
+            HUD => self.hud = !self.hud,
             "Save" => return Outcome::Save,
             _ => return Outcome::Cancel,
         }
@@ -257,6 +264,7 @@ impl<'a> Menu<'a> {
         for (i, (label, at)) in self.footer().iter().copied().enumerate() {
             let back = if self.selected == self.rows() + i { SELECTED } else { PANEL };
             self.fill(footer_box(label, at), FOOTER_TOP..FOOTER_TOP + ROW, back);
+            let label = if label == HUD && self.hud { HUD_ON } else { label };
             self.text(at + 6, FOOTER_TOP + 3, label, TEXT);
         }
         let (hint, color) = match &self.error {
@@ -299,7 +307,7 @@ mod tests {
     use crate::{Action, Button, MAX_PLAYERS};
 
     fn menu() -> Menu<'static> {
-        Menu::new(&PAD, Bindings::defaults(&PAD))
+        Menu::new(&PAD, Bindings::defaults(&PAD), false)
     }
     fn row_y(row: usize) -> usize {
         ROWS_TOP + row * ROW + 5
@@ -363,7 +371,7 @@ mod tests {
         assert_eq!((m.player, m.selected), (0, 6), "back at the first, on the same button");
 
         let single = Controller { players: &[&[Button::A]], ..PAD };
-        let mut m = Menu::new(&single, Bindings::defaults(&single));
+        let mut m = Menu::new(&single, Bindings::defaults(&single), false);
         assert_eq!(m.click(FOOTER[1].1 + 2, FOOTER_TOP + 2), Outcome::Stay);
         assert_eq!(m.click(FOOTER[2].1 + 2, FOOTER_TOP + 2), Outcome::Save);
     }
@@ -388,10 +396,28 @@ mod tests {
     }
 
     #[test]
+    fn performance_display() {
+        let mut m = menu();
+        assert_eq!(m.click(FOOTER[4].1 + 2, FOOTER_TOP + 2), Outcome::Stay);
+        assert!(m.hud);
+        // Defaults are about bindings only.
+        m.click(FOOTER[0].1 + 2, FOOTER_TOP + 2);
+        assert!(m.hud);
+        // The last entry of the footer, also without a mouse.
+        for _ in 0..FOOTER.len() {
+            m.key("Right");
+        }
+        m.pad(PadInput::South);
+        assert!(!m.hud);
+        let boxes: Vec<_> = FOOTER.iter().map(|&(label, at)| footer_box(label, at)).collect();
+        assert!(boxes.windows(2).all(|b| b[0].end <= b[1].start) && boxes[4].end <= WIDTH);
+    }
+
+    #[test]
     fn the_largest_controller_fits() {
         const EACH: &[Button] = &Button::ALL;
         let all = Controller { players: &[EACH; MAX_PLAYERS], ..PAD };
-        let mut m = Menu::new(&all, Bindings::defaults(&all));
+        let mut m = Menu::new(&all, Bindings::defaults(&all), true);
         assert_eq!(m.bindings.0[m.rows() - 1].action, Action::Quit);
         m.bindings.0[0].keys = vec!["RightBracket".into(); 20];
         m.error = Some("long ".repeat(50));
@@ -408,7 +434,7 @@ mod tests {
     fn pages() {
         const EACH: &[Button] = &Button::ALL;
         let all = Controller { players: &[EACH; 2], ..PAD };
-        let mut m = Menu::new(&all, Bindings::defaults(&all));
+        let mut m = Menu::new(&all, Bindings::defaults(&all), false);
         let rows = m.rows();
         assert_eq!(m.pages(), 2);
 

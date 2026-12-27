@@ -12,6 +12,7 @@ mod rsp;
 mod saves;
 
 pub use machine::{Machine, Program};
+pub use rsp::recompile::source as recompile_rsp;
 
 use lift_core::Image;
 use lift_runtime::{Button, Config, Controller, Host};

@@ -1,6 +1,10 @@
 //! The picture processor. Each line is drawn in one piece when its pixels
 //! have been sent out, with the registers as they are then.
 
+mod hardware;
+
+use hardware::Hardware;
+
 pub const WIDTH: usize = 160;
 pub const HEIGHT: usize = 144;
 /// Ticks per line and lines per picture.
@@ -56,6 +60,8 @@ pub struct Ppu {
     pub hblanks: u32,
     pub frame_done: bool,
     pub pixels: Vec<u32>,
+    /// The graphics card, if it draws.
+    hardware: Option<Box<Hardware>>,
 }
 
 impl Ppu {
@@ -88,6 +94,20 @@ impl Ppu {
             hblanks: 0,
             frame_done: false,
             pixels: vec![0xffffff; WIDTH * HEIGHT],
+            hardware: None,
+        }
+    }
+
+    /// Draw with the graphics card from now on. Returns its name.
+    pub fn use_hardware(&mut self) -> Result<&'static str, String> {
+        self.hardware = Some(Box::new(Hardware::new()?));
+        Ok(lift_gpu::Rasterizer::adapter().unwrap_or("the graphics card"))
+    }
+
+    /// Complete the lines that the graphics card has yet to draw.
+    pub fn complete(&mut self) {
+        if let Some(h) = &mut self.hardware {
+            h.draw(&mut self.pixels);
         }
     }
 
@@ -114,6 +134,8 @@ impl Ppu {
         let at = self.next;
         if !self.on() {
             // Pictures go on, white, so that the host keeps being served.
+            // Lines from before must not be drawn over the white.
+            self.complete();
             self.pixels.fill(0xffffff);
             self.frame_done = true;
             self.next = at + LINE * LINES as u64;
@@ -245,6 +267,13 @@ impl Ppu {
         // Turning off the background of the original leaves it white.
         let background = self.colour || self.lcdc & 1 != 0;
         let window = background && self.lcdc & 0x20 != 0 && self.window_reached && self.wx < 167;
+
+        if let Some(mut h) = self.hardware.take() {
+            h.line(self, window);
+            self.hardware = Some(h);
+            self.window_line = self.window_line.wrapping_add(window as u8);
+            return;
+        }
 
         let mut line = [(0usize, 0u8); WIDTH];
         if background {

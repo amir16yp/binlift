@@ -7,6 +7,7 @@
 
 mod bus;
 mod eeprom;
+mod svp;
 mod vdp;
 mod ym2612;
 mod z80;
@@ -17,11 +18,11 @@ use eeprom::Eeprom;
 use lift_core::eval::{Evaluator, Host as Guest, Next};
 use lift_core::{Architecture, CodeAddr, CodeSource, Lifted, RegId, Ty};
 use lift_m68k::{State, BCD, CLOCKS_PER_CYCLE, CPU, STOP, TRAP};
-use lift_megadrive::Header;
+use lift_megadrive::{Header, BEYOND, MAX_ROM, PAGE, PLACES};
 use lift_runtime::abi::Program;
 use lift_runtime::sound::Sample;
 use lift_runtime::{Button, Config, Controller, Explorer, Frame, Host};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::rc::Rc;
 pub use vdp::WIDTH;
@@ -56,6 +57,8 @@ struct Cached {
 #[derive(Default)]
 struct Watch {
     arrivals: BTreeSet<u32>,
+    /// Arrivals in switched banks, by place and bank.
+    switched: BTreeMap<(usize, usize), BTreeSet<u32>>,
     expected: u32,
 }
 
@@ -70,6 +73,8 @@ pub struct Machine {
     host: Host,
     stop: bool,
     program: Program,
+    /// The numbers of the lifted pieces for switched banks, by place and bank.
+    places: HashMap<(usize, usize), u64>,
     cache: Vec<Option<Cached>>,
     eval: Evaluator,
     sound: Vec<Sample>,
@@ -128,9 +133,16 @@ fn is_device(a: u32) -> bool {
 
 impl Machine {
     pub fn new(program: Program, mut config: Config) -> Result<Box<Machine>, String> {
-        let bus = console(&program, &mut config)?;
+        let mut bus = console(&program, &mut config)?;
         let height = bus.vdp.height;
         let host = Host::open(config, CONTROLLER, WIDTH, height)?;
+        if !host.config.software {
+            match bus.vdp.use_hardware() {
+                Ok(name) if host.config.verbose => lift_runtime::report!("drawing on {name}"),
+                Ok(_) => {}
+                Err(e) => lift_runtime::report!("drawing without the graphics card: {e}"),
+            }
+        }
         Ok(Self::with_host(program, bus, host))
     }
 
@@ -141,6 +153,7 @@ impl Machine {
             deadline: 0,
             host,
             stop: false,
+            places: places(&program),
             program,
             cache: std::iter::repeat_with(|| None).take(CACHE).collect(),
             eval: Evaluator::default(),
@@ -226,7 +239,9 @@ impl Machine {
         self.bus.sync(now);
         self.deadline = self.deadline.wrapping_add(self.bus.take_stall());
         if std::mem::take(&mut self.bus.vdp.frame_ready) {
+            self.bus.vdp.complete();
             let frame = Frame { width: WIDTH, height: self.bus.vdp.height, pixels: &self.bus.vdp.pixels };
+            self.host.interpreted(self.interpreted);
             match self.host.present(frame) {
                 Some(inputs) => self.bus.set_input(&inputs),
                 None => self.stop = true,
@@ -234,6 +249,9 @@ impl Machine {
             self.sound.clear();
             self.bus.take_sound(now, &mut self.sound);
             self.host.play(&self.sound);
+            if lift_runtime::system::autosave_due(self.host.frame) {
+                self.write_save();
+            }
         }
     }
 
@@ -296,21 +314,30 @@ impl Machine {
         }
     }
 
-    pub fn run(&mut self) {
-        self.run_until(None);
+    /// Write what the console keeps without power, if the program changed it.
+    fn write_save(&mut self) {
         let memory = self.bus.save.as_ref().filter(|s| s.written).map(|s| &s.bytes);
         let chip = self.bus.eeprom.as_ref().filter(|e| e.written).map(|e| &e.bytes);
         if let (Some(path), Some(bytes)) = (&self.host.config.save, memory.or(chip)) {
-            if let Err(e) = std::fs::write(path, bytes) {
-                eprintln!("cannot write {}: {e}", path.display());
+            if let Err(e) = lift_runtime::system::write_file(path, bytes) {
+                lift_runtime::report!("cannot write {}: {e}", path.display());
             }
         }
+    }
+
+    pub fn run(&mut self) {
+        self.run_until(None);
+        self.write_save();
         if self.host.config.verbose {
-            eprintln!("{} frames, {} instructions interpreted", self.host.frame, self.interpreted);
+            lift_runtime::report!("{} frames, {} instructions interpreted", self.host.frame, self.interpreted);
+            if let Some(p) = &self.bus.svp {
+                let [native, stepped] = p.native.ran;
+                lift_runtime::report!("SVP: {native} instructions recompiled, {stepped} interpreted");
+            }
             let mut missed: Vec<_> = self.missed.iter().collect();
             missed.sort_by_key(|(k, n)| (std::cmp::Reverse(**n), **k));
             for (entry, n) in missed.iter().take(20) {
-                eprintln!("  {n:>10} from {entry:#08x}");
+                lift_runtime::report!("  {n:>10} from {entry:#08x}");
             }
         }
     }
@@ -337,7 +364,12 @@ impl Machine {
             if until == Some(at) {
                 return;
             }
-            if let Some(f) = self.program.lookup(at as u64) {
+            let key = if self.bus.remapped(at) {
+                self.places.get(&(at as usize / PAGE, self.bus.bank_at(at))).map(|n| n << 32 | at as u64)
+            } else {
+                Some(at as u64)
+            };
+            if let Some(f) = key.and_then(|k| self.program.lookup(k)) {
                 // SAFETY: `f` was emitted for this ABI and gets a pointer
                 // valid for the whole machine, derived from `self`.
                 unsafe { f(self as *mut Machine as *mut c_void) };
@@ -381,7 +413,11 @@ impl Machine {
         let returns = first == 0x4e73;
         if let Some(w) = &mut self.watch {
             if at != w.expected {
-                w.arrivals.insert(at);
+                if self.bus.remapped(at) {
+                    w.switched.entry((at as usize / PAGE, self.bus.bank_at(at))).or_default().insert(at);
+                } else {
+                    w.arrivals.insert(at);
+                }
             }
             w.expected = at + insn.size;
         }
@@ -411,19 +447,27 @@ impl Machine {
     }
 
     fn crash(&mut self, what: &str) {
-        eprintln!("guest stopped: {what}");
+        lift_runtime::report!("guest stopped: {what}");
         let c = &self.cpu;
-        eprintln!("  d {:08x?}\n  a {:08x?}\n  sr {:04x}", c.d, c.a, c.sr());
+        lift_runtime::report!("  d {:08x?}\n  a {:08x?}\n  sr {:04x}", c.d, c.a, c.sr());
         self.stop = true;
         self.cpu.pc = STOPPED;
     }
 }
 
+/// The pieces lifted for switched banks, as [`PLACES`] lists them.
+fn places(program: &Program) -> HashMap<(usize, usize), u64> {
+    let list = program.data.iter().find(|d| d.0 == PLACES).map_or(&[][..], |d| d.1);
+    let word = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
+    list.as_chunks::<8>().0.iter().zip(1..).map(|(c, n)| ((word(c), word(&c[4..])), n)).collect()
+}
+
 /// The hardware for a program, as its cartridge and the options ask.
 fn console(program: &Program, config: &mut Config) -> Result<Bus, String> {
     let mut rom = vec![];
-    for (addr, bytes) in &program.data {
-        let at = *addr as usize;
+    for (addr, bytes) in program.data.iter().filter(|d| d.0 != PLACES) {
+        // What only shows after switching banks follows the first 4 MB.
+        let at = if *addr >= BEYOND { MAX_ROM + (*addr - BEYOND) as usize } else { *addr as usize };
         rom.resize(rom.len().max(at + bytes.len()), 0xff);
         rom[at..at + bytes.len()].copy_from_slice(bytes);
     }
@@ -451,7 +495,10 @@ fn console(program: &Program, config: &mut Config) -> Result<Bus, String> {
     let size = rom.len();
     let mut bus = Bus::new(rom, clock, pal, overseas);
     bus.six_buttons = six;
-    let saved = config.save.as_ref().and_then(|p| std::fs::read(p).ok());
+    if is_svp(&bus.rom) {
+        bus.add_svp();
+    }
+    let saved = config.save.as_ref().and_then(|p| lift_runtime::system::read_file(p));
     match header.save {
         _ if header.eeprom.is_some() => bus.eeprom = header.eeprom.map(|chip| Eeprom::new(chip, saved)),
         Some(at) => {
@@ -467,21 +514,56 @@ fn console(program: &Program, config: &mut Config) -> Result<Bus, String> {
     Ok(bus)
 }
 
+/// Whether a cartridge has the SVP on its board: Virtua Racing.
+fn is_svp(rom: &[u8]) -> bool {
+    let product = rom.get(0x180..0x18e).unwrap_or_default();
+    let named = [&b"MK-1229"[..], b"G-7001"].iter().any(|n| product.windows(n.len()).any(|w| w == *n));
+    named || rom.get(0x1c8..0x1ca) == Some(b"SV")
+}
+
+/// Recompile the SVP code of a program to LLVM IR: what a trial run of
+/// `frames` pictures enters, and what that leads to. `None` without an SVP.
+pub fn recompile_coprocessor(program: Program, frames: u64) -> Result<Option<(&'static str, &'static str, String)>, String> {
+    let mut config = Config { frames: Some(frames), headless: true, mute: true, software: true, ..Config::default() };
+    let mut bus = console(&program, &mut config)?;
+    let Some(p) = &mut bus.svp else { return Ok(None) };
+    p.native.seen = Some(Default::default());
+    p.chip.watch();
+    let host = Host::with_backend(config, Box::new(Explorer::default()));
+    let mut m = Machine::with_host(program, bus, host);
+    m.run();
+    let Some(p) = &mut m.bus.svp else { return Ok(None) };
+    let seen = p.native.seen.take().unwrap_or_default();
+    let images = p.chip.images();
+    let rom = &m.bus.rom;
+    let ir = lift_runtime::chip::recompile::<svp::Svp>("blrt_svp_steps", 256, &seen, |at| svp::decode(rom, &images, at));
+    Ok(ir.map(|ir| ("SVP", "svp", ir)))
+}
+
 /// Run a program, lifted or not, until the host stops it.
 pub fn play(program: Program, config: Config) -> Result<(), String> {
     Machine::new(program, config)?.run();
     Ok(())
 }
 
-/// Interpret a program for some pictures and report where it went other than
-/// straight on: the addresses that lifted code should be able to start at.
-pub fn observe(program: Program, frames: u64) -> Result<Vec<CodeAddr>, String> {
-    let mut config = Config { frames: Some(frames), headless: true, mute: true, ..Config::default() };
+/// What a trial run saw.
+pub struct Observed {
+    /// Where control arrived other than straight on.
+    pub arrivals: Vec<CodeAddr>,
+    /// The same in switched banks: the place, the bank in it, and where.
+    pub switched: Vec<(usize, usize, Vec<CodeAddr>)>,
+}
+
+/// Run a program without lifted code and note what it does.
+pub fn observe(program: Program, frames: u64) -> Result<Observed, String> {
+    let mut config = Config { frames: Some(frames), headless: true, mute: true, software: true, ..Config::default() };
     let bus = console(&program, &mut config)?;
     let host = Host::with_backend(config, Box::new(Explorer::default()));
     let mut m = Machine::with_host(program, bus, host);
     m.watch = Some(Watch::default());
     m.run();
-    let arrivals = m.watch.take().map(|w| w.arrivals).unwrap_or_default();
-    Ok(arrivals.into_iter().map(|a| CodeAddr::new(a as u64, 0)).collect())
+    let watch = m.watch.take().unwrap_or_default();
+    let code = |a: BTreeSet<u32>| a.into_iter().map(|a| CodeAddr::new(a as u64, 0)).collect();
+    let switched = watch.switched.into_iter().map(|((place, bank), a)| (place, bank, code(a))).collect();
+    Ok(Observed { arrivals: code(watch.arrivals), switched })
 }

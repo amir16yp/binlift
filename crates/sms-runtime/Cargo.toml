@@ -6,6 +6,7 @@ edition.workspace = true
 
 [dependencies]
 lift-core.workspace = true
+lift-gpu.workspace = true
 lift-runtime.workspace = true
 lift-sms.workspace = true
 lift-z80.workspace = true

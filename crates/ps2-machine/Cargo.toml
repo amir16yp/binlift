@@ -1,0 +1,16 @@
+[package]
+name = "ps2-machine"
+description = "The PlayStation 2 around the CPU: kernel, DMA, graphics synthesizer, timers, and dispatch to lifted code"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lift-core.workspace = true
+lift-gpu.workspace = true
+lift-mips.workspace = true
+lift-ps1.workspace = true
+lift-ps2.workspace = true
+lift-runtime.workspace = true
+
+[lints]
+workspace = true

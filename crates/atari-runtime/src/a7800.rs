@@ -7,7 +7,7 @@ use crate::palette::rgb;
 use crate::pokey::Pokey;
 use crate::riot::Riot;
 use crate::tia_sound::TiaSound;
-use lift_atari::a7800::{canonical, Cart, Low};
+use lift_atari::a7800::{canonical, Board, Cart, Low};
 use lift_atari::HEADER;
 use lift_runtime::sound::Sample;
 use lift_runtime::{Button, Controller, Frame, Inputs};
@@ -81,15 +81,15 @@ impl Atari7800 {
     fn new(data: &Data) -> Result<Atari7800, String> {
         let cart = crate::header(data).and_then(Cart::from_header).ok_or("no cartridge description")?;
         let place = |a: u64| {
-            let a = a as usize;
-            if cart.banked {
-                (a >> 16) * 0x4000 + (a & 0x3fff)
-            } else {
+            let (a, size) = (a as usize, cart.bank_size());
+            if cart.board == Board::Flat {
                 a
+            } else {
+                (a >> 16) * size + (a & (size - 1))
             }
         };
         let rom = collect(data, |a| (a < HEADER).then(|| place(a)));
-        if rom.len() < 0x8000 || !cart.banked && rom.len() != 0x1_0000 {
+        if rom.len() < 0x8000 || cart.board == Board::Flat && rom.len() != 0x1_0000 {
             return Err("the ROM is incomplete".into());
         }
         Ok(Atari7800 {
@@ -115,7 +115,7 @@ impl Atari7800 {
             stall: 0,
             buttons: [[false; 2]; 2],
             sound: TiaSound::new(),
-            pokey: cart.pokey.then(Pokey::new),
+            pokey: (cart.pokey != 0).then(Pokey::new),
             mix: vec![],
         })
     }
@@ -129,12 +129,45 @@ impl Atari7800 {
         }
     }
 
+    /// The bank at an address in ROM, of the cartridge's size.
     fn rom_bank(&self, a: u16) -> usize {
-        let last = self.rom.len() / 0x4000 - 1;
-        match a >> 14 {
-            1 => last - 1,
-            2 => self.bank,
-            _ => last,
+        let last = self.rom.len() / self.cart.bank_size() - 1;
+        match self.cart.board {
+            Board::Activision => match a >> 13 {
+                2 => 12,
+                3 => 13,
+                4 => 14,
+                5 => self.bank * 2,
+                6 => self.bank * 2 + 1,
+                _ => 15,
+            },
+            Board::Absolute if a < 0x8000 => self.bank,
+            Board::Absolute => (a >> 14) as usize,
+            _ => match a >> 14 {
+                1 if self.cart.low == Low::First => 0,
+                1 => last - 1,
+                2 => self.bank,
+                _ => last,
+            },
+        }
+    }
+
+    /// Whether an address shows ROM of a cartridge that switches banks.
+    fn banked_rom(&self, a: u16) -> bool {
+        match self.cart.board {
+            Board::Flat => false,
+            Board::SuperGame => a >= 0x8000 || a >= 0x4000 && matches!(self.cart.low, Low::Rom | Low::First),
+            _ => a >= 0x4000,
+        }
+    }
+
+    /// The cartridge RAM at an address, if there is any.
+    fn cart_ram_at(&self, a: u16) -> Option<usize> {
+        match self.cart.low {
+            _ if !(0x4000..0x8000).contains(&a) => None,
+            Low::Ram => Some(a as usize & 0x3fff),
+            Low::MirrorRam => Some(a as usize & 0x3eff),
+            _ => None,
         }
     }
 
@@ -143,13 +176,25 @@ impl Atari7800 {
         if let Some(n) = Self::ram_index(a) {
             return self.ram[n];
         }
-        match a {
-            0..=0x3fff => 0,
-            _ if !self.cart.banked => self.rom[a as usize],
-            0x4000..=0x7fff if self.cart.low == Low::Ram => self.cart_ram[a as usize & 0x3fff],
-            0x4000..=0x7fff if self.cart.low == Low::Nothing => 0,
-            _ => self.rom[self.rom_bank(a) * 0x4000 + (a as usize & 0x3fff)],
+        if let Some(n) = self.cart_ram_at(a) {
+            return self.cart_ram[n];
         }
+        if a < 0x4000 {
+            0
+        } else if self.cart.board == Board::Flat {
+            self.rom[a as usize]
+        } else if self.banked_rom(a) {
+            let size = self.cart.bank_size();
+            self.rom[self.rom_bank(a) % (self.rom.len() / size) * size + (a as usize & (size - 1))]
+        } else {
+            0
+        }
+    }
+
+    /// The POKEY register at an address.
+    fn pokey_register(&self, a: u16) -> Option<u16> {
+        let base = self.cart.pokey;
+        (base != 0 && (base..base + 16).contains(&a)).then_some(a & 15)
     }
 
     fn next_zone(&mut self) {
@@ -335,8 +380,8 @@ impl Bus for Atari7800 {
                 }
             }
             0x280..=0x2ff => self.riot.read(a, now),
+            _ if self.pokey_register(a).is_some() => self.pokey.as_mut().map_or(0, |p| p.read(a & 15, now)),
             0x480..=0x4ff => self.riot.ram[a as usize & 0x7f],
-            0x4000..=0x400f if self.cart.pokey => self.pokey.as_mut().map_or(0, |p| p.read(a & 15, now)),
             _ => self.memory(a),
         }
     }
@@ -344,6 +389,16 @@ impl Bus for Atari7800 {
     fn write(&mut self, a: u16, v: u8, now: u64) {
         if let Some(n) = Self::ram_index(a) {
             self.ram[n] = v;
+            return;
+        }
+        if let Some(r) = self.pokey_register(a) {
+            if let Some(p) = &mut self.pokey {
+                p.write(r, v, now);
+            }
+            return;
+        }
+        if let Some(n) = self.cart_ram_at(a) {
+            self.cart_ram[n] = v;
             return;
         }
         match a {
@@ -360,13 +415,18 @@ impl Bus for Atari7800 {
             0..=0x3ff if a & 0xff < 0x20 => self.sound.write(a & 31, v, now * 2),
             0x280..=0x2ff => self.riot.write(a, v, now),
             0x480..=0x4ff => self.riot.ram[a as usize & 0x7f] = v,
-            0x4000..=0x400f if self.cart.pokey => {
-                if let Some(p) = &mut self.pokey {
-                    p.write(a & 15, v, now);
-                }
+            0x8000..=0xbfff if self.cart.board == Board::SuperGame => {
+                // The bank at $4000 is not among those switched in.
+                let first = (self.cart.low == Low::First) as usize;
+                self.bank = v as usize % (self.rom.len() / 0x4000 - first) + first;
             }
-            0x4000..=0x7fff if self.cart.low == Low::Ram => self.cart_ram[a as usize & 0x3fff] = v,
-            0x8000..=0xbfff if self.cart.banked => self.bank = v as usize % (self.rom.len() / 0x4000),
+            0x8000 if self.cart.board == Board::Absolute => match v & 3 {
+                1 | 3 => self.bank = 0,
+                2 => self.bank = 1,
+                _ => {}
+            },
+            // The address says which bank.
+            0xe000.. if self.cart.board == Board::Activision => self.bank = a as usize & 7,
             _ => {}
         }
     }
@@ -381,8 +441,7 @@ impl Bus for Atari7800 {
 
     fn resolve(&self, a: u16) -> u32 {
         let cpu = canonical(a as u64) as u32;
-        let rom = a >= 0x8000 || a >= 0x4000 && self.cart.low == Low::Rom;
-        if self.cart.banked && rom {
+        if self.banked_rom(a) {
             (self.rom_bank(a) as u32) << 16 | cpu
         } else {
             cpu
@@ -440,5 +499,50 @@ impl Bus for Atari7800 {
     fn set_input(&mut self, inputs: &Inputs) {
         self.riot.set_input(inputs, Some(Button::X));
         self.buttons = std::array::from_fn(|n| [Button::A, Button::B].map(|b| inputs[n].held(b)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lift_atari::a7800::Atari7800Rom;
+    use lift_core::BinaryFormat;
+
+    /// A cartridge of a type, whose every 8K starts with its number.
+    fn insert(kind: u16, len: usize) -> Atari7800 {
+        let mut b = vec![0; 128 + len];
+        b[1..10].copy_from_slice(b"ATARI7800");
+        b[53..55].copy_from_slice(&kind.to_be_bytes());
+        for (n, bank) in b[128..].chunks_mut(0x2000).enumerate() {
+            bank[0] = n as u8;
+        }
+        // Vectors to the last 8K, wherever that is kept in the file.
+        for end in (0x2000..=len).step_by(0x2000) {
+            b[128 + end - 6..128 + end].copy_from_slice(&[0, 0xf0, 0, 0xf0, 0, 0xf0]);
+        }
+        let image = Atari7800Rom.load(&b).unwrap();
+        let data: Vec<(u64, &[u8])> = image.segments.iter().map(|s| (s.addr, &s.bytes[..])).collect();
+        Atari7800::new(&data).unwrap()
+    }
+
+    #[test]
+    fn other_boards() {
+        let mut c = insert(0x100, 0x2_0000);
+        c.write(0xff82, 0, 0);
+        assert_eq!([0x4000, 0x8000, 0xa000, 0xc000, 0xe000].map(|a| c.memory(a)), [12, 14, 4, 5, 15]);
+        assert_eq!(c.resolve(0xa000), 0x4_a000);
+
+        let mut c = insert(0x200, 0x1_0000);
+        c.write(0x8000, 2, 0);
+        assert_eq!([0x4000, 0x8000, 0xc000].map(|a| c.memory(a)), [2, 4, 6]);
+
+        // A bank at $4000 that is not switched, and nine with it.
+        let mut c = insert(0x0a, 0x2_4000);
+        c.write(0x8000, 3, 0);
+        assert_eq!([0x4000, 0x8000, 0xc000].map(|a| c.memory(a)), [0, 8, 16]);
+
+        let mut c = insert(0x82, 0x2_0000);
+        c.write(0x4001, 7, 0);
+        assert_eq!(c.memory(0x4101), 7);
     }
 }

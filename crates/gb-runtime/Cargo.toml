@@ -6,6 +6,7 @@ edition.workspace = true
 
 [dependencies]
 lift-core.workspace = true
+lift-gpu.workspace = true
 lift-gb.workspace = true
 lift-runtime.workspace = true
 lift-sm83.workspace = true

@@ -221,6 +221,10 @@ pub struct PcEngine;
 
 impl Platform for PcEngine {
     /// The 6502 backend counts cycles itself.
+    fn exact_interrupts(&self) -> bool {
+        true
+    }
+
     fn cycles(&self, _: CodeAddr, _: u32) -> u32 {
         0
     }

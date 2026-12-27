@@ -25,6 +25,8 @@ struct State {
     messages: Vec<VecDeque<(u64, u16)>>,
     pictures: Vec<Vec<u32>>,
     inputs: Inputs,
+    /// Instructions each console has interpreted.
+    interpreted: Vec<u64>,
 }
 
 struct Shared {
@@ -146,6 +148,13 @@ impl Backend for Together {
     fn play(&mut self, samples: &[Sample]) {
         self.host.play(samples);
     }
+    fn interpreted(&mut self, total: u64) {
+        let mut s = self.shared.lock();
+        s.interpreted[0] = total;
+        let all = s.interpreted.iter().sum();
+        drop(s);
+        self.host.interpreted(all);
+    }
 }
 
 /// The host of the other consoles.
@@ -162,6 +171,9 @@ impl Backend for Distant {
         let mut inputs = [Input::default(); lift_runtime::MAX_PLAYERS];
         inputs[0] = s.inputs[self.me];
         (!s.quit).then_some(inputs)
+    }
+    fn interpreted(&mut self, total: u64) {
+        self.shared.lock().interpreted[self.me] = total;
     }
 }
 
@@ -197,6 +209,7 @@ pub fn play(program: Program, console: &'static Console, mut config: Config) -> 
             messages: vec![VecDeque::new(); count],
             pictures: vec![vec![]; count],
             inputs: Inputs::default(),
+            interpreted: vec![0; count],
         }),
         wake: (0..count).map(|_| Condvar::new()).collect(),
     });
@@ -229,7 +242,7 @@ pub fn play(program: Program, console: &'static Console, mut config: Config) -> 
                 drop(shared.wait(shared.lock(), me));
                 match machine(me, Box::new(Distant { shared: shared.clone(), me })) {
                     Ok(mut m) => m.run(),
-                    Err(e) => eprintln!("console {}: {e}", me + 1),
+                    Err(e) => lift_runtime::report!("console {}: {e}", me + 1),
                 }
             };
             let thread = std::thread::Builder::new().stack_size(256 << 20);

@@ -5,8 +5,7 @@
 //! Every guest function becomes `void f(ptr %cpu)`. Guest registers live in
 //! allocas (which LLVM turns into SSA values) and are written back to the CPU
 //! state whenever control leaves the function. A function can be entered at
-//! its start, after each call it makes, and at loop headers; it looks at the
-//! guest PC to decide where to begin.
+//! any of its blocks; it looks at the guest PC to decide where to begin.
 //!
 //! A guest call is a host call. On return, the caller checks that the guest PC
 //! is the expected return address. If not (an interrupt, a context switch, a
@@ -32,6 +31,7 @@ mod sync;
 use lift_core::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use sync::{Set, Sync};
 
 /// Version of the interface to the runtime.
@@ -43,13 +43,35 @@ fn label(a: CodeAddr) -> String {
     format!("b_{a}")
 }
 
+/// The label of the `n`th instruction of the block at `block`.
+fn inner_label(block: CodeAddr, n: usize) -> String {
+    format!("{}.n{n}", label(block))
+}
+
 fn symbol(f: &Function) -> String {
     let clean: String = f.name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
     // The address keeps names unique and out of the C namespace.
     format!("{clean}.{}", f.at)
 }
 
+/// Comments on an instruction, from a source that knows the program.
+#[derive(Clone, Debug)]
+pub struct Note {
+    /// Printed above it, such as the name of the label there.
+    pub label: Option<String>,
+    /// Printed beside it, such as the name of the variable it uses.
+    pub operand: Option<String>,
+}
+
+pub type Notes = BTreeMap<CodeAddr, Note>;
+
+/// Text that cannot leave the comment it is put in.
+fn comment(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
 pub struct Emitter<'a> {
+    notes: Option<&'a Notes>,
     arch: &'a dyn Architecture,
     platform: &'a dyn Platform,
     image: &'a Image,
@@ -58,6 +80,9 @@ pub struct Emitter<'a> {
     /// Added to the keys in the function table.
     tag: u64,
     overlays: Vec<Emitter<'a>>,
+    /// The name of a second processor whose program this is.
+    companion: Option<&'static str>,
+    watch: Option<Watch>,
 }
 
 /// One emitted function and what it needs declared.
@@ -78,6 +103,8 @@ const MODULE_BYTES: usize = 6 << 20;
 /// Emission state of one function.
 struct Body<'a> {
     f: &'a Function,
+    /// The address of the instruction being translated.
+    from: u64,
     out: String,
     sync: Sync,
     /// Registers that may differ from the CPU state at this point.
@@ -119,7 +146,25 @@ impl Body<'_> {
 impl<'a> Emitter<'a> {
     pub fn new(arch: &'a dyn Architecture, platform: &'a dyn Platform, image: &'a Image, program: &'a Program) -> Self {
         let symbols = program.functions.iter().map(|(a, f)| (*a, symbol(f))).collect();
-        Emitter { arch, platform, image, program, symbols, tag: 0, overlays: vec![] }
+        Emitter { notes: None, arch, platform, image, program, symbols, tag: 0, overlays: vec![], companion: None, watch: None }
+    }
+
+    /// Emit the program of a second processor, to be linked into an executable
+    /// that has another: its names, and the functions of the runtime that it
+    /// calls, are marked with `name`, and instead of `main` it hands itself to
+    /// `<name>_blrt_register` before `main` runs.
+    pub fn companion(&mut self, name: &'static str) {
+        self.companion = Some(name);
+        self.symbols.values_mut().for_each(|s| *s += &format!(".{name}"));
+    }
+
+    /// Comment the program's instructions. Overlays have none.
+    pub fn watch(&mut self, watch: Watch) {
+        self.watch = Some(watch);
+    }
+
+    pub fn annotate(&mut self, notes: &'a Notes) {
+        self.notes = Some(notes);
     }
 
     /// Also emit `program`, lifted from `image`, as code that is at its
@@ -143,8 +188,16 @@ impl<'a> Emitter<'a> {
     /// Emit the code as one or more modules, to be compiled separately and
     /// linked together.
     pub fn code(&self) -> Vec<String> {
+        let total = std::iter::once(self).chain(&self.overlays).map(|e| e.program.functions.len()).sum();
+        let done = AtomicUsize::new(0);
+        let report = || {
+            let done = done.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Some(watch) = self.watch {
+                watch("functions translated", done, total);
+            }
+        };
         let parts: Vec<(&Emitter, Vec<Unit>)> =
-            std::iter::once(self).chain(&self.overlays).map(|e| (e, e.units())).collect();
+            std::iter::once(self).chain(&self.overlays).map(|e| (e, e.units(&report))).collect();
 
         let mut table = BTreeMap::new();
         for (e, units) in &parts {
@@ -175,16 +228,26 @@ impl<'a> Emitter<'a> {
                 rest = later;
             }
         }
+        if let Some(name) = self.companion {
+            for module in &mut modules {
+                for prefix in ["blrt_", "mips_"] {
+                    *module = module.replace(&format!("@{prefix}"), &format!("@{name}_{prefix}"));
+                }
+                for symbol in ["program", "functions", "data"] {
+                    *module = module.replace(&format!("@bl_{symbol}"), &format!("@{name}_{symbol}"));
+                }
+            }
+        }
         modules
     }
 
-    fn units(&self) -> Vec<Unit<'_>> {
+    fn units(&self, report: &(impl Fn() + std::marker::Sync)) -> Vec<Unit<'_>> {
         let functions: Vec<&Function> = self.program.functions.values().collect();
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
         std::thread::scope(|s| {
             let chunks = functions.chunks(functions.len().div_ceil(threads).max(1));
             let jobs: Vec<_> =
-                chunks.map(|c| s.spawn(|| c.iter().map(|f| self.function(f)).collect::<Vec<_>>())).collect();
+                chunks.map(|c| s.spawn(|| c.iter().map(|f| self.function(f)).inspect(|_| report()).collect::<Vec<_>>())).collect();
             jobs.into_iter().flat_map(|j| j.join().expect("emitter thread panicked")).collect()
         })
     }
@@ -210,8 +273,13 @@ impl<'a> Emitter<'a> {
     /// The function table, the program descriptor and `main`.
     fn main_module(&self, table: &BTreeMap<u64, &str>) -> String {
         let mut out = self.banner();
-        out += "@bl_data = external constant { i64, ptr }\n";
-        out += "declare i32 @blrt_main(ptr, i32, ptr)\n\n";
+        if self.companion.is_some() {
+            out += "@bl_data = internal constant { i64, ptr } zeroinitializer\n";
+            out += "declare void @blrt_register(ptr)\n\n";
+        } else {
+            out += "@bl_data = external constant { i64, ptr }\n";
+            out += "declare i32 @blrt_main(ptr, i32, ptr)\n\n";
+        }
         for f in table.values().collect::<BTreeSet<_>>() {
             let _ = writeln!(out, "declare void @{f}(ptr)");
         }
@@ -225,7 +293,10 @@ impl<'a> Emitter<'a> {
             self.key(self.program.entry),
             table.len()
         );
-        out += "define i32 @main(i32 %argc, ptr %argv) {\n  %r = call i32 @blrt_main(ptr @bl_program, i32 %argc, ptr %argv)\n  ret i32 %r\n}\n";
+        out += match self.companion {
+            Some(_) => "define internal void @bl_register() {\n  call void @blrt_register(ptr @bl_program)\n  ret void\n}\n@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @bl_register, ptr null }]\n",
+            None => "define i32 @main(i32 %argc, ptr %argv) {\n  %r = call i32 @blrt_main(ptr @bl_program, i32 %argc, ptr %argv)\n  ret i32 %r\n}\n",
+        };
         out
     }
 
@@ -327,15 +398,18 @@ refuse:
         out
     }
 
-    /// Where the dispatcher may enter: also wherever a tick may have diverted
-    /// execution, to continue afterwards.
-    fn entry_points(&self, f: &Function) -> BTreeSet<CodeAddr> {
-        let mut out = f.entry_points();
-        // A switch may be reached through a jump whose targets were not all
-        // recognised, so a function with one can be entered at any block.
-        let switches = self.program.jump_tables.iter().any(|t| f.blocks.values().any(|b| b.last().at == t.at));
-        if self.arch.layout().tick_every_block || switches {
-            out.extend(f.blocks.keys());
+    /// Where the dispatcher may enter, and the label there: every block.
+    /// Computed jumps, interrupts and unwound calls can continue at any of
+    /// them, and what has no entry is interpreted. With exact interrupts they
+    /// return into the middle of blocks, so every instruction is an entry.
+    fn entry_points(&self, f: &Function) -> BTreeMap<CodeAddr, String> {
+        let mut out: BTreeMap<CodeAddr, String> = f.blocks.keys().map(|&a| (a, label(a))).collect();
+        if self.platform.exact_interrupts() {
+            for block in f.blocks.values() {
+                for (n, i) in block.insns.iter().enumerate().skip(1) {
+                    out.entry(i.at).or_insert_with(|| inner_label(block.at, n));
+                }
+            }
         }
         out
     }
@@ -345,6 +419,7 @@ refuse:
         let entries = self.entry_points(f);
         let mut b = Body {
             f,
+            from: f.at.addr,
             out: String::new(),
             sync: Sync::analyse(f, &ticks),
             dirty: Set::default(),
@@ -360,15 +435,20 @@ refuse:
             let d = self.desc(r);
             line!(b, "  %{0} = alloca {1}\n  %{0}.p = getelementptr i8, ptr %cpu, i64 {2}", d.name, d.ty, d.offset);
         }
-        let live = entries.iter().fold(Set::default(), |s, a| s.union(b.sync.live_in[a]));
+        // An entry within a block may need anything that the function does.
+        let live = if self.platform.exact_interrupts() {
+            b.sync.used
+        } else {
+            entries.keys().fold(Set::default(), |s, a| s.union(b.sync.live_in[a]))
+        };
         self.reload(&mut b, live);
         if entries.len() == 1 {
             line!(b, "  br label %{}", label(f.at));
         } else {
             line!(b, "  %key = call i64 @bl_key(ptr %cpu)");
             line!(b, "  switch i64 %key, label %{} [", label(f.at));
-            for &a in entries.iter().filter(|a| **a != f.at) {
-                line!(b, "    i64 {}, label %{}", self.key(a), label(a));
+            for (&a, to) in entries.iter().filter(|e| *e.0 != f.at) {
+                line!(b, "    i64 {}, label %{to}", self.key(a));
             }
             line!(b, "  ]");
         }
@@ -376,7 +456,7 @@ refuse:
             self.block(&mut b, block, ticks.contains(&block.at));
         }
         b.out += "}\n\n";
-        Unit { at: f.at, text: b.out, calls: b.calls, externs: b.externs, entries, name }
+        Unit { at: f.at, text: b.out, calls: b.calls, externs: b.externs, entries: entries.into_keys().collect(), name }
     }
 
     /// Read local copies from the CPU state.
@@ -412,17 +492,23 @@ refuse:
 
     /// Continue at a fixed address, by whatever means is most direct.
     fn goto(&self, b: &mut Body, a: CodeAddr) {
-        if b.f.blocks.contains_key(&a) {
+        let far = self.far(b, a);
+        if !far && b.f.blocks.contains_key(&a) {
             line!(b, "  br label %{}", label(a));
             return;
         }
         self.flush(b);
         self.set_pc(b, a);
-        if let Some(s) = self.symbols.get(&a) {
+        if let Some(s) = self.symbols.get(&a).filter(|_| !far) {
             b.calls.insert(a);
             line!(b, "  musttail call void @{s}(ptr %cpu)");
         }
         line!(b, "  ret void");
+    }
+
+    /// Whether only the runtime knows what is at `a` when control gets there.
+    fn far(&self, b: &Body, a: CodeAddr) -> bool {
+        self.platform.may_switch(self.image, b.from, a.addr)
     }
 
     /// After a call or trap: carry on at `next` if `ok`, else unwind.
@@ -452,17 +538,18 @@ refuse:
         let v = b.name();
         line!(b, "  {v} = call i1 @bl_spend(ptr %cpu, i32 {cycles})");
         if tick {
-            let l = v[1..].to_string();
-            line!(b, "  br i1 {v}, label %{l}.tick, label %{l}.run, !prof !{{!\"branch_weights\", i32 1, i32 1000}}\n{l}.tick:");
-            self.flush(b);
-            self.set_pc(b, block.at);
-            line!(b, "  call void @blrt_tick(ptr %cpu)");
-            let ok = self.at_address(b, block.at);
-            line!(b, "  br i1 {ok}, label %{l}.resume, label %{l}.unwind\n{l}.unwind:\n  ret void\n{l}.resume:");
-            self.reload(b, b.sync.live_in[&block.at]);
-            line!(b, "  br label %{l}.run\n{l}.run:");
+            self.tick(b, &v, block.at, b.sync.live_in[&block.at]);
         }
-        for i in &block.insns {
+        let exact = self.platform.exact_interrupts();
+        for (n, i) in block.insns.iter().enumerate() {
+            // The start of the block has just been seen to.
+            if exact && n > 0 {
+                let here = inner_label(block.at, n);
+                line!(b, "  br label %{here}\n{here}:");
+                let v = b.name();
+                line!(b, "  {v} = call i1 @bl_spend(ptr %cpu, i32 0)");
+                self.tick(b, &v, i.at, b.sync.used);
+            }
             self.insn(b, i);
         }
         if block.last().flow == Flow::Next {
@@ -470,8 +557,28 @@ refuse:
         }
     }
 
+    /// If `exhausted`, give the platform control before the instruction at
+    /// `at`; unwind if it then is somewhere else. `live` is what to read again.
+    fn tick(&self, b: &mut Body, exhausted: &str, at: CodeAddr, live: Set) {
+        let l = &exhausted[1..];
+        line!(b, "  br i1 {exhausted}, label %{l}.tick, label %{l}.run, !prof !{{!\"branch_weights\", i32 1, i32 1000}}\n{l}.tick:");
+        self.flush(b);
+        self.set_pc(b, at);
+        line!(b, "  call void @blrt_tick(ptr %cpu)");
+        let ok = self.at_address(b, at);
+        line!(b, "  br i1 {ok}, label %{l}.resume, label %{l}.unwind\n{l}.unwind:\n  ret void\n{l}.resume:");
+        self.reload(b, live);
+        line!(b, "  br label %{l}.run\n{l}.run:");
+    }
+
     fn insn(&self, b: &mut Body, i: &Lifted) {
-        line!(b, "  ; {:08x}  {}", i.at.addr, self.arch.disassemble(self.image, i.at));
+        b.from = i.at.addr;
+        let note = self.notes.and_then(|n| n.get(&i.at));
+        if let Some(label) = note.and_then(|n| n.label.as_deref()) {
+            line!(b, "  ; {}", comment(label));
+        }
+        let operand = note.and_then(|n| n.operand.as_deref()).map_or(String::new(), |o| format!("    ; {}", comment(o)));
+        line!(b, "  ; {:08x}  {}{operand}", i.at.addr, self.arch.disassemble(self.image, i.at));
         b.prefix = format!("i{}.", i.at);
         b.alias.clear();
         self.stmts(b, i, &i.pre);
@@ -494,7 +601,7 @@ refuse:
             Flow::Call { target, ret } => {
                 self.flush(b);
                 self.set_pc(b, *target);
-                let ok = match self.symbols.get(target) {
+                let ok = match self.symbols.get(target).filter(|_| !self.far(b, *target)) {
                     Some(s) => {
                         b.calls.insert(*target);
                         let ok = b.name();
@@ -517,7 +624,8 @@ refuse:
                 self.resume(b, &ok, *ret);
             }
             Flow::Indirect { target, mode, known } => {
-                let local: Vec<_> = known.iter().filter(|a| b.f.blocks.contains_key(a)).collect();
+                let local: Vec<_> =
+                    known.iter().filter(|a| b.f.blocks.contains_key(a) && !self.far(b, **a)).collect();
                 let target = self.with_bank(b, *target);
                 if !local.is_empty() {
                     let k = b.name();

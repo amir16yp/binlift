@@ -136,8 +136,37 @@ pub trait Architecture: Sync {
     fn table_targets(&self, _code: &dyn CodeSource, _at: CodeAddr) -> Vec<u64> {
         vec![]
     }
+    /// What the address of an instruction is a multiple of.
+    fn alignment(&self, _mode: u8) -> u64 {
+        1
+    }
     /// Cheap test for a compiler-generated function prologue.
     fn is_prologue(&self, code: &dyn CodeSource, at: CodeAddr) -> bool;
+    /// How strongly the instructions at `at` read as the start of a function,
+    /// for finding functions that nothing leads to. After Ghidra's function
+    /// start patterns.
+    fn function_start(&self, _code: &dyn CodeSource, _at: CodeAddr) -> Start {
+        Start::No
+    }
+    /// Whether what is just before `at` is how a function ends: a return or a
+    /// jump elsewhere, with any padding after it.
+    fn follows_end(&self, _code: &dyn CodeSource, _at: CodeAddr) -> bool {
+        false
+    }
+    /// The decoder modes to search for functions in.
+    fn modes(&self) -> &'static [u8] {
+        &[0]
+    }
+}
+
+/// See [`Architecture::function_start`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Start {
+    No,
+    /// Only where the bytes before say that something else ended.
+    AfterEnd,
+    /// Distinctive enough to be taken wherever it is.
+    Anywhere,
 }
 
 #[derive(Clone, Debug)]
@@ -154,6 +183,20 @@ pub struct Asset {
 pub trait Platform: Sync {
     /// Approximate cycles to execute one instruction fetched from `at`.
     fn cycles(&self, at: CodeAddr, size: u32) -> u32;
+    /// Whether lifted code must let the platform take over before the very
+    /// instruction at which the budget is used up, as the interpreter does, and
+    /// not only where blocks begin. Set it where the time an interrupt arrives
+    /// shows.
+    fn exact_interrupts(&self) -> bool {
+        false
+    }
+    /// Whether what is at `to` may have been switched since lifting, as code at
+    /// `from` sees it. Lifted code then goes there through the runtime, which
+    /// knows what is mapped. For machines whose switching [`Image::banking`]
+    /// does not describe.
+    fn may_switch(&self, _image: &Image, _from: u64, _to: u64) -> bool {
+        false
+    }
     /// Memory locations that hold pointers to interrupt handlers.
     fn vectors(&self) -> &'static [u64] {
         &[]
@@ -161,3 +204,7 @@ pub trait Platform: Sync {
     /// Look for embedded resources in the given data ranges.
     fn extract_assets(&self, image: &Image, data: &[Range<u64>]) -> Vec<Asset>;
 }
+
+/// Told how far a long job is: what is counted, how many are done, and how
+/// many there are, or zero if that is not known.
+pub type Watch = fn(&'static str, usize, usize);

@@ -228,10 +228,21 @@ impl Machine {
     pub(crate) fn step_rsp(&mut self, count: u64) {
         // Its coprocessor 0 registers are those of the two processors.
         let port = |reg: u32| if reg < 8 { 0x0404_0000 + 4 * reg } else { 0x0410_0000 + 4 * (reg & 7) };
-        for _ in 0..count {
+        let mut left = count.saturating_sub(self.rsp_ahead);
+        self.rsp_ahead = self.rsp_ahead.saturating_sub(count);
+        while left > 0 {
             if !self.io.sp_running() {
                 break;
             }
+            if let Some(ran) = self.native.run(&mut self.rsp, &mut self.spmem) {
+                // A run is not cut short: what it took beyond its time is owed.
+                self.rsp_ahead = ran.saturating_sub(left);
+                self.rsp_ran[0] += ran;
+                left = left.saturating_sub(ran);
+                continue;
+            }
+            left -= 1;
+            self.rsp_ran[1] += 1;
             match self.rsp.step(&mut self.spmem) {
                 None => {}
                 Some(Action::Read { rt, reg }) => {

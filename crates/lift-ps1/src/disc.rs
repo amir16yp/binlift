@@ -135,8 +135,17 @@ impl<R: Read + Seek> Disc<R> {
     /// Contents of a file.
     pub fn read(&mut self, path: &str) -> Option<Vec<u8>> {
         let (lba, size) = self.find(path)?;
-        let size = size as usize;
         if size > 16 << 20 {
+            return None;
+        }
+        self.contents(lba, size)
+    }
+
+    /// Contents of the file at a sector, however large it is.
+    pub fn contents(&mut self, lba: u32, size: u32) -> Option<Vec<u8>> {
+        let size = size as usize;
+        // No CD holds more.
+        if size > 700 << 20 {
             return None;
         }
         let mut out = Vec::with_capacity(size + DATA);

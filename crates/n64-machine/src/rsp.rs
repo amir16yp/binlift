@@ -3,6 +3,9 @@
 //! It is interpreted. Registers 0 is the most significant end of memory, as is
 //! lane 0 of a vector.
 
+pub mod native;
+pub mod recompile;
+
 use std::sync::OnceLock;
 
 /// Data memory in the first half, instruction memory in the second.
@@ -19,6 +22,8 @@ pub enum Action {
     Break,
 }
 
+#[derive(Clone, PartialEq)]
+#[repr(C)]
 pub struct Rsp {
     pub r: [u32; 32],
     pub v: [Vector; 32],
@@ -277,6 +282,7 @@ impl Rsp {
         None
     }
 
+    #[inline(always)]
     fn coprocessor(&mut self, word: u32) {
         if word >> 25 & 1 != 0 {
             return self.vector(word);
@@ -316,6 +322,7 @@ impl Rsp {
     }
 
     /// Arithmetic on all lanes.
+    #[inline(always)]
     fn vector(&mut self, word: u32) {
         let (e, vt, vs, vd) = (word >> 21 & 15, (word >> 16 & 31) as usize, (word >> 11 & 31) as usize, (word >> 6 & 31) as usize);
         let funct = word & 63;
@@ -538,6 +545,7 @@ impl Rsp {
         (vt, kind, e, self.r[base as usize].wrapping_add(offset.wrapping_mul(scale)))
     }
 
+    #[inline(always)]
     fn load(&mut self, word: u32, m: &SpMemory) {
         let (vt, kind, e, address) = self.transfer(word);
         let read = |a: u32| m[(a & 0xfff) as usize];
@@ -600,6 +608,7 @@ impl Rsp {
         }
     }
 
+    #[inline(always)]
     fn store(&mut self, word: u32, m: &mut SpMemory) {
         let (vt, kind, e, address) = self.transfer(word);
         let mut write = |a: u32, v: u8| m[(a & 0xfff) as usize] = v;

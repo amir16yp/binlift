@@ -74,6 +74,8 @@ const TIMER: u8 = 4;
 
 struct PcEngine {
     card: Card,
+    /// Populous has 32K of RAM where its ROM would be seen again.
+    card_ram: bool,
     rom: Vec<u8>,
     selected: u8,
     /// All that is not ROM, by its place in the whole address space of 2M.
@@ -131,6 +133,7 @@ impl PcEngine {
         saves.resize(SAVES_SIZE, 0);
         Ok(PcEngine {
             card,
+            card_ram: rom.get(0x1f26..0x1f2e) == Some(b"POPULOUS"),
             rom,
             selected: 0,
             ram: vec![0; 0x100 * BANK],
@@ -165,6 +168,7 @@ impl PcEngine {
             // The System Card, or what is plugged in instead of it.
             0x40..=0x43 if self.drive.is_some() => Place::Arcade(bank as usize & 3),
             0x68..=0x87 if self.drive.is_some() => ram,
+            0x40..=0x43 if self.card_ram => ram,
             SAVES if at < SAVES_SIZE => Place::Saves(at),
             n @ 0..=0x7f => Place::Rom(self.card.rom_bank(n, self.selected) * BANK + at),
             n if n & 0xfc == RAM && self.video.is_double() => ram,

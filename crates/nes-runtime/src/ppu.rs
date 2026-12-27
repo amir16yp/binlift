@@ -100,10 +100,14 @@ impl Ppu {
         }
     }
 
-    fn load(&mut self, cart: &Cart, a: u16) -> u8 {
+    fn load(&mut self, cart: &mut Cart, a: u16) -> u8 {
         match a & 0x3fff {
-            a @ 0..=0x1fff => cart.chr(a),
-            a @ 0x2000..=0x3eff => self.vram[cart.nametable(a)],
+            a @ 0..=0x1fff => {
+                let v = cart.chr(a);
+                cart.fetched(a);
+                v
+            }
+            a @ 0x2000..=0x3eff => cart.table_rom(a).unwrap_or_else(|| self.vram[cart.nametable(a)]),
             a => self.palette[palette_index(a)],
         }
     }
@@ -121,7 +125,7 @@ impl Ppu {
                 let v = self.load(cart, a);
                 if a >= 0x3f00 {
                     self.latch = v;
-                    self.buffer = self.vram[cart.nametable(a)];
+                    self.buffer = cart.table_rom(a).unwrap_or_else(|| self.vram[cart.nametable(a)]);
                 } else {
                     self.latch = std::mem::replace(&mut self.buffer, v);
                 }
@@ -140,6 +144,7 @@ impl Ppu {
                     self.nmi = true;
                 }
                 self.ctrl = v;
+                cart.sprite_size(v & 0x20 != 0);
                 self.t = self.t & !0x0c00 | (v as u16 & 3) << 10;
             }
             1 => self.mask = v,
@@ -166,7 +171,11 @@ impl Ppu {
             7 => {
                 match self.v & 0x3fff {
                     a @ 0..=0x1fff => cart.write_chr(a, v),
-                    a @ 0x2000..=0x3eff => self.vram[cart.nametable(a)] = v,
+                    a @ 0x2000..=0x3eff => {
+                        if !cart.write_table(a, v) {
+                            self.vram[cart.nametable(a)] = v;
+                        }
+                    }
                     a => self.palette[palette_index(a)] = v & 0x3f,
                 }
                 self.advance();
@@ -210,15 +219,27 @@ impl Ppu {
         self.v = self.v & !0x3e0 | next << 5;
     }
 
-    fn fetch_tile(&mut self, cart: &Cart) {
+    fn fetch_tile(&mut self, cart: &mut Cart) {
         let v = self.v;
         let tile = self.load(cart, 0x2000 | v & 0xfff) as u16;
         let attr = self.load(cart, 0x23c0 | v & 0xc00 | v >> 4 & 0x38 | v >> 2 & 7);
         let bits = attr >> (v >> 4 & 4 | v & 2) & 3;
         let a = (self.ctrl as u16 & 0x10) << 8 | tile << 4 | v >> 12;
+        // Where on screen the tile will be.
+        let (column, row) = match self.dot {
+            d @ 321.. => ((d - 321) / 8, if self.line == PRE_RENDER { 0 } else { self.line + 1 }),
+            d => (d / 8 + 1, self.line),
+        };
+        let own = cart.has_background().then(|| cart.background(v, tile as u8, column, row)).flatten();
+        // Banks of its own come with the usual half of pattern memory.
+        let (low, high, bits) = match own {
+            Some((low, high, Some(palette))) => (low, high, palette),
+            Some((low, high, None)) if self.ctrl & 0x10 == 0 => (low, high, bits),
+            _ => (self.load(cart, a), self.load(cart, a | 8), bits),
+        };
         let planes = [
-            self.load(cart, a),
-            self.load(cart, a | 8),
+            low,
+            high,
             if bits & 1 != 0 { 0xff } else { 0 },
             if bits & 2 != 0 { 0xff } else { 0 },
         ];
@@ -229,7 +250,7 @@ impl Ppu {
     }
 
     /// Find the sprites of the next line.
-    fn evaluate_sprites(&mut self, cart: &Cart) {
+    fn evaluate_sprites(&mut self, cart: &mut Cart) {
         self.sprite_count = 0;
         if self.line >= HEIGHT as u16 {
             return;
@@ -251,6 +272,7 @@ impl Ppu {
                 (self.ctrl as u16 & 8) << 9 | (tile as u16) << 4 | row
             };
             let (mut lo, mut hi) = (cart.chr(a), cart.chr(a | 8));
+            cart.fetched(a | 8);
             if attr & 0x40 != 0 {
                 (lo, hi) = (lo.reverse_bits(), hi.reverse_bits());
             }
@@ -297,6 +319,13 @@ impl Ppu {
     pub fn step(&mut self, cart: &mut Cart) {
         let (line, dot) = (self.line, self.dot);
         let visible = line < HEIGHT as u16;
+        if dot == 4 {
+            if visible && self.rendering() {
+                cart.scanline(Some(line));
+            } else if line == HEIGHT as u16 || !self.rendering() {
+                cart.scanline(None);
+            }
+        }
         if visible && (1..=256).contains(&dot) {
             self.pixel();
         }

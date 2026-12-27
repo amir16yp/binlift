@@ -33,6 +33,7 @@ impl Gba {
             7 => (&mut self.ppu.oam, x & 0x3ff),
             _ => return,
         };
+        self.ppu.changed |= (5..=7).contains(&(a >> 24));
         m[at..at + N].copy_from_slice(&v);
     }
 

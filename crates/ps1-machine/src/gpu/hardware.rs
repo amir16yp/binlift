@@ -9,6 +9,8 @@ use lift_gpu::{Batch, Bounds, Rasterizer, Surface};
 const STRIDE: usize = 30;
 const TRIANGLE: u32 = 0;
 const RECTANGLE: u32 = 1;
+const LINE: u32 = 2;
+const COPY: u32 = 3;
 
 /// The state of the processor that a primitive is drawn with.
 #[derive(Clone, Copy)]
@@ -75,7 +77,11 @@ impl Hardware {
     /// Make room for a primitive that writes `area`, and say whether the card
     /// can draw it: not if it reads what it writes itself.
     pub(super) fn begin(&mut self, paint: &Paint, mode: u32, area: Bounds, vram: &mut [u16]) -> bool {
-        let sources = sources(paint, mode);
+        self.begin_reading(sources(paint, mode), area, vram)
+    }
+
+    /// [`begin`](Self::begin) for what reads these parts of video memory.
+    pub(super) fn begin_reading(&mut self, sources: Vec<Bounds>, area: Bounds, vram: &mut [u16]) -> bool {
         if sources.iter().any(|s| s.overlaps(area)) {
             self.flush(vram);
             self.changed(area.top, area.bottom - area.top);
@@ -132,6 +138,22 @@ impl Hardware {
         let c = corner;
         record[9..16].copy_from_slice(&[c.x, c.y, c.r, c.g, c.b, c.u, c.v].map(|v| v as u32));
         record[16..18].copy_from_slice(&[flip.0 as u32, flip.1 as u32]);
+        self.batch.push(&record, area);
+    }
+
+    pub(super) fn line(&mut self, a: Vertex, b: Vertex, paint: &Paint, state: State, area: Bounds) {
+        let mut record = Self::record(LINE, paint, state, area);
+        for (to, p) in record[9..23].chunks_exact_mut(7).zip([a, b]) {
+            to.copy_from_slice(&[p.x, p.y, p.r, p.g, p.b, p.u, p.v].map(|v| v as u32));
+        }
+        self.batch.push(&record, area);
+    }
+
+    /// Copy to `area` the pixels that are `offset` before it.
+    pub(super) fn copy(&mut self, offset: (i32, i32), state: State, area: Bounds) {
+        let paint = Paint { textured: false, raw: false, semi: false, dither: false, clut: 0 };
+        let mut record = Self::record(COPY, &paint, state, area);
+        record[9..11].copy_from_slice(&[offset.0 as u32, offset.1 as u32]);
         self.batch.push(&record, area);
     }
 

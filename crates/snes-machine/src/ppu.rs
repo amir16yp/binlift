@@ -4,6 +4,10 @@
 //! with each pair of dots mixed. Interlace shows one field. Sprites have the
 //! limit of 32 on a line, but not that of 34 tiles.
 
+mod hardware;
+
+use hardware::Hardware;
+
 pub const WIDTH: usize = 256;
 /// Lines of a picture, and of one with overscan.
 pub const HEIGHT: usize = 224;
@@ -74,6 +78,10 @@ pub struct Ppu {
     latch_high: [bool; 2],
     pub latch_flag: bool,
     pub pal: bool,
+    /// Video memory was written since a line was recorded for the card.
+    changed: bool,
+    /// The graphics card, if it draws.
+    hardware: Option<Box<Hardware>>,
 }
 
 impl Ppu {
@@ -122,6 +130,34 @@ impl Ppu {
             latch_high: [false; 2],
             latch_flag: false,
             pal,
+            changed: true,
+            hardware: None,
+        }
+    }
+
+    /// Draw with the graphics card from now on. Returns its name.
+    pub fn use_hardware(&mut self) -> Result<&'static str, String> {
+        self.hardware = Some(Box::new(Hardware::new()?));
+        Ok(lift_gpu::Rasterizer::adapter().unwrap_or("the graphics card"))
+    }
+
+    /// Draw scanline `line`, counted from 1, into its row of `picture`. With the
+    /// graphics card the row is only there after [`Ppu::finish`].
+    pub fn scanline(&mut self, line: usize, picture: &mut [u32]) {
+        match self.hardware.take() {
+            Some(mut h) => {
+                h.line(self, line);
+                self.changed = false;
+                self.hardware = Some(h);
+            }
+            None => self.render(line, &mut picture[(line - 1) * WIDTH..][..WIDTH]),
+        }
+    }
+
+    /// Complete the lines of `picture` that the graphics card has yet to draw.
+    pub fn finish(&mut self, picture: &mut [u32]) {
+        if let Some(h) = &mut self.hardware {
+            h.draw(picture);
         }
     }
 
@@ -218,6 +254,7 @@ impl Ppu {
     }
 
     pub fn write(&mut self, r: u8, v: u8) {
+        self.changed |= matches!(r, 0x04 | 0x18 | 0x19 | 0x22);
         match r {
             0x00 => self.inidisp = v,
             0x01 => self.obsel = v,
@@ -266,11 +303,8 @@ impl Ppu {
             }
             0x15 => self.vmain = v,
             0x16 | 0x17 => {
-                self.vmadd = if r == 0x16 {
-                    self.vmadd & 0xff00 | v as u16
-                } else {
-                    self.vmadd & 0xff | (v as u16) << 8
-                };
+                self.vmadd =
+                    if r == 0x16 { self.vmadd & 0xff00 | v as u16 } else { self.vmadd & 0xff | (v as u16) << 8 };
                 self.vram_latch = self.vram[self.vram_address()];
             }
             0x18 | 0x19 => {

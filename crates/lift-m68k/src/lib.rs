@@ -165,6 +165,9 @@ impl Architecture for M68000 {
         tables::jump_table(code, at.addr as u32)
     }
     /// `link a6` and `movem.l ...,-(sp)`.
+    fn alignment(&self, _mode: u8) -> u64 {
+        2
+    }
     fn is_prologue(&self, code: &dyn CodeSource, at: CodeAddr) -> bool {
         matches!(code.fetch16(at.addr), Some(0x4e56 | 0x48e7))
     }

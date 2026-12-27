@@ -8,8 +8,10 @@ mod nasm;
 mod observe;
 pub mod output;
 mod overlays;
+pub mod progress;
 pub mod rebuild;
 pub mod registry;
+pub mod symbols;
 
 pub use interpret::interpret;
 pub use overlays::Overlay;
@@ -17,7 +19,7 @@ pub use overlays::Overlay;
 use anyhow::{bail, Context as _, Result};
 use lift_analysis::transform::Context;
 use lift_analysis::{discover, Options, Transform, TRANSFORMS};
-use lift_core::{Architecture, Asset, CodeAddr, Image, Platform, Program};
+use lift_core::{Architecture, Asset, Image, Platform, Program};
 use std::ops::Range;
 
 /// Everything known about a lifted executable.
@@ -28,6 +30,8 @@ pub struct Lifted {
     pub program: Program,
     /// Code that the program loads while running.
     pub overlays: Vec<Overlay>,
+    /// The code of a second processor.
+    pub companion: Option<Overlay>,
     /// Name and number of rewritten sites of each transform that ran.
     pub applied: Vec<(&'static str, usize)>,
     /// What transforms found, by transform.
@@ -35,6 +39,8 @@ pub struct Lifted {
     /// Parts of the image not identified as code or its tables.
     pub data: Vec<Range<u64>>,
     pub assets: Vec<Asset>,
+    /// Comments from a [symbol database](symbols).
+    pub notes: lift_llvm::Notes,
 }
 
 /// Parse a transform list: `all`, or names separated by commas.
@@ -65,20 +71,34 @@ pub fn lift_with(
     transforms: &[&'static dyn Transform],
     pdb: Option<&std::path::Path>,
 ) -> Result<Lifted> {
+    progress::step("loading the program");
     let mut image = registry::load(bytes)?;
     let Some(arch) = registry::architecture(image.isa) else {
         bail!("no instruction set crate for {} yet", image.isa);
     };
     let platform = registry::platform(image.platform);
     let mut options = options.clone();
-    let loaded = observe::add_code(&mut image, arch, platform, &options)?;
+    options.watch = Some(progress::detail);
+    let mut ram = observe::Ram::default();
+    let loaded = observe::add_code(&mut image, arch, platform, &options, &mut ram)?;
     options.entries.extend(loaded);
-    let overlays = overlays::add(&mut image, arch, platform, &mut options);
+    if matches!(image.platform, lift_core::PlatformId::N64 | lift_core::PlatformId::PlayStation) {
+        progress::step("analysing code that is loaded later");
+    }
+    let mut overlays = overlays::add(bytes, &mut image, arch, platform, &mut options);
+    overlays.extend(overlays::in_ram(&mut image, arch, platform, &options, &ram));
+    overlays.extend(overlays::in_banks(&mut image, arch, platform, &options, &ram));
+    let companion = (image.platform == lift_core::PlatformId::Ps2).then(|| second_processor(bytes)).flatten();
+    progress::step("analysing code");
     let mut program = discover(arch, platform, &image, &options);
+    progress::step(format_args!("found {} functions; extracting data", program.functions.len()));
     let data = data_ranges(&image, &program);
     let assets = platform.extract_assets(&image, &data);
 
     // Only the pointer analysis uses these, and gathering them takes a while.
+    if transforms.iter().any(|t| t.name() == "find-pointers") {
+        progress::step("gathering type information");
+    }
     let facts = transforms
         .iter()
         .any(|t| t.name() == "find-pointers")
@@ -88,7 +108,25 @@ pub fn lift_with(
     let cx = Context { arch, image: &image, facts: &facts };
     let applied = transforms.iter().map(|t| (t.name(), t.run(&mut program, &cx))).collect();
     let reports = transforms.iter().filter_map(|t| Some((t.name(), t.report(&program, &cx)?))).collect();
-    Ok(Lifted { image, arch, platform, program, overlays, applied, reports, data, assets })
+    Ok(Lifted { image, arch, platform, program, overlays, companion, applied, reports, data, assets, notes: Default::default() })
+}
+
+/// The modules that a PlayStation 2 disc brings for its second processor,
+/// linked as the runtime links them.
+fn second_processor(bytes: &[u8]) -> Option<Overlay> {
+    let mut disc = lift_ps1::disc::Disc::open(std::io::Cursor::new(bytes)).ok()?;
+    let linked = match lift_ps2::irx::collect(&mut disc)?.link() {
+        Ok(linked) => linked,
+        Err(e) => {
+            progress::step(format_args!("the modules of the second processor do not link: {e}"));
+            return None;
+        }
+    };
+    progress::step(format_args!("analysing {} modules of the second processor", linked.modules.len()));
+    let image = linked.image();
+    let options = Options { entries: linked.entries(), watch: Some(progress::detail), ..Options::default() };
+    let program = discover(&lift_mips::R3000A, registry::platform(image.platform), &image, &options);
+    Some(Overlay { image, program })
 }
 
 fn data_ranges(image: &Image, p: &Program) -> Vec<Range<u64>> {
@@ -116,8 +154,18 @@ impl Lifted {
     /// LLVM modules; the first holds the entry point.
     pub fn llvm(&self) -> Vec<String> {
         let mut emitter = lift_llvm::Emitter::new(self.arch, self.platform, &self.image, &self.program);
+        emitter.annotate(&self.notes);
+        emitter.watch(progress::detail);
         for o in &self.overlays {
             emitter.overlay(&o.image, &o.program);
         }
-        emitter.code()    }
+        let mut modules = emitter.code();
+        if let Some(c) = &self.companion {
+            let mut emitter =
+                lift_llvm::Emitter::new(&lift_mips::R3000A, registry::platform(c.image.platform), &c.image, &c.program);
+            emitter.companion("iop");
+            modules.extend(emitter.code());
+        }
+        modules
+    }
 }

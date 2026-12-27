@@ -152,3 +152,70 @@ fn megadrive_picture_sound_and_saves() {
         assert_eq!(g.play(20, &[], true).0.result(10), run, "run {run}");
     }
 }
+
+/// A cartridge of 5 MB with a routine at $300000 in three banks: the one that
+/// is there at first, and two beyond the first 4 MB. White if each call ran the
+/// bank that was mapped, else red.
+#[test]
+fn megadrive_switched_banks_are_recompiled() {
+    let main = "
+ctrl = $c00004
+data = $c00000
+bankreg = $a130fd           ; what shows at $300000
+.org 0
+    dc.l $fffe00, start
+.org $100
+    dc.b \"SEGA MEGA DRIVE \"
+.org $1f0
+    dc.b \"JUE             \"
+.org $200
+start:
+    move.w #$8004,ctrl
+    move.w #$8144,ctrl
+    move.w #$8f02,ctrl
+    moveq #0,d0
+    jsr $300000
+    move.b #8,bankreg
+    jsr $300000
+    move.b #9,bankreg
+    jsr $300000
+    move.b #6,bankreg
+    jsr $300000
+    move.w #$000e,d1
+    cmp.w #$2482,d0
+    bne show
+    move.w #$0eee,d1
+show:
+    move.l #$c0000000,ctrl
+    move.w d1,data
+forever:
+    bra forever
+.org $1000
+add:
+    lsl.w #4,d0
+    or.w d2,d0
+    rts
+";
+    let (origin, mut rom) = assemble(main).unwrap();
+    assert_eq!(origin, 0);
+    rom.resize(0x50_0000, 0);
+    for (bank, digit) in [(6, 2), (8, 4), (9, 8)] {
+        // Each calls back into the bank that never moves.
+        let source = format!(".org $300000\n    moveq #{digit},d2\n    jsr $1000\n    rts\n");
+        let (origin, code) = assemble(&source).unwrap();
+        assert_eq!(origin, 0x30_0000);
+        rom[bank * 0x8_0000..][..code.len()].copy_from_slice(&code);
+    }
+    let g = Guest::new("megadrive_banks", rom);
+    let (p, _) = g.play(10, &[], false);
+    assert_eq!(p.at(100, 100), 0xffffff);
+}
+#[test]
+fn megadrive_interrupts_between_the_same_instructions() {
+    let (_, mut rom) = assemble(include_str!("guest/68000/timing.s")).unwrap();
+    rom.resize(0x8000, 0);
+    let g = Guest::new("megadrive_timing", rom);
+    for frames in 10..14 {
+        g.play(frames, &[], false);
+    }
+}

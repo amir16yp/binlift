@@ -28,6 +28,8 @@ lift-mips = { path = "crates/lift-mips" }
 lift-ps1 = { path = "crates/lift-ps1" }
 ps1-machine = { path = "crates/ps1-machine" }
 lift-n64 = { path = "crates/lift-n64" }
+lift-ps2 = { path = "crates/lift-ps2" }
+ps2-machine = { path = "crates/ps2-machine" }
 n64-machine = { path = "crates/n64-machine" }
 lift-formats = { path = "crates/lift-formats" }
 lift-atari = { path = "crates/lift-atari" }
@@ -46,9 +48,251 @@ pce-runtime = { path = "crates/pce-runtime" }
 nes-runtime = { path = "crates/nes-runtime" }
 gba-runtime = { path = "crates/gba-runtime" }
 
-# The runtime interprets un-lifted code; keep that usable in dev builds.
+# A lifted program links its runtime from the profile that built binlift, so
+# everything that ends up in a runtime is optimised in full even in dev builds.
 [profile.dev]
 opt-level = 1
+
+# Every crate from outside the workspace.
+[profile.dev.package."*"]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.atari-runtime]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.gba-runtime]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.gb-runtime]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lift-6502]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lift-65816]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lift-arm]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lift-arm7tdmi]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lift-atari]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lift-core]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lift-formats]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lift-gb]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lift-gba]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lift-gpu]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lift-lynx]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lift-m68k]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lift-megadrive]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lift-mips]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lift-n64]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lift-nes]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lift-pce]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lift-ps1]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lift-ps2]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lift-runtime]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lift-sm83]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lift-sms]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lift-snes]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lift-x86]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lift-z80]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lynx-runtime]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.megadrive-machine]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.megadrive-runtime]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.mos6502-machine]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.mos6502-runtime]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.n64-machine]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.n64-runtime]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.nes-runtime]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.pce-runtime]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.pe-runtime]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.ps1-machine]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.ps1-runtime]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.ps2-machine]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.ps2-runtime]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.sm83-runtime]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.sms-runtime]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.snes-machine]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.snes-runtime]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.z80-runtime]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
 
 # Shift-and-mask code reads better with Rust's own precedence rules.
 [workspace.lints.clippy]

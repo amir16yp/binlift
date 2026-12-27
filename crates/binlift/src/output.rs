@@ -12,7 +12,7 @@
 //! build.*             recompiles everything; needs only clang
 //! ```
 
-use crate::{build, rebuild, registry, Lifted};
+use crate::{build, progress, rebuild, registry, Lifted};
 use anyhow::{Context, Result};
 use lift_llvm::DataPiece;
 use serde::{Deserialize, Serialize};
@@ -78,6 +78,7 @@ fn pieces(l: &Lifted) -> Vec<(Range<u64>, &'static str)> {
 
 /// `runtime` replaces the bundled runtime library.
 pub fn write(l: &Lifted, dir: &Path, runtime: Option<&Path>) -> Result<Manifest> {
+    progress::step(format_args!("writing data to {}", dir.display()));
     let data = dir.join("data");
     let code = dir.join("code");
     // Start clean, but only ever remove what an earlier run created here.
@@ -129,10 +130,12 @@ pub fn write(l: &Lifted, dir: &Path, runtime: Option<&Path>) -> Result<Manifest>
         });
     }
     fs::write(data.join("strings.txt"), strings)?;
+    progress::step("generating LLVM IR");
     let mut modules = l.llvm();
     if windows {
         rebuild::adapt(&l.image, &mut modules);
     }
+    progress::step(format_args!("writing {} LLVM modules", modules.len()));
     fs::write(dir.join("main.ll"), &modules[0])?;
     for (n, text) in modules[1..].iter().enumerate() {
         fs::write(code.join(format!("{n:03}.ll")), text)?;
@@ -143,6 +146,39 @@ pub fn write(l: &Lifted, dir: &Path, runtime: Option<&Path>) -> Result<Manifest>
         fs::write(dir.join("data.c"), lift_llvm::data(&m.pieces.iter().map(piece).collect::<Vec<_>>()))?;
     }
     if let Some(name) = &m.runtime {
+        if let Some(rom) = l.image.segment(lift_n64::ROM).filter(|_| l.image.platform == lift_core::PlatformId::N64) {
+            // The microcode the cartridge holds, as it is or compressed.
+            progress::step("recompiling the signal processor's microcode");
+            let unpacked = lift_n64::overlays::find(&rom.bytes).data;
+            let blocks = std::iter::once(&rom.bytes[..]).chain(unpacked.iter().map(|d| &d.bytes[..]));
+            if let Some(ir) = n64_machine::recompile_rsp(blocks) {
+                fs::write(dir.join("code").join("rsp.ll"), ir)?;
+            }
+        }
+        if l.image.platform == lift_core::PlatformId::Snes {
+            let data = l.image.segments.iter().map(|s| (s.addr, &*s.bytes.clone().leak())).collect();
+            let program = lift_runtime::abi::Program { entry: l.image.entry.addr, functions: &[], data };
+            // Long enough to see the title and the demonstration of most games.
+            if let Some((chip, module, ir)) = snes_machine::recompile_coprocessor(program, 3600).map_err(anyhow::Error::msg)? {
+                progress::step(&format!("recompiled the {chip}'s code"));
+                fs::write(dir.join("code").join(format!("{module}.ll")), ir)?;
+            }
+        }
+        if l.image.platform == lift_core::PlatformId::MegaDrive {
+            let data = l.image.segments.iter().map(|s| (s.addr, &*s.bytes.clone().leak())).collect();
+            let program = lift_runtime::abi::Program { entry: l.image.entry.addr, functions: &[], data };
+            if let Some((chip, module, ir)) = megadrive_machine::recompile_coprocessor(program, 3600).map_err(anyhow::Error::msg)? {
+                progress::step(&format!("recompiled the {chip}'s code"));
+                fs::write(dir.join("code").join(format!("{module}.ll")), ir)?;
+            }
+        }
+        if l.image.platform == lift_core::PlatformId::Atari2600 {
+            let data: Vec<_> = l.image.segments.iter().map(|s| (s.addr, &*s.bytes)).collect();
+            if let Some((chip, module, ir)) = atari_runtime::recompile_coprocessor(&data) {
+                progress::step(&format!("recompiled the {chip}'s code"));
+                fs::write(dir.join("code").join(format!("{module}.ll")), ir)?;
+            }
+        }
         build::install(dir, name, &program_name(&m.title), runtime)?;
     }
     Ok(m)

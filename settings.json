@@ -1,0 +1,869 @@
+{
+  "hud": true,
+  "platforms": {
+    "gb": {
+      "keys": {
+        "A": [
+          "X"
+        ],
+        "B": [
+          "Z"
+        ],
+        "Down": [
+          "Down"
+        ],
+        "Left": [
+          "Left"
+        ],
+        "Quit": [
+          "Escape"
+        ],
+        "Right": [
+          "Right"
+        ],
+        "Select": [
+          "Backspace",
+          "RightShift"
+        ],
+        "Settings": [
+          "F1"
+        ],
+        "Start": [
+          "Enter"
+        ],
+        "Up": [
+          "Up"
+        ]
+      },
+      "pad": {
+        "A": [
+          "East"
+        ],
+        "B": [
+          "South"
+        ],
+        "Down": [
+          "Down",
+          "LeftStickDown"
+        ],
+        "Left": [
+          "Left",
+          "LeftStickLeft"
+        ],
+        "Quit": [],
+        "Right": [
+          "Right",
+          "LeftStickRight"
+        ],
+        "Select": [
+          "Select"
+        ],
+        "Settings": [],
+        "Start": [
+          "Start"
+        ],
+        "Up": [
+          "Up",
+          "LeftStickUp"
+        ]
+      }
+    },
+    "gba": {
+      "keys": {
+        "A": [
+          "X"
+        ],
+        "B": [
+          "Z"
+        ],
+        "Down": [
+          "Down"
+        ],
+        "L": [
+          "A"
+        ],
+        "Left": [
+          "Left"
+        ],
+        "Quit": [
+          "Escape"
+        ],
+        "R": [
+          "D"
+        ],
+        "Right": [
+          "Right"
+        ],
+        "Select": [
+          "Backspace",
+          "RightShift"
+        ],
+        "Settings": [
+          "F1"
+        ],
+        "Start": [
+          "Enter"
+        ],
+        "Up": [
+          "Up"
+        ]
+      },
+      "pad": {
+        "A": [
+          "East"
+        ],
+        "B": [
+          "South"
+        ],
+        "Down": [
+          "Down",
+          "LeftStickDown"
+        ],
+        "L": [
+          "LeftShoulder",
+          "LeftTrigger"
+        ],
+        "Left": [
+          "Left",
+          "LeftStickLeft"
+        ],
+        "Quit": [],
+        "R": [
+          "RightShoulder",
+          "RightTrigger"
+        ],
+        "Right": [
+          "Right",
+          "LeftStickRight"
+        ],
+        "Select": [
+          "Select"
+        ],
+        "Settings": [],
+        "Start": [
+          "Start"
+        ],
+        "Up": [
+          "Up",
+          "LeftStickUp"
+        ]
+      }
+    },
+    "megadrive": {
+      "keys": {
+        "A": [
+          "X"
+        ],
+        "B": [
+          "Z"
+        ],
+        "Down": [
+          "Down"
+        ],
+        "L": [
+          "A"
+        ],
+        "Left": [
+          "Left"
+        ],
+        "Quit": [
+          "Escape"
+        ],
+        "R": [
+          "D"
+        ],
+        "Right": [
+          "Right"
+        ],
+        "Select": [
+          "Backspace",
+          "RightShift"
+        ],
+        "Settings": [
+          "F1"
+        ],
+        "Start": [
+          "Enter"
+        ],
+        "Up": [
+          "Up"
+        ],
+        "X": [
+          "S"
+        ],
+        "Y": [
+          "C"
+        ]
+      },
+      "pad": {
+        "A": [
+          "East"
+        ],
+        "B": [
+          "South"
+        ],
+        "Down": [
+          "Down",
+          "LeftStickDown"
+        ],
+        "L": [
+          "LeftShoulder",
+          "LeftTrigger"
+        ],
+        "Left": [
+          "Left",
+          "LeftStickLeft"
+        ],
+        "Quit": [],
+        "R": [
+          "RightShoulder",
+          "RightTrigger"
+        ],
+        "Right": [
+          "Right",
+          "LeftStickRight"
+        ],
+        "Select": [
+          "Select"
+        ],
+        "Settings": [],
+        "Start": [
+          "Start"
+        ],
+        "Up": [
+          "Up",
+          "LeftStickUp"
+        ],
+        "X": [
+          "North"
+        ],
+        "Y": [
+          "West"
+        ]
+      },
+      "player2": {
+        "keys": {
+          "A": [],
+          "B": [],
+          "Down": [],
+          "L": [],
+          "Left": [],
+          "R": [],
+          "Right": [],
+          "Select": [],
+          "Start": [],
+          "Up": [],
+          "X": [],
+          "Y": []
+        },
+        "pad": {
+          "A": [
+            "East"
+          ],
+          "B": [
+            "South"
+          ],
+          "Down": [
+            "Down",
+            "LeftStickDown"
+          ],
+          "L": [
+            "LeftShoulder",
+            "LeftTrigger"
+          ],
+          "Left": [
+            "Left",
+            "LeftStickLeft"
+          ],
+          "R": [
+            "RightShoulder",
+            "RightTrigger"
+          ],
+          "Right": [
+            "Right",
+            "LeftStickRight"
+          ],
+          "Select": [
+            "Select"
+          ],
+          "Start": [
+            "Start"
+          ],
+          "Up": [
+            "Up",
+            "LeftStickUp"
+          ],
+          "X": [
+            "North"
+          ],
+          "Y": [
+            "West"
+          ]
+        }
+      }
+    },
+    "n64": {
+      "keys": {
+        "A": [
+          "X"
+        ],
+        "B": [
+          "Z"
+        ],
+        "Down": [
+          "Down"
+        ],
+        "L": [
+          "A"
+        ],
+        "L2": [
+          "Q"
+        ],
+        "Left": [
+          "Left"
+        ],
+        "Quit": [
+          "Escape"
+        ],
+        "R": [
+          "D"
+        ],
+        "R2": [
+          "E"
+        ],
+        "Right": [
+          "Right"
+        ],
+        "Select": [
+          "Backspace",
+          "RightShift"
+        ],
+        "Settings": [
+          "F1"
+        ],
+        "Start": [
+          "Enter"
+        ],
+        "Up": [
+          "Up"
+        ],
+        "X": [
+          "S"
+        ],
+        "Y": [
+          "C"
+        ]
+      },
+      "pad": {
+        "A": [
+          "East"
+        ],
+        "B": [
+          "South"
+        ],
+        "Down": [
+          "Down",
+          "LeftStickDown"
+        ],
+        "L": [
+          "LeftShoulder"
+        ],
+        "L2": [
+          "LeftTrigger"
+        ],
+        "Left": [
+          "Left",
+          "LeftStickLeft"
+        ],
+        "Quit": [],
+        "R": [
+          "RightShoulder"
+        ],
+        "R2": [
+          "RightTrigger"
+        ],
+        "Right": [
+          "Right",
+          "LeftStickRight"
+        ],
+        "Select": [
+          "Select"
+        ],
+        "Settings": [],
+        "Start": [
+          "Start"
+        ],
+        "Up": [
+          "Up",
+          "LeftStickUp"
+        ],
+        "X": [
+          "North"
+        ],
+        "Y": [
+          "West"
+        ]
+      },
+      "player2": {
+        "keys": {
+          "A": [],
+          "B": [],
+          "Down": [],
+          "L": [],
+          "L2": [],
+          "Left": [],
+          "R": [],
+          "R2": [],
+          "Right": [],
+          "Select": [],
+          "Start": [],
+          "Up": [],
+          "X": [],
+          "Y": []
+        },
+        "pad": {
+          "A": [
+            "East"
+          ],
+          "B": [
+            "South"
+          ],
+          "Down": [
+            "Down",
+            "LeftStickDown"
+          ],
+          "L": [
+            "LeftShoulder"
+          ],
+          "L2": [
+            "LeftTrigger"
+          ],
+          "Left": [
+            "Left",
+            "LeftStickLeft"
+          ],
+          "R": [
+            "RightShoulder"
+          ],
+          "R2": [
+            "RightTrigger"
+          ],
+          "Right": [
+            "Right",
+            "LeftStickRight"
+          ],
+          "Select": [
+            "Select"
+          ],
+          "Start": [
+            "Start"
+          ],
+          "Up": [
+            "Up",
+            "LeftStickUp"
+          ],
+          "X": [
+            "North"
+          ],
+          "Y": [
+            "West"
+          ]
+        }
+      },
+      "player3": {
+        "keys": {
+          "A": [],
+          "B": [],
+          "Down": [],
+          "L": [],
+          "L2": [],
+          "Left": [],
+          "R": [],
+          "R2": [],
+          "Right": [],
+          "Select": [],
+          "Start": [],
+          "Up": [],
+          "X": [],
+          "Y": []
+        },
+        "pad": {
+          "A": [
+            "East"
+          ],
+          "B": [
+            "South"
+          ],
+          "Down": [
+            "Down",
+            "LeftStickDown"
+          ],
+          "L": [
+            "LeftShoulder"
+          ],
+          "L2": [
+            "LeftTrigger"
+          ],
+          "Left": [
+            "Left",
+            "LeftStickLeft"
+          ],
+          "R": [
+            "RightShoulder"
+          ],
+          "R2": [
+            "RightTrigger"
+          ],
+          "Right": [
+            "Right",
+            "LeftStickRight"
+          ],
+          "Select": [
+            "Select"
+          ],
+          "Start": [
+            "Start"
+          ],
+          "Up": [
+            "Up",
+            "LeftStickUp"
+          ],
+          "X": [
+            "North"
+          ],
+          "Y": [
+            "West"
+          ]
+        }
+      },
+      "player4": {
+        "keys": {
+          "A": [],
+          "B": [],
+          "Down": [],
+          "L": [],
+          "L2": [],
+          "Left": [],
+          "R": [],
+          "R2": [],
+          "Right": [],
+          "Select": [],
+          "Start": [],
+          "Up": [],
+          "X": [],
+          "Y": []
+        },
+        "pad": {
+          "A": [
+            "East"
+          ],
+          "B": [
+            "South"
+          ],
+          "Down": [
+            "Down",
+            "LeftStickDown"
+          ],
+          "L": [
+            "LeftShoulder"
+          ],
+          "L2": [
+            "LeftTrigger"
+          ],
+          "Left": [
+            "Left",
+            "LeftStickLeft"
+          ],
+          "R": [
+            "RightShoulder"
+          ],
+          "R2": [
+            "RightTrigger"
+          ],
+          "Right": [
+            "Right",
+            "LeftStickRight"
+          ],
+          "Select": [
+            "Select"
+          ],
+          "Start": [
+            "Start"
+          ],
+          "Up": [
+            "Up",
+            "LeftStickUp"
+          ],
+          "X": [
+            "North"
+          ],
+          "Y": [
+            "West"
+          ]
+        }
+      }
+    },
+    "nes": {
+      "keys": {
+        "A": [
+          "X"
+        ],
+        "B": [
+          "Z"
+        ],
+        "Down": [
+          "Down"
+        ],
+        "Left": [
+          "Left"
+        ],
+        "Quit": [
+          "Escape"
+        ],
+        "Right": [
+          "Right"
+        ],
+        "Select": [
+          "Backspace",
+          "RightShift"
+        ],
+        "Settings": [
+          "F1"
+        ],
+        "Start": [
+          "Enter"
+        ],
+        "Up": [
+          "Up"
+        ]
+      },
+      "pad": {
+        "A": [
+          "East"
+        ],
+        "B": [
+          "South"
+        ],
+        "Down": [
+          "Down",
+          "LeftStickDown"
+        ],
+        "Left": [
+          "Left",
+          "LeftStickLeft"
+        ],
+        "Quit": [],
+        "Right": [
+          "Right",
+          "LeftStickRight"
+        ],
+        "Select": [
+          "Select"
+        ],
+        "Settings": [],
+        "Start": [
+          "Start"
+        ],
+        "Up": [
+          "Up",
+          "LeftStickUp"
+        ]
+      },
+      "player2": {
+        "keys": {
+          "A": [],
+          "B": [],
+          "Down": [],
+          "Left": [],
+          "Right": [],
+          "Select": [],
+          "Start": [],
+          "Up": []
+        },
+        "pad": {
+          "A": [
+            "East"
+          ],
+          "B": [
+            "South"
+          ],
+          "Down": [
+            "Down",
+            "LeftStickDown"
+          ],
+          "Left": [
+            "Left",
+            "LeftStickLeft"
+          ],
+          "Right": [
+            "Right",
+            "LeftStickRight"
+          ],
+          "Select": [
+            "Select"
+          ],
+          "Start": [
+            "Start"
+          ],
+          "Up": [
+            "Up",
+            "LeftStickUp"
+          ]
+        }
+      }
+    },
+    "snes": {
+      "keys": {
+        "A": [
+          "X"
+        ],
+        "B": [
+          "Z"
+        ],
+        "Down": [
+          "Down"
+        ],
+        "L": [
+          "A"
+        ],
+        "Left": [
+          "Left"
+        ],
+        "Quit": [
+          "Escape"
+        ],
+        "R": [
+          "D"
+        ],
+        "Right": [
+          "Right"
+        ],
+        "Select": [
+          "Backspace",
+          "RightShift"
+        ],
+        "Settings": [
+          "F1"
+        ],
+        "Start": [
+          "Enter"
+        ],
+        "Up": [
+          "Up"
+        ],
+        "X": [
+          "S"
+        ],
+        "Y": [
+          "C"
+        ]
+      },
+      "pad": {
+        "A": [
+          "East"
+        ],
+        "B": [
+          "South"
+        ],
+        "Down": [
+          "Down",
+          "LeftStickDown"
+        ],
+        "L": [
+          "LeftShoulder",
+          "LeftTrigger"
+        ],
+        "Left": [
+          "Left",
+          "LeftStickLeft"
+        ],
+        "Quit": [],
+        "R": [
+          "RightShoulder",
+          "RightTrigger"
+        ],
+        "Right": [
+          "Right",
+          "LeftStickRight"
+        ],
+        "Select": [
+          "Select"
+        ],
+        "Settings": [],
+        "Start": [
+          "Start"
+        ],
+        "Up": [
+          "Up",
+          "LeftStickUp"
+        ],
+        "X": [
+          "North"
+        ],
+        "Y": [
+          "West"
+        ]
+      },
+      "player2": {
+        "keys": {
+          "A": [],
+          "B": [],
+          "Down": [],
+          "L": [],
+          "Left": [],
+          "R": [],
+          "Right": [],
+          "Select": [],
+          "Start": [],
+          "Up": [],
+          "X": [],
+          "Y": []
+        },
+        "pad": {
+          "A": [
+            "East"
+          ],
+          "B": [
+            "South"
+          ],
+          "Down": [
+            "Down",
+            "LeftStickDown"
+          ],
+          "L": [
+            "LeftShoulder",
+            "LeftTrigger"
+          ],
+          "Left": [
+            "Left",
+            "LeftStickLeft"
+          ],
+          "R": [
+            "RightShoulder",
+            "RightTrigger"
+          ],
+          "Right": [
+            "Right",
+            "LeftStickRight"
+          ],
+          "Select": [
+            "Select"
+          ],
+          "Start": [
+            "Start"
+          ],
+          "Up": [
+            "Up",
+            "LeftStickUp"
+          ],
+          "X": [
+            "North"
+          ],
+          "Y": [
+            "West"
+          ]
+        }
+      }
+    }
+  }
+}

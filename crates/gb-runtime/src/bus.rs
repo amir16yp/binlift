@@ -173,6 +173,7 @@ impl Bus {
         let order = [Right, Left, Up, Down, A, B, Select, Start];
         let before = self.lines();
         self.buttons = order.iter().enumerate().fold(0, |v, (n, b)| v | (input.held(*b) as u8) << n);
+        self.cart.tilt(self.buttons & 15);
         self.joypad_edge(before);
     }
 
