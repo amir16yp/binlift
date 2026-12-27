@@ -59,6 +59,16 @@ fn code_ranges(image: &Image) -> String {
 /// Guest memory is the process's own, so define the accessors in place of
 /// declaring them. Volatile keeps the accesses and their order.
 pub(crate) fn with_memory(module: &str) -> String {
+    with_window(module, 0)
+}
+
+/// The same for a guest whose addresses begin at `window` in the process.
+pub(crate) fn with_window(module: &str, window: u64) -> String {
+    let at = |out: &mut String| {
+        if window != 0 {
+            *out = out.replace("%p = inttoptr i64 %a to ptr", &format!("%w = add i64 %a, {window}\n  %p = inttoptr i64 %w to ptr"));
+        }
+    };
     let mut out = module.to_string();
     for bits in [8, 16, 32, 64] {
         let load = format!("declare zeroext i{bits} @blrt_load{bits}(ptr, i64)");
@@ -82,6 +92,7 @@ pub(crate) fn with_memory(module: &str) -> String {
         );
         out = out.replacen(&store, &body, 1);
     }
+    at(&mut out);
     out
 }
 

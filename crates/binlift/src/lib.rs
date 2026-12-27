@@ -163,16 +163,16 @@ fn data_ranges(image: &Image, p: &Program) -> Vec<Range<u64>> {
 /// Move a 64-bit Windows program to where nothing is on `system`. One that
 /// cannot be moved keeps its address.
 pub fn rebase(bytes: Vec<u8>, system: &System) -> Result<Vec<u8>> {
-    use lift_formats::pe::{Pe, MACHINE_AMD64};
+    use lift_formats::pe::{Pe, MACHINE_AMD64, MACHINE_I386};
     let pe = Pe::parse(&bytes).context("not a PE file")?;
-    // Its pointers would have 32 bits, but nothing can be that low on macOS.
-    anyhow::ensure!(
-        pe.machine == MACHINE_AMD64,
-        "only 64-bit x86 programs can be rebuilt for {}; use --to windows for others",
-        system.name
-    );
+    anyhow::ensure!(matches!(pe.machine, MACHINE_AMD64 | MACHINE_I386), "only x86 programs can be rebuilt for {}", system.name);
     anyhow::ensure!(pe.characteristics & 0x2000 == 0, "a DLL is rebuilt with the program that uses it");
     anyhow::ensure!(pe.directory(14).is_none(), ".NET programs hold no native code to rebuild");
+    // A 32-bit program stays where it was linked for: its addresses are not the
+    // process's.
+    if pe.machine == MACHINE_I386 {
+        return Ok(bytes);
+    }
     Ok(pe.rebased(&bytes, system.base).unwrap_or(bytes))
 }
 

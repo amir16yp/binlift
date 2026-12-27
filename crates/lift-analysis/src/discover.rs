@@ -566,7 +566,44 @@ impl Walker<'_> {
             .map(|(_, w)| self.arch.code_pointer(w))
             .filter(|t| self.image.is_executable(t.addr) && !in_code(t.addr) && self.arch.is_prologue(self.image, *t))
             .collect();
+        let mut found = found;
+        found.extend(self.table_candidates().into_iter().filter(|t| !in_code(t.addr)));
         found.into_iter().collect()
+    }
+
+    /// Targets of tables of code pointers in a Windows program, such as those
+    /// of virtual functions and of what runs before `main`. Several in a row
+    /// are no chance, so a function there need not begin like most do: it is
+    /// enough that it is aligned, after padding or a return.
+    fn table_candidates(&self) -> Vec<CodeAddr> {
+        const ENOUGH: usize = 3;
+        if self.image.format != "PE" {
+            return vec![];
+        }
+        let begins = |at: u64| {
+            let before = at.checked_sub(1).and_then(|a| {
+                let s = self.image.segment(a)?;
+                s.bytes.get((a - s.addr) as usize)
+            });
+            at % 16 == 0 && self.image.is_executable(at) && matches!(before, Some(0x90 | 0xc3 | 0xcc))
+        };
+        let mut found = Vec::new();
+        let mut run: Vec<u64> = Vec::new();
+        let mut last = 0;
+        let words = self.words().filter(|(a, _)| !self.image.is_executable(*a));
+        for (at, word) in words.chain([(0, 0)]) {
+            if at != last + 4 || !self.image.is_executable(word) {
+                if run.len() >= ENOUGH {
+                    found.extend(run.iter().filter(|&&t| begins(t)).map(|&t| self.arch.code_pointer(t)));
+                }
+                run.clear();
+            }
+            if self.image.is_executable(word) {
+                run.push(word);
+            }
+            last = at;
+        }
+        found
     }
 }
 

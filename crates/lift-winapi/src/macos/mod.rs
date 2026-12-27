@@ -14,8 +14,53 @@ macro_rules! families {
     };
 }
 
+/// Where the 4 GB that a 32-bit program sees are, as in `win32/guest.h`.
+pub const WINDOW: u64 = 0x100_0000_0000;
+pub(crate) const CORE32: &str = include_str!("win32/core.c");
+pub(crate) const D3D9_CORE: &str = include_str!("d3d9.m");
+pub(crate) const GUEST_H: &str = include_str!("win32/guest.h");
+/// What `core.ll`'s text functions need when they stand alone.
+pub(crate) const SHARED32: &str = include_str!("win32/shared.ll");
+
+pub static MACOS32: System = System {
+    name: "macos",
+    narrow: None,
+    wide: false,
+    core: include_str!("core.ll"),
+    header: ("windows_api.h", include_str!("windows_api.h")),
+    families: families! {
+        "win32-kernel", "win32/kernel.c", "kernel32 for 32-bit programs", "", "";
+        "win32-user", "win32/user.c", "user32, gdi32, shell32 and advapi32 for 32-bit programs", "", "";
+        "win32-dinput", "win32/dinput.m", "DirectInput 8 for 32-bit programs", "", "";
+        "win32-d3d8", "win32/d3d8.m", "Direct3D 8 to Metal for 32-bit programs", "-framework Metal -framework QuartzCore", "";
+        "win32-dsound", "win32/dsound.m", "DirectSound 8 for 32-bit programs", "-framework AudioToolbox", "";
+    },
+    support: families! {
+        "win-resources", "resources.m", "resources", "", "";
+        "win-windows", "windows.m", "windows", "-framework Cocoa -framework QuartzCore", "";
+        "win-drawing", "drawing.m", "GDI", "-framework Cocoa", "";
+        "win-controls", "controls.m", "controls", "-framework Cocoa", "";
+        "win-registry", "registry.m", "the registry", "-framework Foundation", "";
+        "win-text", "text.ll", "text", "", "";
+        "win-stdio", "stdio.ll", "formatted text", "", "";
+        "win-dialogs", "dialogs.ll", "message boxes", "-framework CoreFoundation", "";
+    },
+    base: WINDOW,
+    links: "-Wl,-stack_size,0x10000000 -Wl,-dead_strip",
+    substitutions: |cpu| match cpu {
+        "x86_64" => &[
+            ("inode64", "$INODE64"),
+            ("va_list", "store { i32, i32, ptr, ptr } { i32 48, i32 176, ptr null, ptr null }, ptr %room\n  %at = getelementptr i8, ptr %room, i64 8\n  store ptr %slots, ptr %at\n  ret ptr %room"),
+        ],
+        _ => &[("inode64", ""), ("va_list", "ret ptr %slots")],
+    },
+};
+
 pub static MACOS: System = System {
     name: "macos",
+    narrow: Some(&MACOS32),
+    wide: true,
+    support: &[],
     core: include_str!("core.ll"),
     header: ("windows_api.h", include_str!("windows_api.h")),
     families: families! {
@@ -38,6 +83,7 @@ pub static MACOS: System = System {
         "win-controls", "controls.m", "standard controls, dialogs, menus and accelerators to AppKit", "-framework Cocoa", "windows";
         "win-gdiplus", "gdiplus.m", "GDI+ to CoreGraphics", "-framework Cocoa", "windows";
         "win-opengl", "opengl.m", "OpenGL and WGL to macOS's OpenGL, on Metal", "-framework OpenGL -framework Cocoa", "opengl";
+        "win-d3d9", "d3d9.m", "Direct3D 9 to Metal", "-framework Metal -framework QuartzCore -framework Cocoa", "d3d9";
         "win-shell", "shell.m", "the shell: paths, folders, opening things and versions", "-framework Cocoa", "shell";
         "win-system", "system.m", "folders, drives, variables and mapped files", "-framework Foundation", "system";
         "win-security", "security.m", "the user and their identifiers", "", "security";

@@ -1,0 +1,816 @@
+// kernel32 for 32-bit programs. The structures here have the layout that such a
+// program gives them, with every pointer and handle four bytes.
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <fnmatch.h>
+#include <mach/mach_time.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+#include "guest.h"
+
+typedef uint16_t utf16;
+extern void bl_error(int) __asm("_bl.error");
+extern void bl_fail(void) __asm("_bl.fail");
+extern char *bl_path(const char *) __asm("_bl.path");
+extern char *bl_narrow(const utf16 *) __asm("_bl.narrow");
+extern utf16 *bl_widen(const char *) __asm("_bl.widen");
+extern size_t bl_wcslen(const utf16 *) __asm("_bl.wcslen");
+extern size_t bl_to_utf8(const utf16 *, size_t, char *, size_t) __asm("_bl.to_utf8");
+extern size_t bl_to_utf16(const char *, size_t, utf16 *, size_t) __asm("_bl.to_utf16");
+extern utf16 text_upper(utf16) __asm("_text.upper_unit");
+extern utf16 text_lower(utf16) __asm("_text.lower_unit");
+extern void bl_count_threads(int) __asm("_bl32.count_threads");
+extern uint64_t bl_callback(void *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) __asm("_bl.callback");
+extern const uint64_t bl_image[3] __asm("_bl.image");
+
+#define TEB32(at) (*(uint32_t *)(bl_teb + (at)))
+#define ONCE(...) do { static bool said; if (!said) said = true, fprintf(stderr, "binlift: " __VA_ARGS__); } while (0)
+
+// ---- Handles ----------------------------------------------------------------
+
+enum { FILE_ = 1, EVENT, THREAD, FIND, HEAP };
+struct object {
+    int kind;
+    bool signalled, manual, finished;
+    int descriptor;
+    uint32_t id, code, start, parameter;
+    DIR *directory;
+    char *path, pattern[260];
+};
+#define HANDLES 4096
+#define FIRST 0x10000000
+static struct object objects[HANDLES];
+static int new_object(int kind) {
+    for (int i = 1; i < HANDLES; i++)
+        if (!objects[i].kind) {
+            objects[i] = (struct object){.kind = kind, .descriptor = -1};
+            return FIRST + i;
+        }
+    bl_error(4);
+    return 0;
+}
+static struct object *object(int64_t h, int kind) {
+    uint64_t i = h - FIRST;
+    if (i < HANDLES && objects[i].kind && (!kind || objects[i].kind == kind)) return &objects[i];
+    return NULL;
+}
+// The standard handles are the descriptors themselves, plus one.
+static int descriptor(int64_t h) {
+    struct object *o = object(h, FILE_);
+    if (o) return o->descriptor;
+    return h >= 1 && h <= 3 ? (int)h - 1 : -1;
+}
+static int standard[3] = {1, 2, 3};
+
+//= i64 GetStdHandle(i32)
+int64_t x_GetStdHandle(int which) { return which <= -10 && which >= -12 ? standard[-10 - which] : -1; }
+//= i32 SetStdHandle(i32, i64)
+int x_SetStdHandle(int which, int64_t h) {
+    if (which > -10 || which < -12) return 0;
+    standard[-10 - which] = h;
+    return 1;
+}
+//= i32 SetHandleCount(i32)
+int x_SetHandleCount(int n) { return n; }
+//= i32 CloseHandle(i64)
+int x_CloseHandle(int64_t h) {
+    struct object *o = object(h, 0);
+    if (!o) return h >= 1 && h <= 3;
+    if (o->kind == FILE_) close(o->descriptor);
+    // A thread that still runs uses its object; it is not given out again.
+    if (o->kind == THREAD && !o->finished) return 1;
+    o->kind = 0;
+    return 1;
+}
+
+// ---- Files ------------------------------------------------------------------
+
+static int64_t open_file(const char *windows, uint32_t access, uint32_t creation) {
+    char *path = bl_path(windows);
+    int flags = access & 0x40000000 ? (access & 0x80000000 ? O_RDWR : O_WRONLY) : O_RDONLY;
+    if (creation == 1) flags |= O_CREAT | O_EXCL;
+    else if (creation == 2) flags |= O_CREAT | O_TRUNC;
+    else if (creation == 4) flags |= O_CREAT;
+    else if (creation == 5) flags |= O_TRUNC;
+    bool was = access && !(flags & O_EXCL) && !faccessat(AT_FDCWD, path, F_OK, 0);
+    int f = open(path, flags, 0666);
+    struct stat s;
+    if (f >= 0 && !fstat(f, &s) && S_ISDIR(s.st_mode)) close(f), f = -1, errno = EACCES;
+    guest_free(path);
+    if (f < 0) {
+        bl_fail();
+        return -1;
+    }
+    int h = new_object(FILE_);
+    objects[h - FIRST].descriptor = f;
+    bl_error(was && (creation == 2 || creation == 4) ? 183 : 0);
+    return h;
+}
+//= i64 CreateFileA(ptr, i32, i32, ptr, i32, i32, i64)
+int64_t x_CreateFileA(const char *name, uint32_t access, uint32_t share, void *security, uint32_t creation, uint32_t flags, int64_t like) {
+    return open_file(name, access, creation);
+}
+//= i64 CreateFileW(wstr, i32, i32, ptr, i32, i32, i64)
+int64_t x_CreateFileW(const char *name, uint32_t access, uint32_t share, void *security, uint32_t creation, uint32_t flags, int64_t like) {
+    return open_file(name, access, creation);
+}
+//= i32 ReadFile(i64, ptr, i32, ptr, ptr)
+int x_ReadFile(int64_t h, void *to, uint32_t n, uint32_t *done, void *overlapped) {
+    ssize_t got = read(descriptor(h), to, n);
+    if (done) *done = got < 0 ? 0 : got;
+    if (got < 0) bl_fail();
+    return got >= 0;
+}
+//= i32 WriteFile(i64, ptr, i32, ptr, ptr)
+int x_WriteFile(int64_t h, const void *from, uint32_t n, uint32_t *done, void *overlapped) {
+    int f = descriptor(h);
+    ssize_t total = 0;
+    while (total < n) {
+        ssize_t did = write(f, (const char *)from + total, n - total);
+        if (did <= 0) break;
+        total += did;
+    }
+    if (done) *done = total;
+    if (total < n) bl_fail();
+    return total == n;
+}
+//= i32 SetFilePointer(i64, i32, ptr, i32)
+int x_SetFilePointer(int64_t h, int32_t low, int32_t *high, int method) {
+    int64_t by = high ? (int64_t)((uint64_t)(uint32_t)*high << 32 | (uint32_t)low) : low;
+    off_t at = lseek(descriptor(h), by, method);
+    if (at < 0) {
+        bl_fail();
+        return -1;
+    }
+    if (high) *high = at >> 32;
+    bl_error(0);
+    return (int)at;
+}
+//= i32 SetEndOfFile(i64)
+int x_SetEndOfFile(int64_t h) {
+    int f = descriptor(h);
+    return !ftruncate(f, lseek(f, 0, SEEK_CUR));
+}
+//= i32 FlushFileBuffers(i64)
+int x_FlushFileBuffers(int64_t h) { return descriptor(h) >= 0; }
+//= i32 GetFileType(i64)
+int x_GetFileType(int64_t h) {
+    struct stat s;
+    if (fstat(descriptor(h), &s)) return 0;
+    return S_ISCHR(s.st_mode) ? 2 : S_ISFIFO(s.st_mode) || S_ISSOCK(s.st_mode) ? 3 : 1;
+}
+//= ok DeleteFileA(path) = x_unlink
+int x_unlink(const char *path) { return unlink(path); }
+//= i32 CreateDirectoryA(path, ptr)
+int x_CreateDirectoryA(const char *path, void *security) {
+    if (!mkdir(path, 0777)) return 1;
+    bl_fail();
+    return 0;
+}
+
+struct find_data {
+    uint32_t attributes, times[6], size_high, size_low, reserved[2];
+    char name[260], alternate[14];
+};
+static uint64_t filetime(time_t seconds, long nanoseconds) {
+    return (seconds + 11644473600ull) * 10000000 + nanoseconds / 100;
+}
+static bool next_file(struct object *o, struct find_data *to) {
+    struct dirent *e;
+    while ((e = readdir(o->directory))) {
+        if (fnmatch(o->pattern, e->d_name, FNM_CASEFOLD)) continue;
+        char path[1100];
+        snprintf(path, sizeof path, "%s/%s", o->path, e->d_name);
+        struct stat s;
+        if (stat(path, &s)) continue;
+        memset(to, 0, sizeof *to);
+        to->attributes = S_ISDIR(s.st_mode) ? 0x10 : 0x80;
+        uint64_t t = filetime(s.st_mtimespec.tv_sec, s.st_mtimespec.tv_nsec);
+        for (int i = 0; i < 6; i += 2) to->times[i] = t, to->times[i + 1] = t >> 32;
+        to->size_high = (uint64_t)s.st_size >> 32, to->size_low = s.st_size;
+        snprintf(to->name, sizeof to->name, "%s", e->d_name);
+        return true;
+    }
+    return false;
+}
+//= i64 FindFirstFileA(path, ptr)
+int64_t x_FindFirstFileA(const char *path, struct find_data *to) {
+    char directory[1024];
+    const char *slash = strrchr(path, '/'), *pattern = slash ? slash + 1 : path;
+    snprintf(directory, sizeof directory, "%.*s", slash ? (int)(slash - path) : 1, slash ? path : ".");
+    if (slash == path) strcpy(directory, "/");
+    DIR *d = opendir(directory);
+    if (!d) {
+        bl_fail();
+        return -1;
+    }
+    int h = new_object(FIND);
+    struct object *o = &objects[h - FIRST];
+    o->directory = d, o->path = guest_strdup(directory);
+    // `*.*` is every file.
+    snprintf(o->pattern, sizeof o->pattern, "%s", strcmp(pattern, "*.*") ? pattern : "*");
+    if (next_file(o, to)) return h;
+    closedir(d);
+    o->kind = 0;
+    bl_error(2);
+    return -1;
+}
+//= i32 FindNextFileA(i64, ptr)
+int x_FindNextFileA(int64_t h, struct find_data *to) {
+    struct object *o = object(h, FIND);
+    if (o && next_file(o, to)) return 1;
+    bl_error(18);
+    return 0;
+}
+//= i32 FindClose(i64)
+int x_FindClose(int64_t h) {
+    struct object *o = object(h, FIND);
+    if (!o) return 0;
+    closedir(o->directory);
+    guest_free(o->path);
+    o->kind = 0;
+    return 1;
+}
+
+// ---- Memory -----------------------------------------------------------------
+
+//= i64 GetProcessHeap()
+int64_t x_GetProcessHeap(void) { return FIRST - 1; }
+//= i64 HeapCreate(i32, i32, i32)
+int64_t x_HeapCreate(uint32_t options, uint32_t initial, uint32_t maximum) { return new_object(HEAP); }
+//= i32 HeapDestroy(i64)
+int x_HeapDestroy(int64_t heap) { return 1; }
+//= ptr HeapAlloc(i64, i32, i32)
+void *x_HeapAlloc(int64_t heap, uint32_t flags, uint32_t size) {
+    void *p = flags & 8 ? guest_calloc(1, size) : guest_malloc(size);
+    return p;
+}
+//= i32 HeapFree(i64, i32, ptr)
+int x_HeapFree(int64_t heap, uint32_t flags, void *p) {
+    guest_free(p);
+    return 1;
+}
+//= ptr HeapReAlloc(i64, i32, ptr, i32)
+void *x_HeapReAlloc(int64_t heap, uint32_t flags, void *p, uint32_t size) {
+    size_t old = guest_size(p);
+    if (flags & 0x10) {   // in place only
+        if (size > old) return NULL;
+        return p;
+    }
+    uint8_t *n = guest_realloc(p, size);
+    if (n && flags & 8 && size > old) memset(n + old, 0, size - old);
+    return n;
+}
+//= i32 HeapSize(i64, i32, ptr)
+int x_HeapSize(int64_t heap, uint32_t flags, void *p) { return guest_size(p); }
+
+// Memory is given in regions and is all there from the start.
+//= ptr VirtualAlloc(ptr, i32, i32, i32)
+void *x_VirtualAlloc(void *at, uint32_t size, uint32_t type, uint32_t protection) {
+    guest a = at ? bl_guest(at) : 0, base;
+    size_t length;
+    if (a && guest_region(a, &base, &length)) {
+        // A commit inside what was reserved.
+        if (a + (uint64_t)size <= base + length) return H(a & ~0xfffu);
+        bl_error(487);
+        return NULL;
+    }
+    void *p = guest_pages(a ? a & ~0xffffu : 0, a ? size + (a & 0xffff) : size);
+    if (!p) bl_error(8);
+    return p;
+}
+//= i32 VirtualFree(ptr, i32, i32)
+int x_VirtualFree(void *at, uint32_t size, uint32_t type) {
+    if (type & 0x4000) {   // decommit: the next commit finds it zeroed
+        memset(at, 0, size);
+        return 1;
+    }
+    return guest_release(at);
+}
+//= i32 VirtualProtect(ptr, i32, i32, ptr)
+int x_VirtualProtect(void *at, uint32_t size, uint32_t protection, uint32_t *old) {
+    if (old) *old = 4;
+    return 1;
+}
+struct memory_information { uint32_t base, allocation, protection_then, size, state, protection, type; };
+//= i32 VirtualQuery(ptr, ptr, i32)
+int x_VirtualQuery(void *at, struct memory_information *to, uint32_t room) {
+    guest a = bl_guest(at) & ~0xfffu, base;
+    size_t length;
+    memset(to, 0, sizeof *to);
+    to->base = a;
+    if (guest_region(a, &base, &length)) {
+        to->allocation = base, to->size = base + length - a, to->state = 0x1000, to->protection = to->protection_then = 4;
+        to->type = 0x20000;
+    } else {
+        to->size = 0x10000 - (a & 0xffff), to->state = 0x10000, to->protection = 1;
+    }
+    return sizeof *to;
+}
+//= i32 IsBadReadPtr|IsBadWritePtr(ptr, i32)
+int x_IsBadReadPtr(void *p, uint32_t size) {
+    guest base;
+    size_t length;
+    return !p || !guest_region(bl_guest(p), &base, &length);
+}
+int x_IsBadWritePtr(void *p, uint32_t size) { return x_IsBadReadPtr(p, size); }
+//= i32 IsBadCodePtr(ptr)
+int x_IsBadCodePtr(void *p) { return !p; }
+//= void GlobalMemoryStatus(ptr)
+void x_GlobalMemoryStatus(uint32_t *to) {
+    memcpy(to, (uint32_t[]){32, 25, 0x7fff0000, 0x60000000, 0x7fff0000, 0x60000000, 0x7ffe0000, 0x60000000}, 32);
+}
+
+// ---- The process ------------------------------------------------------------
+
+//= void ExitProcess(i32)
+void x_ExitProcess(int code) {
+    fflush(NULL);
+    exit(code);
+}
+//= i32 TerminateProcess(i64, i32)
+int x_TerminateProcess(int64_t process, int code) {
+    if (process != -1) return 0;
+    fflush(NULL);
+    _exit(code);
+}
+//= i64 GetCurrentProcess()
+int64_t x_GetCurrentProcess(void) { return -1; }
+//= i32 GetCurrentProcessId()
+int x_GetCurrentProcessId(void) { return TEB32(0x20); }
+//= i32 GetCurrentThreadId()
+int x_GetCurrentThreadId(void) { return TEB32(0x24); }
+//= i32 GetLastError()
+int x_GetLastError(void) { return TEB32(0x34); }
+//= void SetLastError(i32)
+void x_SetLastError(int code) { bl_error(code); }
+
+static uint32_t unhandled;
+//= i32 SetUnhandledExceptionFilter(i32)
+int x_SetUnhandledExceptionFilter(uint32_t filter) {
+    uint32_t old = unhandled;
+    unhandled = filter;
+    return old;
+}
+//= i32 UnhandledExceptionFilter(ptr)
+int x_UnhandledExceptionFilter(void *pointers) { return 0; }
+//= void RaiseException(i32, i32, i32, ptr)
+void x_RaiseException(uint32_t code, uint32_t flags, uint32_t count, const uint32_t *arguments) {
+    // Continuable ones that only tell a debugger something.
+    if (code == 0x406d1388 || code == 0x40010006) return;
+    fprintf(stderr, "binlift: the program raised exception %#x, which is not supported\n", code);
+    fflush(NULL);
+    _exit(70);
+}
+//= void RtlUnwind(ptr, ptr, ptr, ptr)
+void x_RtlUnwind(void *frame, void *to, void *record, void *value) {
+    fprintf(stderr, "binlift: the program unwinds after an exception, which is not supported\n");
+    _exit(70);
+}
+//= i32 IsProcessorFeaturePresent(i32)
+int x_IsProcessorFeaturePresent(int feature) { return feature == 3 || feature == 6 || feature == 10 || feature == 8; }
+
+static char *module_name(void) { return bl_argv[0]; }
+int64_t x_GetModuleHandleA(const char *name);
+// The system's own libraries that there is something for.
+static const char *const libraries[] = {"kernel32", "user32", "gdi32", "advapi32", "shell32", "d3d8", "dinput8", "dsound"};
+#define LIBRARY 0x70000000
+static int64_t library(const char *name) {
+    const char *file = strrchr(name, '\\');
+    file = file ? file + 1 : name;
+    size_t n = strcspn(file, ".");
+    for (size_t i = 0; i < sizeof libraries / sizeof *libraries; i++)
+        if (strlen(libraries[i]) == n && !strncasecmp(file, libraries[i], n)) return LIBRARY + 0x10000 * i;
+    return 0;
+}
+//= i64 GetModuleHandleA(ptr)
+int64_t x_GetModuleHandleA(const char *name) {
+    if (!name) return bl_guest((void *)bl_image[0]);
+    int64_t h = library(name);
+    if (!h) bl_error(126);
+    return h;
+}
+//= i64 LoadLibraryA(ptr)
+int64_t x_LoadLibraryA(const char *name) { return x_GetModuleHandleA(name); }
+//= i32 FreeLibrary(i64)
+int x_FreeLibrary(int64_t module) { return 1; }
+//= i32 GetProcAddress(i64, ptr)
+int x_GetProcAddress(int64_t module, const char *name) {
+    guest f = (uintptr_t)name < 0x10000 ? 0 : bl_named(name);
+    if (!f) bl_error(127);
+    return f;
+}
+//= i32 GetModuleFileNameA(i64, ptr, i32)
+int x_GetModuleFileNameA(int64_t module, char *to, int room) {
+    if (room < 1) return 0;
+    snprintf(to, room, "%s", module_name());
+    return strlen(to);
+}
+//= ptr GetCommandLineA()
+char *x_GetCommandLineA(void) {
+    static char *line;
+    if (!line) {
+        size_t n = 3;
+        for (int i = 0; i < bl_argc; i++) n += strlen(bl_argv[i]) + 3;
+        line = guest_malloc(n);
+        char *p = line + sprintf(line, "\"%s\"", bl_argv[0]);
+        for (int i = 1; i < bl_argc; i++) p += sprintf(p, strchr(bl_argv[i], ' ') ? " \"%s\"" : " %s", bl_argv[i]);
+    }
+    return line;
+}
+struct startup { uint32_t size, reserved, desktop, title, x, y, width, height, chars_x, chars_y, fill, flags; uint16_t show, reserved2; uint32_t data, input, output, error; };
+//= void GetStartupInfoA(ptr)
+void x_GetStartupInfoA(struct startup *to) {
+    memset(to, 0, sizeof *to);
+    to->size = sizeof *to, to->show = 1;
+    to->input = 1, to->output = 2, to->error = 3;
+}
+// A block of `name=value` strings with another nought at its end. The program
+// gets only what it sets, and what names its folders.
+static char environment[4096] = "SystemRoot=C:\\Windows\0TEMP=/tmp\0";
+//= ptr GetEnvironmentStrings|GetEnvironmentStringsA()
+char *x_GetEnvironmentStrings(void) {
+    size_t n = 0;
+    while (environment[n]) n += strlen(environment + n) + 1;
+    return memcpy(guest_malloc(n + 2), environment, n + 1);
+}
+char *x_GetEnvironmentStringsA(void) { return x_GetEnvironmentStrings(); }
+//= ptr GetEnvironmentStringsW()
+utf16 *x_GetEnvironmentStringsW(void) {
+    size_t n = 0;
+    while (environment[n]) n += strlen(environment + n) + 1;
+    utf16 *to = guest_malloc((n + 1) * 2);
+    for (size_t i = 0; i <= n; i++) to[i] = (uint8_t)environment[i];
+    return to;
+}
+//= i32 FreeEnvironmentStringsA|FreeEnvironmentStringsW(ptr)
+int x_FreeEnvironmentStringsA(void *p) {
+    guest_free(p);
+    return 1;
+}
+int x_FreeEnvironmentStringsW(void *p) { return x_FreeEnvironmentStringsA(p); }
+//= i32 SetEnvironmentVariableA(ptr, ptr)
+int x_SetEnvironmentVariableA(const char *name, const char *value) { return 1; }
+
+struct version { uint32_t size, major, minor, build, platform; char pack[128]; };
+//= i32 GetVersionExA(ptr)
+int x_GetVersionExA(struct version *to) {
+    // Windows XP, which programs of this age know.
+    to->major = 5, to->minor = 1, to->build = 2600, to->platform = 2;
+    strcpy(to->pack, "Service Pack 3");
+    return 1;
+}
+//= i32 GetVersion()
+int x_GetVersion(void) { return 0x0a280105; }
+struct system_information { uint16_t architecture, reserved; uint32_t page, low, high, mask, processors, type, granularity; uint16_t level, revision; };
+//= void GetSystemInfo(ptr)
+void x_GetSystemInfo(struct system_information *to) {
+    int n = sysconf(_SC_NPROCESSORS_ONLN);
+    *to = (struct system_information){0, 0, 4096, 0x10000, 0x7ffeffff, (1u << (n < 32 ? n : 31)) - 1, n, 586, 0x10000, 6, 0};
+}
+static int copy_name(const char *s, char *to, uint32_t room) {
+    size_t n = strlen(s);
+    if (n < room) strcpy(to, s);
+    return n < room ? n : n + 1;
+}
+//= i32 GetComputerNameA(ptr, ptr)
+int x_GetComputerNameA(char *to, uint32_t *room) {
+    if (*room < 4) return 0;
+    strcpy(to, "MAC");
+    *room = 3;
+    return 1;
+}
+//= i32 GetWindowsDirectoryA(ptr, i32)
+int x_GetWindowsDirectoryA(char *to, uint32_t room) { return copy_name("C:\\Windows", to, room); }
+//= i32 GetSystemDirectoryA(ptr, i32)
+int x_GetSystemDirectoryA(char *to, uint32_t room) { return copy_name("C:\\Windows\\System32", to, room); }
+
+// ---- Threads ----------------------------------------------------------------
+
+//= i32 TlsAlloc()
+int x_TlsAlloc(void) {
+    static int used;
+    return used < 64 ? used++ : -1;
+}
+//= i32 TlsFree(i32)
+int x_TlsFree(int n) { return 1; }
+//= i32 TlsGetValue(i32)
+int x_TlsGetValue(uint32_t n) {
+    bl_error(0);
+    return n < 64 ? TEB32(0xe10 + 4 * n) : 0;
+}
+//= i32 TlsSetValue(i32, i32)
+int x_TlsSetValue(uint32_t n, uint32_t value) {
+    if (n >= 64) return 0;
+    TEB32(0xe10 + 4 * n) = value;
+    return 1;
+}
+
+struct section { uint32_t debug; int32_t lock, count; uint32_t owner, semaphore, spin; };
+//= void InitializeCriticalSection|DeleteCriticalSection(ptr)
+void x_InitializeCriticalSection(struct section *s) { *s = (struct section){0, -1, 0, 0, 0, 0}; }
+void x_DeleteCriticalSection(struct section *s) { x_InitializeCriticalSection(s); }
+//= void EnterCriticalSection(ptr)
+void x_EnterCriticalSection(struct section *s) {
+    uint32_t me = TEB32(0x24);
+    while (s->owner && s->owner != me) bl_changed_wait(1);
+    s->owner = me, s->count++;
+}
+//= void LeaveCriticalSection(ptr)
+void x_LeaveCriticalSection(struct section *s) {
+    if (--s->count <= 0) {
+        s->owner = 0, s->count = 0;
+        bl_changed_signal();
+    }
+}
+//= i32 InterlockedIncrement(ptr)
+int x_InterlockedIncrement(int *p) { return __atomic_add_fetch(p, 1, __ATOMIC_SEQ_CST); }
+//= i32 InterlockedDecrement(ptr)
+int x_InterlockedDecrement(int *p) { return __atomic_sub_fetch(p, 1, __ATOMIC_SEQ_CST); }
+//= i32 InterlockedExchange(ptr, i32)
+int x_InterlockedExchange(int *p, int v) { return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST); }
+
+extern void bl_enter(void) __asm("_bl.enter");
+extern void bl_leave(void) __asm("_bl.leave");
+static void *run_thread(void *arg) {
+    struct object *o = arg;
+    bl_enter();
+    void *cpu = bl_thread_start(o->id, 0);
+    o->code = bl_callback(cpu, o->start, o->parameter, 0, 0, 0);
+    bl_thread_end(cpu);
+    o->finished = o->signalled = true;
+    bl_count_threads(-1);
+    bl_changed_signal();
+    bl_leave();
+    return NULL;
+}
+//= i64 CreateThread(ptr, i32, i32, i32, i32, ptr)
+int64_t x_CreateThread(void *security, uint32_t stack, uint32_t start, uint32_t parameter, uint32_t flags, uint32_t *id) {
+    int h = new_object(THREAD);
+    struct object *o = &objects[h - FIRST];
+    o->start = start, o->parameter = parameter, o->id = bl_new_id(), o->manual = true;
+    if (flags & 4) ONCE("threads that start suspended run at once\n");
+    if (id) *id = o->id;
+    bl_count_threads(1);
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setstacksize(&a, 64 << 20);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    pthread_t t;
+    if (pthread_create(&t, &a, run_thread, o)) {
+        o->kind = 0;
+        bl_count_threads(-1);
+        return 0;
+    }
+    return h;
+}
+//= i32 SetThreadPriority(i64, i32)
+int x_SetThreadPriority(int64_t thread, int priority) { return 1; }
+
+static uint64_t milliseconds(void) {
+    static mach_timebase_info_data_t base;
+    if (!base.denom) mach_timebase_info(&base);
+    return mach_absolute_time() * base.numer / base.denom / 1000000;
+}
+//= i64 CreateEventA(ptr, i32, i32, ptr)
+int64_t x_CreateEventA(void *security, int manual, int set, const char *name) {
+    int h = new_object(EVENT);
+    objects[h - FIRST].manual = manual, objects[h - FIRST].signalled = set;
+    return h;
+}
+//= i32 SetEvent(i64)
+int x_SetEvent(int64_t h) {
+    struct object *o = object(h, EVENT);
+    if (!o) return 0;
+    o->signalled = true;
+    bl_changed_signal();
+    return 1;
+}
+//= i32 ResetEvent(i64)
+int x_ResetEvent(int64_t h) {
+    struct object *o = object(h, EVENT);
+    if (o) o->signalled = false;
+    return o != NULL;
+}
+//= i32 WaitForSingleObject(i64, i32)
+int x_WaitForSingleObject(int64_t h, uint32_t timeout) {
+    struct object *o = object(h, 0);
+    if (!o) {
+        bl_error(6);
+        return -1;
+    }
+    uint64_t end = milliseconds() + timeout;
+    while (!o->signalled) {
+        uint64_t now = milliseconds();
+        if (timeout != 0xffffffff && now >= end) return 258;
+        bl_changed_wait(timeout == 0xffffffff || end - now > 10 ? 10 : end - now);
+    }
+    if (!o->manual) o->signalled = false;
+    return 0;
+}
+//= void Sleep(i32)
+void x_Sleep(uint32_t ms) {
+    bl_leave();
+    if (ms) usleep(ms * 1000ull);
+    else sched_yield();
+    bl_enter();
+}
+
+// ---- Time -------------------------------------------------------------------
+
+//= i32 GetTickCount()
+int x_GetTickCount(void) { return (uint32_t)milliseconds(); }
+//= i32 QueryPerformanceCounter(ptr)
+int x_QueryPerformanceCounter(uint64_t *to) {
+    static mach_timebase_info_data_t base;
+    if (!base.denom) mach_timebase_info(&base);
+    uint64_t v = mach_absolute_time() * base.numer / base.denom / 100;
+    memcpy(to, &v, 8);
+    return 1;
+}
+//= i32 QueryPerformanceFrequency(ptr)
+int x_QueryPerformanceFrequency(uint64_t *to) {
+    uint64_t v = 10000000;
+    memcpy(to, &v, 8);
+    return 1;
+}
+//= void GetSystemTimeAsFileTime(ptr)
+void x_GetSystemTimeAsFileTime(uint64_t *to) {
+    struct timeval t;
+    gettimeofday(&t, NULL);
+    uint64_t v = filetime(t.tv_sec, t.tv_usec * 1000);
+    memcpy(to, &v, 8);
+}
+struct system_time { uint16_t year, month, weekday, day, hour, minute, second, ms; };
+static void split_time(struct system_time *to, bool local) {
+    struct timeval t;
+    gettimeofday(&t, NULL);
+    struct tm m;
+    if (local) localtime_r(&t.tv_sec, &m);
+    else gmtime_r(&t.tv_sec, &m);
+    *to = (struct system_time){m.tm_year + 1900, m.tm_mon + 1, m.tm_wday, m.tm_mday, m.tm_hour, m.tm_min, m.tm_sec, t.tv_usec / 1000};
+}
+//= void GetLocalTime(ptr)
+void x_GetLocalTime(struct system_time *to) { split_time(to, true); }
+//= void GetSystemTime(ptr)
+void x_GetSystemTime(struct system_time *to) { split_time(to, false); }
+//= i32 GetTimeZoneInformation(ptr)
+int x_GetTimeZoneInformation(uint8_t *to) {
+    time_t now = time(NULL);
+    struct tm m;
+    localtime_r(&now, &m);
+    memset(to, 0, 172);
+    int32_t bias = -m.tm_gmtoff / 60;
+    memcpy(to, &bias, 4);
+    return 0;
+}
+static int give_text(const char *s, char *to, int room) {
+    int n = strlen(s) + 1;
+    if (!room) return n;
+    if (room < n) {
+        bl_error(122);
+        return 0;
+    }
+    memcpy(to, s, n);
+    return n;
+}
+//= i32 GetTimeFormatA(i32, i32, ptr, ptr, ptr, i32)
+int x_GetTimeFormatA(uint32_t locale, uint32_t flags, const struct system_time *t, const char *format, char *to, int room) {
+    struct system_time now;
+    if (!t) split_time(&now, true), t = &now;
+    char s[32];
+    snprintf(s, sizeof s, "%02u:%02u:%02u", t->hour, t->minute, t->second);
+    return give_text(s, to, room);
+}
+//= i32 GetDateFormatA(i32, i32, ptr, ptr, ptr, i32)
+int x_GetDateFormatA(uint32_t locale, uint32_t flags, const struct system_time *t, const char *format, char *to, int room) {
+    struct system_time now;
+    if (!t) split_time(&now, true), t = &now;
+    char s[32];
+    snprintf(s, sizeof s, "%u/%u/%04u", t->month, t->day, t->year);
+    return give_text(s, to, room);
+}
+
+// ---- Text -------------------------------------------------------------------
+//
+// The code page is Latin-1 as far as it goes: one byte, one unit.
+
+//= i32 GetACP()
+int x_GetACP(void) { return 1252; }
+//= i32 GetOEMCP()
+int x_GetOEMCP(void) { return 437; }
+//= i32 GetCPInfo(i32, ptr)
+int x_GetCPInfo(uint32_t page, uint8_t *to) {
+    memset(to, 0, 20);
+    to[0] = page == 65001 ? 4 : 1, to[4] = '?';
+    return 1;
+}
+//= i32 IsDBCSLeadByte(i8)
+int x_IsDBCSLeadByte(uint8_t c) { return 0; }
+
+//= i32 MultiByteToWideChar(i32, i32, ptr, i32, ptr, i32)
+int x_MultiByteToWideChar(uint32_t page, uint32_t flags, const char *from, int count, utf16 *to, int room) {
+    size_t n = count < 0 ? strlen(from) + 1 : count;
+    size_t need = n;
+    if (page == 65001) need = bl_to_utf16(from, n, to, room);
+    else if (room)
+        for (size_t i = 0; i < n && i < (size_t)room; i++) to[i] = (uint8_t)from[i];
+    if (room && need > (size_t)room) {
+        bl_error(122);
+        return 0;
+    }
+    return need;
+}
+//= i32 WideCharToMultiByte(i32, i32, ptr, i32, ptr, i32, ptr, ptr)
+int x_WideCharToMultiByte(uint32_t page, uint32_t flags, const utf16 *from, int count, char *to, int room, const char *missing, int *used) {
+    size_t n = count < 0 ? bl_wcslen(from) + 1 : count;
+    size_t need = n;
+    if (used) *used = 0;
+    if (page == 65001) need = bl_to_utf8(from, n, to, room);
+    else if (room)
+        for (size_t i = 0; i < n && i < (size_t)room; i++) {
+            to[i] = from[i] < 256 ? from[i] : '?';
+            if (from[i] >= 256 && used) *used = 1;
+        }
+    if (room && need > (size_t)room) {
+        bl_error(122);
+        return 0;
+    }
+    return need;
+}
+static utf16 map(uint32_t flags, utf16 c) { return flags & 0x100 ? text_lower(c) : flags & 0x200 ? text_upper(c) : c; }
+//= i32 LCMapStringW(i32, i32, ptr, i32, ptr, i32)
+int x_LCMapStringW(uint32_t locale, uint32_t flags, const utf16 *from, int count, utf16 *to, int room) {
+    int n = count < 0 ? (int)bl_wcslen(from) + 1 : count;
+    if (flags & 0x400) ONCE("sort keys are not implemented\n");
+    if (!room) return n;
+    if (room < n) return 0;
+    for (int i = 0; i < n; i++) to[i] = map(flags, from[i]);
+    return n;
+}
+//= i32 LCMapStringA(i32, i32, ptr, i32, ptr, i32)
+int x_LCMapStringA(uint32_t locale, uint32_t flags, const char *from, int count, char *to, int room) {
+    int n = count < 0 ? (int)strlen(from) + 1 : count;
+    if (!room) return n;
+    if (room < n) return 0;
+    for (int i = 0; i < n; i++) to[i] = map(flags, (uint8_t)from[i]);
+    return n;
+}
+static int compare(const void *a, int na, const void *b, int nb, bool wide, bool fold) {
+    const utf16 *wa = a, *wb = b;
+    const uint8_t *ca = a, *cb = b;
+    if (na < 0) na = wide ? (int)bl_wcslen(a) : (int)strlen(a);
+    if (nb < 0) nb = wide ? (int)bl_wcslen(b) : (int)strlen(b);
+    for (int i = 0; i < na && i < nb; i++) {
+        utf16 x = wide ? wa[i] : ca[i], y = wide ? wb[i] : cb[i];
+        if (fold) x = text_lower(x), y = text_lower(y);
+        if (x != y) return x < y ? 1 : 3;
+    }
+    return na < nb ? 1 : na > nb ? 3 : 2;
+}
+//= i32 CompareStringA(i32, i32, ptr, i32, ptr, i32)
+int x_CompareStringA(uint32_t locale, uint32_t flags, const char *a, int na, const char *b, int nb) { return compare(a, na, b, nb, false, flags & 1); }
+//= i32 CompareStringW(i32, i32, ptr, i32, ptr, i32)
+int x_CompareStringW(uint32_t locale, uint32_t flags, const utf16 *a, int na, const utf16 *b, int nb) { return compare(a, na, b, nb, true, flags & 1); }
+static uint16_t type_of(uint32_t c) {
+    if (c > 255) return 0x300;
+    uint16_t t = 0x200;
+    if (isupper(c)) t |= 1 | 0x100;
+    if (islower(c)) t |= 2 | 0x100;
+    if (isdigit(c)) t |= 4 | 0x80;
+    if (isspace(c)) t |= 8;
+    if (ispunct(c)) t |= 0x10;
+    if (c < 32 || c == 127) t |= 0x20;
+    if (c == ' ' || c == '\t') t |= 0x40;
+    if (isxdigit(c)) t |= 0x80;
+    return t;
+}
+//= i32 GetStringTypeW(i32, ptr, i32, ptr)
+int x_GetStringTypeW(uint32_t what, const utf16 *s, int count, uint16_t *to) {
+    int n = count < 0 ? (int)bl_wcslen(s) + 1 : count;
+    for (int i = 0; i < n; i++) to[i] = what == 1 ? type_of(s[i]) : 0;
+    return 1;
+}
+//= i32 GetStringTypeA(i32, i32, ptr, i32, ptr)
+int x_GetStringTypeA(uint32_t locale, uint32_t what, const char *s, int count, uint16_t *to) {
+    int n = count < 0 ? (int)strlen(s) + 1 : count;
+    for (int i = 0; i < n; i++) to[i] = what == 1 ? type_of((uint8_t)s[i]) : 0;
+    return 1;
+}
+//= i32 GetLocaleInfoA(i32, i32, ptr, i32)
+int x_GetLocaleInfoA(uint32_t locale, uint32_t what, char *to, int room) {
+    what &= 0xffff;
+    const char *s = what == 0x1004 ? "1252" : what == 0xb ? "437" : what == 0xe ? "." : what == 0xf ? "," : what == 0x59 ? "en"
+        : what == 0x5a ? "US" : what == 2 || what == 0x1001 ? "English" : what == 1 ? "0409" : "";
+    return give_text(s, to, room);
+}

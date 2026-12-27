@@ -11,7 +11,7 @@
 //! the same if they are the same expression.
 
 use lift_core::*;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 pub type Id = usize;
@@ -59,6 +59,8 @@ pub struct Resolved {
 
 /// Slots that are tried before the first one of an unbounded table.
 const MAX_BEFORE: usize = 4;
+/// Most entries of a table whose index is masked.
+const MASKED: usize = 16;
 /// Largest index tried for a bounded table.
 const MAX_INDEX: u64 = 4096;
 /// Without a bounds check, stop after this many entries.
@@ -80,6 +82,9 @@ pub struct Path<'a> {
     assumed: HashMap<RegId, u64>,
     /// Bytes stored on the path, by address.
     bytes: HashMap<Id, Id>,
+    /// The latest wider value stored, its address and type. Compilers load
+    /// small constants by pushing and popping them.
+    word: Option<(Id, Ty, Id)>,
     /// The instruction being executed.
     from: CodeAddr,
     /// Conditions known to hold (true) or fail (false) on this path.
@@ -101,6 +106,7 @@ impl<'a> Path<'a> {
             regs: HashMap::new(),
             assumed: HashMap::new(),
             bytes: HashMap::new(),
+            word: None,
             from,
             conds: vec![],
             switch: 0..0,
@@ -128,6 +134,7 @@ impl<'a> Path<'a> {
     pub fn forget(&mut self) {
         self.regs.clear();
         self.bytes.clear();
+        self.word = None;
     }
 
     fn push(&mut self, n: Node) -> Id {
@@ -236,6 +243,9 @@ impl<'a> Path<'a> {
                 if let (Ty::I8, Some(&v)) = (ty, self.bytes.get(&a)) {
                     return v;
                 }
+                if let Some((_, _, v)) = self.word.filter(|w| (w.0, w.1) == (a, ty)) {
+                    return v;
+                }
                 // A load based on the address of a table may be a lookup. Any
                 // other is an opaque input, such as a spilled variable.
                 let in_table = |c| self.image.may_be_table(self.from, c);
@@ -300,11 +310,14 @@ impl<'a> Path<'a> {
                         // May overlap any of them.
                         _ => self.bytes.clear(),
                     }
+                    // Any other store may overlap it.
+                    self.word = (val.ty() != Ty::I8 && guard.is_none()).then(|| (a, val.ty(), v));
                 }
                 Stmt::Spend(_) => {}
                 Stmt::Intrinsic(..) => {
                     self.regs.clear();
                     self.bytes.clear();
+                    self.word = None;
                 }
             }
         }
@@ -380,7 +393,13 @@ impl<'a> Path<'a> {
         let (loads, feasible, bounded) = loop {
             let loads: Vec<Id> = cone.iter().copied().filter(|&i| matches!(self.nodes[i], Node::Load(..))).collect();
 
-            let window = MAX_INDEX.min(leaf_ty.mask().saturating_add(1));
+            // What is tried may itself be masked, `n & 3`: then these are
+            // all the values it has, and nothing else bounds it.
+            let masked = match self.nodes[leaf] {
+                Node::Bin(BinOp::And, _, _, c) => self.constant(c).filter(|&c| c < MAX_INDEX && c & (c + 1) == 0),
+                _ => None,
+            };
+            let window = masked.map_or(MAX_INDEX.min(leaf_ty.mask().saturating_add(1)), |m| m + 1);
             let mut values: Vec<Option<u64>> = vec![None; self.nodes.len()];
             let mut feasible = Vec::new();
             let mut bounded = true;
@@ -425,7 +444,7 @@ impl<'a> Path<'a> {
                 if loads.is_empty() && (t.is_none() || x == window - 1) {
                     return None;
                 }
-                bounded = x < window - 1;
+                bounded = masked.is_some() || x < window - 1;
                 feasible.push((t, reads));
             }
             // So is one whose cases only just begin among the values tried. A
@@ -457,6 +476,18 @@ impl<'a> Path<'a> {
         let mut out = Resolved { targets: vec![], elsewhere: vec![], table: vec![], constant: false, bounded };
         let bytewise = loads.len() > 1 && loads.iter().all(|&l| matches!(self.nodes[l], Node::Load(_, Ty::I8)));
         let mut columns = Columns::default();
+        // An index that is masked, `n & 3`, wraps around: every value passes,
+        // but they only ever read the same few entries.
+        let (mut feasible, mut bounded) = (feasible, bounded);
+        if !bounded && loads.len() == 1 && feasible.len() >= 4 * MASKED {
+            let mut seen = HashSet::new();
+            let fresh = |r: &Vec<Range<u64>>, seen: &mut HashSet<u64>| r.first().is_some_and(|r| seen.insert(r.start));
+            let distinct: Vec<usize> = (0..feasible.len()).filter(|&i| fresh(&feasible[i].1, &mut seen)).collect();
+            if distinct.len() > 1 && distinct.len() <= MASKED {
+                feasible = distinct.iter().map(|&i| feasible[i].clone()).collect();
+                bounded = true;
+            }
+        }
         // A switch whose first case is not zero may read just before its table.
         let mut before = 0;
         for (t, reads) in feasible {
@@ -488,6 +519,9 @@ impl<'a> Path<'a> {
                         out.targets.push(t);
                     }
                 }
+                // Compilers' copy loops never use entry zero, and put their
+                // table so that it lies on the code before.
+                None if bounded && out.targets.is_empty() && out.elsewhere.is_empty() && before == 0 => before += 1,
                 // A bounds check that admits garbage was misunderstood.
                 None if bounded => return None,
                 None if out.targets.is_empty() && out.elsewhere.is_empty() && before < MAX_BEFORE => before += 1,

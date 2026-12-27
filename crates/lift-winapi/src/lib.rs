@@ -30,6 +30,13 @@ use std::fmt::Write as _;
 
 pub struct System {
     pub name: &'static str,
+    /// The same system for 32-bit programs, whose pointers are not the
+    /// process's: what is declared there has been written for them.
+    pub narrow: Option<&'static System>,
+    pub wide: bool,
+    /// Families that others are written on: compiled, but the program cannot
+    /// call them.
+    support: &'static [Family],
     core: &'static str,
     /// What the families in Objective-C share: its name and text.
     header: (&'static str, &'static str),
@@ -159,7 +166,8 @@ impl Family {
             if let Kind::Call { host, .. } = &mut a.kind {
                 if host.is_empty() {
                     // C has names of its own, which these must not be.
-                    *host = if c { format!("w_{}", a.name) } else { a.name.clone() };
+                    let prefix = if self.name.starts_with("win32-") { "x_" } else { "w_" };
+                    *host = if c { format!("{prefix}{}", a.name) } else { a.name.clone() };
                 }
             }
         }
@@ -206,11 +214,11 @@ impl Lookup {
 
 /// Whether a DLL comes with Windows or a compiler, and not with the program.
 pub fn is_system(dll: &str) -> bool {
-    const DLLS: [&str; 36] = [
+    const DLLS: [&str; 40] = [
         "kernel32", "kernelbase", "ntdll", "user32", "advapi32", "shell32", "ole32", "winmm", "bcrypt", "bcryptprimitives",
         "ucrtbase", "ucrtbased", "msvcrt", "vcruntime140", "vcruntime140d", "vcruntime140_1", "cryptbase", "ws2_32",
         "wsock32", "version", "shlwapi", "synchronization", "gdi32", "gdiplus", "comctl32", "comdlg32", "dwmapi", "uxtheme", "opengl32", "glu32",
-        "oleaut32", "setupapi", "wtsapi32", "iphlpapi", "getuname", "powrprof",
+        "oleaut32", "setupapi", "wtsapi32", "iphlpapi", "getuname", "powrprof", "d3d9", "d3d8", "dinput8", "dsound",
     ];
     let dll = dll.to_ascii_lowercase();
     let dll = dll.strip_suffix(".dll").unwrap_or(&dll);
@@ -307,6 +315,15 @@ fn slot(i: &Lifted) -> Option<(usize, u64)> {
         }
     }
     None
+}
+
+/// Send what a support file allocates to the guest's window.
+fn redirect(ir: &str) -> String {
+    let mut out = ir.to_string();
+    for name in ["malloc", "calloc", "realloc", "free", "strdup", "mmap", "munmap"] {
+        out = out.replace(&format!("@{name}("), &format!("@bl32.{name}("));
+    }
+    out
 }
 
 /// Names of rewritten calls; the IR wants them to live as long as the program.
@@ -413,8 +430,8 @@ impl Port {
                 }
             }
         }
-        // OpenGL draws into the windows, so their code comes with it.
-        if families.iter().any(|f| f.group == "opengl") && !families.iter().any(|f| f.group == "windows") {
+        // OpenGL and Direct3D draw into the windows, so their code comes with them.
+        if families.iter().any(|f| f.group == "opengl" || f.group == "d3d9") && !families.iter().any(|f| f.group == "windows") {
             families.extend(system.families.iter().filter(|f| f.name == "win-windows" || f.name == "win-drawing"));
         }
         Port { system, families, cpu, identity, libraries }
@@ -429,16 +446,39 @@ impl Port {
 
     /// The flags that link the program.
     pub fn links(&self) -> String {
-        let all = self.parts().map(|f| f.links);
+        let all = self.parts().chain(self.system.support).map(|f| f.links);
         std::iter::once(self.system.links).chain(all).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
     }
 
     /// Modules to put beside the lifted code: file name and text.
     pub fn support(&self) -> Vec<(String, String)> {
-        let core = std::iter::once(("core", "ll", self.system.core));
-        core.chain(self.parts().map(|f| (f.name.trim_start_matches("win-"), if f.is_c() { "m" } else { "ll" }, f.source)))
-            .map(|(name, kind, text)| (format!("windows_{}.{kind}", name.replace('-', "_")), self.fill(text)))
-            .chain([(self.system.header.0.to_string(), self.system.header.1.replace("\r\n", "\n"))])
+        let core = if self.system.wide {
+            vec![("core", "ll", self.system.core.to_string())]
+        } else {
+            // Text and paths are the same for both.
+            let shared = self.system.core.find("; ---- Text").map_or("", |at| &self.system.core[at..]);
+            vec![("core", "m", macos::CORE32.to_string()), ("shared", "ll", format!("{}{shared}", macos::SHARED32))]
+        };
+        let kind = |f: &Family| if f.is_c() { "m" } else { "ll" };
+        let parts = self.parts().chain(self.system.support).map(|f| {
+            let mut text = f.source.to_string();
+            // What the program may be given has to be where it can reach.
+            if !self.system.wide && !f.name.starts_with("win32-") {
+                text = if f.is_c() { format!("#define BL32 1\n{text}") } else { redirect(&text) };
+            }
+            (f.name.trim_start_matches("win-"), kind(f), text)
+        });
+        core.into_iter()
+            .map(|(name, kind, text)| {
+                (name, kind, if name == "shared" { redirect(&text) } else { text })
+            })
+            .chain(parts)
+            .map(|(name, kind, text)| (format!("windows_{}.{kind}", name.replace('-', "_")), self.fill(&text)))
+            .chain([
+                (self.system.header.0.to_string(), self.system.header.1.replace("\r\n", "\n")),
+                ("guest.h".to_string(), macos::GUEST_H.replace("\r\n", "\n")),
+                ("d3d9_core.h".to_string(), format!("#pragma once\n{}", macos::D3D9_CORE.replace("\r\n", "\n"))),
+            ])
             .collect()
     }
 
@@ -453,7 +493,8 @@ impl Port {
     /// Fit the emitted modules, the first of which has the entry point.
     pub fn adapt(&self, image: &Image, modules: &mut [String]) {
         let apis: Vec<Api> = self.families.iter().flat_map(|f| f.apis()).collect();
-        modules[0] += &tables(image, &self.libraries, apis.clone(), &self.identity);
+        modules[0] += &tables(image, &self.libraries, apis.clone(), &self.identity, self.system.wide);
+        let take = if self.system.wide { marshal::take_arguments } else { marshal::take_arguments32 };
         let apis: BTreeMap<String, Api> = apis.into_iter().map(|a| (a.symbol(), a)).collect();
         for m in &mut modules[1..] {
             let mut externs = BTreeMap::new();
@@ -461,7 +502,7 @@ impl Port {
             for line in m.split_inclusive('\n') {
                 let name = line.strip_prefix("declare void @").and_then(|l| l.strip_suffix("(ptr)\n"));
                 match name.and_then(|n| apis.get(n)) {
-                    Some(api) => out += &marshal::take_arguments(api, &mut externs),
+                    Some(api) => out += &take(api, &mut externs),
                     None => out += line,
                 }
             }
@@ -506,7 +547,7 @@ impl Port {
 
 /// What the core needs to know about the program: where its code was, what goes
 /// into the import table, and every function by name.
-fn tables(image: &Image, libraries: &[Library], apis: Vec<Api>, identity: &str) -> String {
+fn tables(image: &Image, libraries: &[Library], apis: Vec<Api>, identity: &str, wide: bool) -> String {
     let mut externs = BTreeMap::new();
     let mut out = String::from("\n; The functions that replace those of Windows.\n");
     let mut strings = String::new();
@@ -523,7 +564,7 @@ fn tables(image: &Image, libraries: &[Library], apis: Vec<Api>, identity: &str) 
         if let Kind::Data { symbol } = &a.kind {
             data.insert(symbol.clone());
         } else if !index.contains_key(&a.name) {
-            out += &marshal::take_arguments(a, &mut externs);
+            out += &if wide { marshal::take_arguments(a, &mut externs) } else { marshal::take_arguments32(a, &mut externs) };
             index.insert(a.name.clone(), row(Some(a.symbol()), &a.name));
         }
     }
@@ -567,7 +608,9 @@ fn tables(image: &Image, libraries: &[Library], apis: Vec<Api>, identity: &str) 
     let base = image.segments.first().map_or(0, |s| s.addr);
     let end = image.segments.iter().map(|s| s.range().end).max().unwrap_or(base);
     let headers = image.segments.first().and_then(|s| Pe::parse(&s.bytes));
-    let tls = headers.and_then(|pe| pe.directory(pe::directory::TLS)).map_or(0, |d| base + d.0 as u64);
+    // Where the process has the image: for 32 bits, inside the guest's window.
+    let window = if wide { 0 } else { macos::WINDOW };
+    let tls = headers.and_then(|pe| pe.directory(pe::directory::TLS)).map_or(0, |d| window + base + d.0 as u64);
     let _ = write!(
         out,
         "{strings}
@@ -578,7 +621,7 @@ fn tables(image: &Image, libraries: &[Library], apis: Vec<Api>, identity: &str) 
 @bl.code = constant [{} x [2 x i64]] [{}]
 @bl.code_count = constant i64 {}
 ; Address and size of the image, and its TLS directory.
-@bl.image = constant {{ i64, i64, i64 }} {{ i64 {base}, i64 {}, i64 {tls} }}
+@bl.image = constant {{ i64, i64, i64 }} {{ i64 {}, i64 {}, i64 {tls} }}
 ",
         rows.len(),
         rows.join(",\n"),
@@ -589,8 +632,12 @@ fn tables(image: &Image, libraries: &[Library], apis: Vec<Api>, identity: &str) 
         code.len(),
         code.join(", "),
         code.len(),
+        window + base,
         end - base,
     );
+    if !wide {
+        return out;
+    }
     out + &library_tables(libraries) + &identity::ir(identity, base, end - base)
 }
 
@@ -662,7 +709,7 @@ mod tests {
     /// Each name belongs to one family, and what the files refer to exists.
     #[test]
     fn families_are_consistent() {
-        for s in SYSTEMS {
+        for s in SYSTEMS.iter().copied().flat_map(|s| [Some(s), s.narrow]).flatten() {
             let mut seen = BTreeSet::new();
             let all: String = s.families.iter().map(|f| f.source).chain([s.core]).collect();
             for a in s.families.iter().flat_map(|f| f.apis()) {

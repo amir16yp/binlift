@@ -152,7 +152,14 @@ fn run_lift(file: &Path, dir: &Path, name: &Path, args: &LiftArgs) -> Result<()>
     }
     if let Some(system) = system {
         let transforms = select_transforms(&args.undo)?;
+        // 32-bit programs have their own set of what is replaced.
+        let system = match system.narrow {
+            Some(narrow) if l.image.isa == lift_core::Isa::X86 => narrow,
+            _ => system,
+        };
+        if system.wide {
         l.lift_libraries(file, system, &options, &transforms)?;
+        }
         l.port(system, lift_winapi::select(system, &args.api).map_err(|e| anyhow!(e))?, args.identity.as_deref());
     }
     let named = database.as_ref().map(|d| d.apply(&mut l));

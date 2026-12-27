@@ -41,8 +41,12 @@ static const uint8_t *directory(uint32_t *size) {
     const uint8_t *image = (const uint8_t *)bl_image[0];
     uint32_t header, rva;
     memcpy(&header, image + 60, 4);
-    memcpy(&rva, image + header + 24 + 112 + 16, 4);
-    memcpy(size, image + header + 24 + 112 + 20, 4);
+    // The optional header of a 32-bit file is shorter.
+    uint16_t magic;
+    memcpy(&magic, image + header + 24, 2);
+    uint32_t directories = magic == 0x20b ? 112 : 96;
+    memcpy(&rva, image + header + 24 + directories + 16, 4);
+    memcpy(size, image + header + 24 + directories + 20, 4);
     return rva ? image + rva : NULL;
 }
 

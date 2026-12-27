@@ -25,6 +25,7 @@ pub fn fill(text: &str) -> String {
     set("mode", offset(MODE));
     set("mxcsr", offset(MXCSR));
     set("gs_base", offset(segment_base(5)));
+    set("fs_base", offset(segment_base(4)));
     set("xmm0", offset(ymm(0, 0)));
     set("xmm6", offset(ymm(6, 0)));
     set("budget", LAYOUT.budget_offset);
@@ -172,6 +173,110 @@ pub fn take_arguments(api: &Api, externs: &mut BTreeMap<String, String>) -> Stri
     let _ = writeln!(
         o,
         "  %ret.p = inttoptr i64 %sp to ptr\n  %ret = load i64, ptr %ret.p\n  %pc.p = getelementptr i8, ptr %cpu, i64 {}\n  store i64 %ret, ptr %pc.p\n  %sp.n = add i64 %sp, 8\n  store i64 %sp.n, ptr %sp.p\n  ret void\n}}",
+        offset(PC)
+    );
+    o
+}
+
+/// The same for 32-bit code: everything is on the stack, in slots of 4 bytes,
+/// and the function removes its arguments unless there may be any number.
+/// Pointers are guest addresses, which `bl32.host` turns into the process's own.
+pub fn take_arguments32(api: &Api, externs: &mut BTreeMap<String, String>) -> String {
+    let mut o = String::new();
+    let _ = writeln!(o, "define internal void @{}(ptr %cpu) {{", api.symbol());
+    let _ = writeln!(o, "  %sp.p = getelementptr i8, ptr %cpu, i64 {}", offset(gpr(4)));
+    let _ = writeln!(o, "  %sp = load i32, ptr %sp.p");
+    let mut declare = |ret: &str, name: &str, params: &str| {
+        externs.insert(name.into(), format!("declare {ret} @{name}({params})\n"));
+    };
+    declare("ptr", "bl32.host", "i32");
+    let Kind::Call { ret, params, host, blocks } = &api.kind else {
+        unreachable!("{}: 32-bit functions are all calls", api.name)
+    };
+    let (mut slot, mut args, mut owned, mut variadic) = (0u32, Vec::new(), Vec::new(), false);
+    for (n, t) in params.iter().enumerate() {
+        if t == "cpu" {
+            args.push("ptr %cpu".to_string());
+            continue;
+        }
+        let _ = writeln!(o, "  %a{n}.a = add i32 %sp, {}\n  %a{n}.p = call ptr @bl32.host(i32 %a{n}.a)", 4 + 4 * slot);
+        if t == "va" {
+            variadic = true;
+            args.push(format!("ptr %a{n}.p"));
+            continue;
+        }
+        let kind = host_type(t);
+        match kind {
+            "ptr" => {
+                let raw = if converter(t).is_some() { ".raw" } else { "" };
+                let _ = writeln!(o, "  %a{n}.g = load i32, ptr %a{n}.p, align 4\n  %a{n}{raw} = call ptr @bl32.host(i32 %a{n}.g)");
+                if let Some(f) = converter(t) {
+                    let _ = writeln!(o, "  %a{n} = call ptr @{f}(ptr %a{n}.raw)");
+                    declare("ptr", f, "ptr");
+                    if t != "file" {
+                        owned.push(n);
+                    }
+                }
+            }
+            // Handles and sizes are a slot, and -1 stays -1.
+            "i64" => {
+                let _ = writeln!(o, "  %a{n}.g = load i32, ptr %a{n}.p, align 4\n  %a{n} = sext i32 %a{n}.g to i64");
+            }
+            _ => {
+                let _ = writeln!(o, "  %a{n} = load {kind}, ptr %a{n}.p, align 4");
+            }
+        }
+        let widen = match t.as_str() {
+            "s8" | "s16" => "signext ",
+            "i8" | "i16" => "zeroext ",
+            _ => "",
+        };
+        args.push(format!("{kind} {widen}%a{n}"));
+        slot += if kind == "double" { 2 } else { 1 };
+    }
+    if *blocks {
+        o += "  call void @bl.leave()\n";
+    }
+    let kind = host_type(ret);
+    assert!(!matches!(kind, "float" | "double"), "{}: returns on the FPU stack", api.name);
+    let assign = if kind == "void" { "" } else { "%r = " };
+    let _ = writeln!(o, "  {assign}call {kind} @{host}({})", args.join(", "));
+    let types: Vec<&str> = params.iter().map(|p| host_type(p)).collect();
+    declare(kind, host, &types.join(", "));
+    if *blocks {
+        o += "  call void @bl.enter()\n";
+        declare("void", "bl.leave", "");
+        declare("void", "bl.enter", "");
+    }
+    if ret == "ok" {
+        o += "  %ok = call i32 @bl.result(i32 %r)\n";
+        declare("i32", "bl.result", "i32");
+    }
+    for n in owned {
+        let _ = writeln!(o, "  call void @bl.free(ptr %a{n})");
+        declare("void", "bl.free", "ptr");
+    }
+    let value = if ret == "ok" { "%ok" } else { "%r" };
+    let result = match kind {
+        "void" => None,
+        "ptr" => {
+            declare("i32", "bl32.guest", "ptr");
+            let _ = writeln!(o, "  %g = call i32 @bl32.guest(ptr {value})\n  %w = zext i32 %g to i64");
+            Some("%w")
+        }
+        "i64" => Some(value),
+        t => {
+            let _ = writeln!(o, "  %w = zext {t} {value} to i64");
+            Some("%w")
+        }
+    };
+    if let Some(v) = result {
+        let _ = writeln!(o, "  %x.p = getelementptr i8, ptr %cpu, i64 {}\n  store i64 {v}, ptr %x.p", offset(gpr(0)));
+    }
+    let pop = 4 + if variadic { 0 } else { 4 * slot };
+    let _ = writeln!(
+        o,
+        "  %ret.p = call ptr @bl32.host(i32 %sp)\n  %ret = load i32, ptr %ret.p, align 4\n  %ret.w = zext i32 %ret to i64\n  %pc.p = getelementptr i8, ptr %cpu, i64 {}\n  store i64 %ret.w, ptr %pc.p\n  %sp.n = add i32 %sp, {pop}\n  store i32 %sp.n, ptr %sp.p\n  ret void\n}}",
         offset(PC)
     );
     o

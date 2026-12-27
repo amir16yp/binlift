@@ -138,7 +138,11 @@ pub fn write(l: &Lifted, dir: &Path, runtime: Option<&Path>) -> Result<Manifest>
     }
     if let Some(port) = &l.port {
         for m in &mut modules[1..] {
-            *m = rebuild::with_memory(m);
+            *m = if port.system.wide {
+                rebuild::with_memory(m)
+            } else {
+                rebuild::with_window(m, lift_winapi::macos::WINDOW)
+            };
         }
         port.adapt(&l.image, &mut modules);
         for (file, text) in port.support() {

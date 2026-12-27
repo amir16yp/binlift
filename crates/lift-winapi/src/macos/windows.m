@@ -297,9 +297,50 @@ typedef int64_t (*host_proc)(uint64_t, uint32_t, uint64_t, int64_t);
 static host_proc host_procs[64];
 static int host_count;
 #define HOST 0xfeed0000u
+#ifdef BL32
+// A 32-bit procedure gets the structure of a message in its own layout, in
+// memory that it can reach, and what it changes there is taken back.
+static uint64_t call_narrow(uint64_t proc, uint64_t h, uint32_t m, uint64_t a, uint64_t b) {
+    if (b < 0x10000 || b >> 32 != GUEST_BASE >> 32) {
+        bool ours = b >= 0x10000 && (m == 1 || m == 0x81 || m == 0x24 || m == 0x46 || m == 0x47 || m == 0x83 || m == 0x214 || m == 0x216);
+        if (!ours) return call(proc, h, m, a, b);
+    }
+    if (m != 1 && m != 0x81 && m != 0x24 && m != 0x46 && m != 0x47 && m != 0x83 && m != 0x214 && m != 0x216) return call(proc, h, m, a, b);
+    uint32_t *g = guest_calloc(1, 64);
+    uint64_t *wide = (uint64_t *)b;
+    size_t same = m == 0x24 ? 40 : m == 0x214 || m == 0x216 ? 16 : m == 0x83 ? (a ? 48 : 16) : 0;
+    if (same) {
+        memcpy(g, wide, same);
+    } else if (m == 0x46 || m == 0x47) {
+        const int *rest = (const int *)(wide + 2);
+        g[0] = wide[0], g[1] = wide[1];
+        memcpy(g + 2, rest, 20);
+    } else {
+        // parameter, instance, menu, parent; then five numbers; two names, style
+        for (int i = 0; i < 4; i++) g[i] = wide[i];
+        memcpy(g + 4, wide + 4, 20);
+        const uint8_t *tail = (const uint8_t *)wide + 56;
+        uint64_t name, class;
+        memcpy(&name, tail, 8), memcpy(&class, tail + 8, 8);
+        g[9] = bl_guest((void *)name), g[10] = bl_guest((void *)class);
+        memcpy(g + 11, tail + 16, 4);
+    }
+    uint64_t r = call(proc, h, m, a, bl_guest(g));
+    if (same) memcpy(wide, g, same);
+    else if (m == 0x46) {
+        wide[0] = g[0], wide[1] = (int32_t)g[1];
+        memcpy(wide + 2, g + 2, 20);
+    }
+    guest_free(g);
+    return r;
+}
+#define call_procedure call_narrow
+#else
+#define call_procedure call
+#endif
 static uint64_t invoke(uint64_t proc, uint64_t h, uint32_t m, uint64_t a, uint64_t b) {
     if (proc - HOST < (uint64_t)host_count) return host_procs[proc - HOST](h, m, a, (int64_t)b);
-    return call(proc, h, m, a, b);
+    return call_procedure(proc, h, m, a, b);
 }
 static struct window *top_of(struct window *w) {
     while (w && w->parent && w->style & 0x40000000) w = get(w->parent);
@@ -779,7 +820,10 @@ static CGColorRef backdrop(struct window *w) {
 }
 static void place_controls(struct window *);
 // For looking at a program from a script: what it drew, and the views on it.
+// Set once something else writes the snapshot, as Direct3D does.
+int bl_snapshot_taken;
 static void snapshot(const char *file) {
+    if (bl_snapshot_taken) return;
     struct window *w = windows;
     while (w && !(w->view && w->bitmap && w->visible)) w = w->next;
     if (!w) return;

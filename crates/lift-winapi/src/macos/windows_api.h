@@ -100,3 +100,16 @@ CTFontRef make_font(const utf16 *face, int height, int weight, bool italic);
 // The scale of the main screen: the pixels per point.
 double screen_scale(void);
 #endif
+
+// For 32-bit programs, what is allocated here may be given to the program, so
+// it has to be where the program can reach.
+#ifdef BL32
+#include <sys/mman.h>
+#include <unistd.h>
+#include "guest.h"
+#define malloc(n) guest_malloc(n)
+#define calloc(n, m) guest_calloc(n, m)
+#define realloc(p, n) guest_realloc(p, n)
+#define free(p) guest_free(p)
+#define strdup(s) guest_strdup(s)
+#endif
