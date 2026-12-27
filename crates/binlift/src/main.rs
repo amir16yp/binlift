@@ -3,7 +3,7 @@ use binlift::build::{build, build_web};
 use binlift::{disc, interpret, lift, lift_with, output, rebuild, registry, select_transforms, symbols};
 use clap::{Args, Parser, Subcommand};
 use lift_analysis::transform::Context;
-use lift_analysis::{identify, Options, TRANSFORMS};
+use lift_analysis::{identify, Options, Transform, TRANSFORMS};
 use std::path::{Path, PathBuf};
 
 /// Lift executables to recompilable LLVM IR.
@@ -81,6 +81,19 @@ struct LiftArgs {
     /// Runtime library to use instead of the bundled one
     #[arg(long)]
     runtime: Option<PathBuf>,
+    /// System that a Windows program is rebuilt for: `windows` keeps its calls,
+    /// `macos` turns them into calls of macOS [default: this system]
+    #[arg(long, value_name = "SYSTEM", value_parser = ["windows", "macos"], default_value = if cfg!(target_os = "macos") { "macos" } else { "windows" }, hide_default_value = true)]
+    to: String,
+    /// Windows functions to turn into calls of that system: `all` or a
+    /// comma-separated list of families (see `detect`). The program ends when it
+    /// calls any other
+    #[arg(long, value_name = "FAMILIES", default_value = "all")]
+    api: String,
+    /// With --to macos: the system that programs find when they check which one
+    /// runs them: `libernt`, `windows`, or any product name [default: libernt]
+    #[arg(long, value_name = "NAME")]
+    identity: Option<String>,
     /// Names of functions and variables: a directory of databases, or one of
     /// them [default: `symbols` here or beside binlift]
     #[arg(long, value_name = "PATH")]
@@ -120,8 +133,13 @@ fn add_firmware(path: &Path, bytes: &mut Vec<u8>) {
 
 /// `name` is what the program to build is called, unless the file names itself.
 fn run_lift(file: &Path, dir: &Path, name: &Path, args: &LiftArgs) -> Result<()> {
-    let bytes = read(file)?;
-    let image = registry::load(&bytes)?;
+    let mut bytes = read(file)?;
+    let mut image = registry::load(&bytes)?;
+    let system = lift_winapi::system(&args.to).filter(|_| image.format == "PE");
+    if let Some(system) = system {
+        bytes = binlift::rebase(bytes, system)?;
+        image = registry::load(&bytes)?;
+    }
     let arch = registry::architecture(image.isa);
     let database = symbols::find(&bytes, image.platform, args.symbols.as_deref())?;
     let mut entries: Vec<_> = arch.map_or(vec![], |arch| args.entries.iter().map(|&e| arch.code_pointer(e)).collect());
@@ -132,13 +150,16 @@ fn run_lift(file: &Path, dir: &Path, name: &Path, args: &LiftArgs) -> Result<()>
     if l.image.title.is_empty() {
         l.image.title = name.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     }
+    if let Some(system) = system {
+        l.port(system, lift_winapi::select(system, &args.api).map_err(|e| anyhow!(e))?, args.identity.as_deref());
+    }
     let named = database.as_ref().map(|d| d.apply(&mut l));
     let m = output::write(&l, dir, args.runtime.as_deref())?;
     if args.web {
         let name = m.runtime.as_deref().context("this program has no runtime, so it cannot be built for the web")?;
         binlift::build::install_web(dir, name, &output::program_name(&m.title))?;
     }
-    if l.image.format == "PE" {
+    if l.image.format == "PE" && l.port.is_none() {
         rebuild::install(dir, &l, &bytes, &output::program_name(&m.title), args.runtime.as_deref())?;
     }
 
@@ -172,6 +193,11 @@ fn run_lift(file: &Path, dir: &Path, name: &Path, args: &LiftArgs) -> Result<()>
     }
     for (name, sites) in &l.applied {
         println!("  {name}: {sites} sites");
+    }
+    if let Some(port) = &l.port {
+        let (report, missing) = port.report(&l.image);
+        let all = report.lines().count();
+        println!("  {} of {all} Windows functions mapped to {}; see imports.txt", all - missing, port.system.name);
     }
     println!("wrote {}", dir.display());
     let disc = args.disc.as_deref().or((l.image.format == "PlayStation disc").then_some(file));
@@ -220,6 +246,14 @@ fn run_detect(file: &Path) -> Result<()> {
         let sites =
             t.run(&mut l.program.clone(), &Context { arch: l.arch, image: &l.image, facts: &Default::default() });
         println!("  {:<14} {sites:>7}  {}", t.name(), t.describe());
+    }
+    for system in lift_winapi::SYSTEMS.iter().filter(|_| l.image.format == "PE" && l.image.isa.to_string().contains("64")) {
+        println!("Windows calls (sites that --to {} --api changes)", system.name);
+        for f in system.families {
+            let sites =
+                f.run(&mut l.program.clone(), &Context { arch: l.arch, image: &l.image, facts: &Default::default() });
+            println!("  {:<14} {sites:>7}  {}", f.name(), f.describe());
+        }
     }
     Ok(())
 }

@@ -26,7 +26,7 @@ runtime library and a build script. The script needs only clang 19 or newer.
 cargo build --release --workspace
 target\release\binlift.exe detect game.gba          # format, ISA, toolchain, transforms
 target\release\binlift.exe lift game.gba -o out\game
-out\game\build.cmd                                  # or build.sh on Unix
+out\game\build.cmd                                  # or build.sh on macOS and Linux
 out\game\game.exe                                   # opens a window
 ```
 
@@ -328,6 +328,53 @@ Not handled yet: DLLs, exceptions thrown through lifted
 code, the `LOCK` prefix (programs whose threads share data can misbehave), and
 packed or self-modifying code. Code that was not found is reported by address.
 
+### On macOS
+
+A 64-bit `.exe` can be rebuilt into a macOS program. There is no Windows layer
+to run it on: each call of a Windows function is rewritten in the lifted code
+into a call that does the same on macOS, by one LLVM transform per subject.
+`binlift detect app.exe` lists them, with the number of calls each changes.
+
+```bash
+binlift build app.exe -o app                   # on a Mac, --to macos is the default
+binlift lift app.exe -o out/app                # or keep the folder
+out/app/build.sh
+```
+
+| Option | |
+| --- | --- |
+| `--api LIST` | Which families to use, such as `win-files,win-crt`. All by default |
+| `--identity NAME` | What programs find when they check which system runs them: `libernt` (the default), `windows`, or any product name |
+
+The families are in `crates/lift-winapi/src/macos/`. Those for processes,
+memory, files, the console, threads, time, text, the C library and random
+numbers are LLVM IR. Windows, controls and dialogs, drawing, GDI+, OpenGL,
+resources, the registry, locales, the shell, system information, users, COM and
+devices are Objective-C, because the frameworks take structures by value. All
+are copied into the output's `code/`, where they can be read and changed, and
+`imports.txt` says what became of every import. A program that calls a function
+that has no replacement ends and names it.
+
+To support another function, add a line such as
+`;= ok DeleteFileW(wpath) = unlink` to a family (`//=` in Objective-C).
+
+The registry is kept in
+`~/Library/Application Support/binlift/registry.plist`, or in the file that
+`BINLIFT_REGISTRY` names. OpenGL is the system's own, which runs on Metal and
+ends at version 4.1.
+
+Standard buttons, text boxes and lists in windows and dialogs are those of
+macOS. Common controls such as list views and tree views only take up their
+space. Services, COM objects, permissions and devices are reported as missing.
+
+Not handled yet: Direct3D and Vulkan, sockets, 32-bit programs, DLLs that come
+with the program, C++ exceptions and `longjmp`, and translation of line endings
+in text files. Linux has no families yet.
+
+For scripts, `BINLIFT_HIDDEN=1` keeps windows off the screen,
+`BINLIFT_SNAPSHOT=file.png` saves a picture of one, and
+`BINLIFT_DIALOGS=text` prints message boxes.
+
 ## Experimental: finding pointers
 
 The first stage of widening a 32-bit Windows program to 64 bits. It is only a
@@ -413,6 +460,7 @@ Jump tables are always recovered, since finding code depends on it.
 | `ps1-machine`, `ps1-runtime` | The PlayStation hardware and BIOS, and the library that recompiled programs link to |
 | `lift-gpu` | Drawing in wgpu compute shaders: a tiled rasterizer for the 3D consoles, a line compositor for the 2D ones |
 | `lift-formats` | ELF and PE loaders; recognises Mach-O, NDS and WebAssembly |
+| `lift-winapi` | Turns the Windows calls of a lifted program into calls of macOS |
 | `pe-runtime` | The glue between lifted x86 code and Windows |
 | `lift-gba` | GBA ROM format, memory map, embedded data |
 | `lift-sm83`, `lift-gb` | The Game Boy's CPU with a small assembler, and its cartridge formats |

@@ -53,8 +53,12 @@ pub struct Resolved {
     pub table: Vec<Range<u64>>,
     /// The target does not depend on anything unknown.
     pub constant: bool,
+    /// The program checks the index, so these are all the targets.
+    pub bounded: bool,
 }
 
+/// Slots that are tried before the first one of an unbounded table.
+const MAX_BEFORE: usize = 4;
 /// Largest index tried for a bounded table.
 const MAX_INDEX: u64 = 4096;
 /// Without a bounds check, stop after this many entries.
@@ -72,6 +76,8 @@ pub struct Path<'a> {
     /// Finds equal nodes, except leaves, which are all different.
     ids: HashMap<Node, Id>,
     regs: HashMap<RegId, Id>,
+    /// What registers hold that the path does not set.
+    assumed: HashMap<RegId, u64>,
     /// Bytes stored on the path, by address.
     bytes: HashMap<Id, Id>,
     /// The instruction being executed.
@@ -93,12 +99,18 @@ impl<'a> Path<'a> {
             nodes: vec![],
             ids: HashMap::new(),
             regs: HashMap::new(),
+            assumed: HashMap::new(),
             bytes: HashMap::new(),
             from,
             conds: vec![],
             switch: 0..0,
             switched: None,
         }
+    }
+
+    /// Take registers that the path does not set to have these values.
+    pub fn assume(&mut self, values: HashMap<RegId, u64>) {
+        self.assumed = values;
     }
 
     /// Notice what is written to these addresses.
@@ -178,8 +190,11 @@ impl<'a> Path<'a> {
         if let Some(&id) = self.regs.get(&r) {
             return id;
         }
-        let ty = self.arch.registers()[r.0 as usize].ty;
-        let id = self.push(Node::Leaf(ty));
+        let node = match self.assumed.get(&r) {
+            Some(&v) => Node::Const(v),
+            None => Node::Leaf(self.arch.registers()[r.0 as usize].ty),
+        };
+        let id = self.push(node);
         self.regs.insert(r, id);
         id
     }
@@ -334,6 +349,7 @@ impl<'a> Path<'a> {
                 elsewhere: vec![],
                 table: vec![],
                 constant: true,
+                bounded: true,
             });
         }
 
@@ -355,46 +371,59 @@ impl<'a> Path<'a> {
             }
             _ => return None,
         };
-        let loads: Vec<Id> = cone.iter().copied().filter(|&i| matches!(self.nodes[i], Node::Load(..))).collect();
+        // Where the index is a number less a large one, no small value of the
+        // number passes the check. Then the values of what is checked are
+        // tried instead.
+        let (mut leaf, mut leaf_ty, mut checked) = (leaf, leaf_ty, checked);
+        let (loads, feasible, bounded) = loop {
+            let loads: Vec<Id> = cone.iter().copied().filter(|&i| matches!(self.nodes[i], Node::Load(..))).collect();
 
-        let window = MAX_INDEX.min(leaf_ty.mask().saturating_add(1));
-        let mut values: Vec<Option<u64>> = vec![None; self.nodes.len()];
-        let mut feasible = Vec::new();
-        let mut bounded = true;
-        for x in 0..window {
-            for n in 0..self.nodes.len() {
-                let value = || self.eval_node(self.nodes[n], |i| values[i], Image::read_table_from);
-                values[n] = if n == leaf { Some(x) } else { value() };
+            let window = MAX_INDEX.min(leaf_ty.mask().saturating_add(1));
+            let mut values: Vec<Option<u64>> = vec![None; self.nodes.len()];
+            let mut feasible = Vec::new();
+            let mut bounded = true;
+            for x in 0..window {
+                for n in 0..self.nodes.len() {
+                    let value = || self.eval_node(self.nodes[n], |i| values[i], Image::read_table_from);
+                    values[n] = if n == leaf { Some(x) } else { value() };
+                }
+                // A condition that is constant says nothing about the index. It can
+                // contradict the path: inside a loop, the way first found may take a
+                // branch that only a later pass takes.
+                let excluded = self
+                    .conds
+                    .iter()
+                    .any(|&(c, want)| self.constant(c).is_none() && values[c].is_some_and(|v| (v != 0) != want));
+                if excluded {
+                    continue;
+                }
+                let reads: Vec<Range<u64>> = loads
+                    .iter()
+                    .filter_map(|&l| match self.nodes[l] {
+                        Node::Load(a, ty) => {
+                            let a = self.image.resolve(i.at, values[a]?)?;
+                            Some(a..a + ty.bytes() as u64)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let t = values[target].zip(values[mode]).and_then(|(a, m)| self.locate(i.at, a, m as u8));
+                // Without a table this is either a checked computed branch, whose
+                // targets are all good, or an ordinary return or call.
+                if loads.is_empty() && (t.is_none() || x == window - 1) {
+                    return None;
+                }
+                bounded = x < window - 1;
+                feasible.push((t, reads));
             }
-            // A condition that is constant says nothing about the index. It can
-            // contradict the path: inside a loop, the way first found may take a
-            // branch that only a later pass takes.
-            let excluded = self
-                .conds
-                .iter()
-                .any(|&(c, want)| self.constant(c).is_none() && values[c].is_some_and(|v| (v != 0) != want));
-            if excluded {
-                continue;
+            if feasible.is_empty() && !checked {
+                if let Some((at, ty, below)) = self.checked_value(&[target, mode]) {
+                    (leaf, leaf_ty, cone, checked) = (at, ty, below, true);
+                    continue;
+                }
             }
-            let reads: Vec<Range<u64>> = loads
-                .iter()
-                .filter_map(|&l| match self.nodes[l] {
-                    Node::Load(a, ty) => {
-                        let a = self.image.resolve(i.at, values[a]?)?;
-                        Some(a..a + ty.bytes() as u64)
-                    }
-                    _ => None,
-                })
-                .collect();
-            let t = values[target].zip(values[mode]).and_then(|(a, m)| self.locate(i.at, a, m as u8));
-            // Without a table this is either a checked computed branch, whose
-            // targets are all good, or an ordinary return or call.
-            if loads.is_empty() && (t.is_none() || x == window - 1) {
-                return None;
-            }
-            bounded = x < window - 1;
-            feasible.push((t, reads));
-        }
+            break (loads, feasible, bounded);
+        };
 
         // Trying values of the unknown finds only some entries, or none, if
         // nothing bounds it and another table picks the entry.
@@ -404,9 +433,11 @@ impl<'a> Path<'a> {
             }
         }
 
-        let mut out = Resolved { targets: vec![], elsewhere: vec![], table: vec![], constant: false };
+        let mut out = Resolved { targets: vec![], elsewhere: vec![], table: vec![], constant: false, bounded };
         let bytewise = loads.len() > 1 && loads.iter().all(|&l| matches!(self.nodes[l], Node::Load(_, Ty::I8)));
         let mut columns = Columns::default();
+        // A switch whose first case is not zero may read just before its table.
+        let mut before = 0;
         for (t, reads) in feasible {
             if bytewise {
                 match columns.next(&reads) {
@@ -438,6 +469,7 @@ impl<'a> Path<'a> {
                 }
                 // A bounds check that admits garbage was misunderstood.
                 None if bounded => return None,
+                None if out.targets.is_empty() && out.elsewhere.is_empty() && before < MAX_BEFORE => before += 1,
                 None => break,
             }
         }
@@ -474,7 +506,7 @@ impl<'a> Path<'a> {
             }
         })?;
 
-        let mut out = Resolved { targets: vec![], elsewhere: vec![], table: vec![], constant: false };
+        let mut out = Resolved { targets: vec![], elsewhere: vec![], table: vec![], constant: false, bounded: false };
         let mut values: Vec<Option<u64>> = vec![None; self.nodes.len()];
         for index in 0..MAX_UNBOUNDED as u64 {
             for n in 0..self.nodes.len() {

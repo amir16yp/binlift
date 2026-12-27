@@ -1,0 +1,557 @@
+//! Turns the Windows calls of a lifted program into calls of another system.
+//!
+//! There is no Windows layer that programs link with. A call through the import
+//! table is rewritten, in the lifted code itself, into a call of the function
+//! that does the same elsewhere: `strlen` stays `strlen`, `DeleteFileW` becomes
+//! `unlink`. Where no single function does, the call goes to one written in LLVM
+//! IR, which is put into the output folder beside the lifted code and can be
+//! read and changed there.
+//!
+//! * A [`System`] is where calls go, such as [`macos`](macos::MACOS). It has a
+//!   core (starting the program, computed calls, threads) and families.
+//! * A [`Family`] is one file of LLVM IR about one subject, and a [`Transform`]
+//!   that can be chosen by name. Its functions are listed in the file itself, in
+//!   the comments described at [`Api`]. To support another function, add it
+//!   there; to add a family, add the file to its system's list.
+//!
+//! Pointers are not translated: the program shares the address space of the
+//! process, with its image at [`System::base`].
+
+pub mod identity;
+mod marshal;
+pub mod macos;
+
+use lift_analysis::transform::Context;
+use lift_analysis::Transform;
+use lift_core::*;
+use lift_formats::pe::{self, Import, Pe};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write as _;
+
+pub struct System {
+    pub name: &'static str,
+    core: &'static str,
+    /// What the families in Objective-C share: its name and text.
+    header: (&'static str, &'static str),
+    pub families: &'static [Family],
+    /// Where the program goes. Nothing else may ever be there.
+    pub base: u64,
+    /// Flags for linking any program.
+    links: &'static str,
+    /// What `${...}` stands for in the IR, for a host CPU as Rust names it.
+    substitutions: fn(&str) -> &'static [(&'static str, &'static str)],
+}
+
+pub static SYSTEMS: [&System; 1] = [&macos::MACOS];
+
+pub fn system(name: &str) -> Option<&'static System> {
+    SYSTEMS.iter().copied().find(|s| s.name == name)
+}
+
+/// Functions on one subject.
+pub struct Family {
+    pub name: &'static str,
+    what: &'static str,
+    source: &'static str,
+    /// Flags for linking programs that use it.
+    links: &'static str,
+    /// Large families are only for programs that import something of them.
+    /// Those of one group use each other. The others have no group.
+    group: &'static str,
+}
+
+/// How a function is replaced. The files declare them one a line:
+///
+/// ```text
+/// ;= i64 strlen(ptr)                          the same function
+/// ;= ok DeleteFileW(wpath) = unlink           another one
+/// ;= i32 GetACP|GetOEMCP() => 65001           a constant
+/// ;= data _fmode = crt.fmode                  a variable
+/// ;= i32 connect#4(i64, ptr, i32)             also known by ordinal
+/// ;= void Sleep(i32) = time.sleep blocks      other threads run meanwhile
+/// ```
+///
+/// Types are those of LLVM, and these:
+///
+/// | Type | Windows passes | The function gets |
+/// | --- | --- | --- |
+/// | `wstr` | UTF-16 | UTF-8, freed afterwards |
+/// | `path`, `wpath` | a path in UTF-8, UTF-16 | one of this system, freed afterwards |
+/// | `file` | a `FILE *` | the C library's |
+/// | `cpu` | nothing | the registers |
+/// | `va` | any further arguments | their address, in slots of 8 bytes |
+///
+/// and as results `ok`, which makes a `BOOL` of zero for success and sets the
+/// last error, and `jump`, for functions that set the registers themselves.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Api {
+    pub name: String,
+    pub ordinal: Option<u16>,
+    pub kind: Kind,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
+    Call { ret: String, params: Vec<String>, host: String, blocks: bool },
+    Constant { ret: String, value: String },
+    Data { symbol: String },
+}
+
+impl Api {
+    /// All names that one line declares.
+    fn parse(line: &str) -> Option<Vec<Api>> {
+        let (ret, rest) = line.trim().split_once(' ')?;
+        let all = |names: &str, kind: Kind| {
+            let one = |n: &str| {
+                let (name, ordinal) = match n.split_once('#') {
+                    Some((name, o)) => (name, Some(o.parse().ok()?)),
+                    None => (n, None),
+                };
+                Some(Api { name: name.trim().into(), ordinal, kind: kind.clone() })
+            };
+            names.split('|').map(one).collect::<Option<Vec<_>>>()
+        };
+        if ret == "data" {
+            let (names, symbol) = rest.split_once('=')?;
+            return all(names, Kind::Data { symbol: symbol.trim().into() });
+        }
+        let (names, rest) = rest.split_once('(')?;
+        let (params, rest) = rest.split_once(')')?;
+        let ret = ret.to_string();
+        let rest = rest.trim();
+        if let Some(value) = rest.strip_prefix("=>") {
+            return all(names, Kind::Constant { ret, value: value.trim().into() });
+        }
+        let params: Vec<String> = params.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+        let (rest, blocks) = match rest.strip_suffix("blocks") {
+            Some(r) => (r.trim(), true),
+            None => (rest, false),
+        };
+        let mut apis = all(names, Kind::Call { ret, params, host: String::new(), blocks })?;
+        let named = match rest.strip_prefix('=') {
+            Some(h) => Some(h.trim()),
+            None if rest.is_empty() => None,
+            None => return None,
+        };
+        for a in &mut apis {
+            if let Kind::Call { host, .. } = &mut a.kind {
+                // Empty until the family says what its own are called.
+                *host = named.map(String::from).unwrap_or_default();
+            }
+        }
+        Some(apis)
+    }
+
+    /// The name of the code that takes a call's arguments from the registers.
+    pub fn symbol(&self) -> String {
+        let clean = |c: char| if c.is_ascii_alphanumeric() || c == '_' { c } else { '.' };
+        format!("api.{}", self.name.chars().map(clean).collect::<String>())
+    }
+}
+
+impl Family {
+    pub fn apis(&self) -> Vec<Api> {
+        let c = self.is_c();
+        let lines = self.source.lines().filter_map(|l| l.strip_prefix(if c { "//= " } else { ";= " }));
+        let mut all: Vec<Api> =
+            lines.flat_map(|l| Api::parse(l).unwrap_or_else(|| panic!("{}: cannot parse {l:?}", self.name))).collect();
+        for a in &mut all {
+            if let Kind::Call { host, .. } = &mut a.kind {
+                if host.is_empty() {
+                    // C has names of its own, which these must not be.
+                    *host = if c { format!("w_{}", a.name) } else { a.name.clone() };
+                }
+            }
+        }
+        all
+    }
+
+    /// Frameworks take structures by value, which every CPU does differently.
+    /// Families that need them are in Objective-C, and clang decides.
+    fn is_c(&self) -> bool {
+        self.source.starts_with("//")
+    }
+
+    /// Those of its functions that the program imports, by the slot.
+    fn imported(&self, image: &Image) -> HashMap<u64, Api> {
+        let apis = Lookup::new(self.apis());
+        imports(image).iter().filter_map(|i| Some((i.slot, apis.find(i)?.clone()))).collect()
+    }
+}
+
+struct Lookup {
+    names: HashMap<String, Api>,
+    ordinals: HashMap<u16, Api>,
+}
+
+impl Lookup {
+    fn new(apis: Vec<Api>) -> Lookup {
+        Lookup {
+            ordinals: apis.iter().filter_map(|a| Some((a.ordinal?, a.clone()))).collect(),
+            names: apis.into_iter().map(|a| (a.name.clone(), a)).collect(),
+        }
+    }
+
+    fn find(&self, i: &Import) -> Option<&Api> {
+        if !is_system(&i.dll) {
+            return None;
+        }
+        match &i.name {
+            Some(name) => self.names.get(name),
+            // Only the socket library's ordinals are the same everywhere.
+            None => self.ordinals.get(&i.ordinal).filter(|_| i.dll.to_ascii_lowercase().starts_with("ws")),
+        }
+    }
+}
+
+/// Whether a DLL comes with Windows or a compiler, and not with the program.
+fn is_system(dll: &str) -> bool {
+    const DLLS: [&str; 36] = [
+        "kernel32", "kernelbase", "ntdll", "user32", "advapi32", "shell32", "ole32", "winmm", "bcrypt", "bcryptprimitives",
+        "ucrtbase", "ucrtbased", "msvcrt", "vcruntime140", "vcruntime140d", "vcruntime140_1", "cryptbase", "ws2_32",
+        "wsock32", "version", "shlwapi", "synchronization", "gdi32", "gdiplus", "comctl32", "comdlg32", "dwmapi", "uxtheme", "opengl32", "glu32",
+        "oleaut32", "setupapi", "wtsapi32", "iphlpapi", "getuname", "powrprof",
+    ];
+    let dll = dll.to_ascii_lowercase();
+    let dll = dll.strip_suffix(".dll").unwrap_or(&dll);
+    let numbered = dll.strip_prefix("msvcr").is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()));
+    DLLS.contains(&dll) || numbered || dll.starts_with("api-ms-win-") || dll.starts_with("ext-ms-win-")
+}
+
+/// What a loaded PE file imports.
+pub fn imports(image: &Image) -> Vec<Import> {
+    let Some(base) = image.segments.first().map(|s| s.addr).filter(|_| image.format == "PE") else { return vec![] };
+    let Some(mut pe) = Pe::parse(&image.segments[0].bytes) else { return vec![] };
+    // As in memory, where everything is at its relative address.
+    let mut memory = Vec::new();
+    for s in &image.segments {
+        let at = (s.addr - base) as usize;
+        memory.resize(memory.len().max(at + s.bytes.len()), 0);
+        memory[at..at + s.bytes.len()].copy_from_slice(&s.bytes);
+    }
+    for s in &mut pe.sections {
+        (s.raw_offset, s.raw_size) = (s.rva, s.virtual_size.max(s.raw_size));
+    }
+    pe.imports(&memory)
+}
+
+/// The import slot that a jump or call reads its target from.
+fn slot(i: &Lifted) -> Option<(usize, u64)> {
+    let (Flow::IndirectCall { target, .. } | Flow::Indirect { target, .. }) = &i.flow else { return None };
+    let Val::Tmp(mut wanted, _) = *target else { return None };
+    for (n, s) in i.body.iter().enumerate().rev() {
+        match s {
+            Stmt::Let(t, _, e) if *t == wanted => match e {
+                Expr::Load(Val::Const(a, _)) => return Some((n, *a)),
+                Expr::Copy(Val::Tmp(from, _)) | Expr::Cast(_, Val::Tmp(from, _)) => wanted = *from,
+                _ => return None,
+            },
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Names of rewritten calls; the IR wants them to live as long as the program.
+fn leak(name: String) -> &'static str {
+    Box::leak(name.into_boxed_str())
+}
+
+impl Transform for Family {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+    fn describe(&self) -> &'static str {
+        self.what
+    }
+    fn run(&self, p: &mut Program, cx: &Context) -> usize {
+        let mut names = HashMap::new();
+        for (slot, api) in self.imported(cx.image) {
+            if !matches!(api.kind, Kind::Data { .. }) {
+                names.insert(slot, leak(api.symbol()));
+            }
+        }
+        // Compilers call `jmp [slot]` instead of the slot.
+        let thunk = |f: &Function| {
+            let first = f.blocks.get(&f.at)?.insns.first()?;
+            matches!(first.flow, Flow::Indirect { .. }).then(|| names.get(&slot(first)?.1).copied()).flatten()
+        };
+        let thunks: HashMap<CodeAddr, &'static str> =
+            p.functions.iter().filter_map(|(a, f)| Some((*a, thunk(f)?))).collect();
+        let mut n = 0;
+        let blocks = p.functions.values_mut().flat_map(|f| f.blocks.values_mut());
+        for i in blocks.flat_map(|b| &mut b.insns) {
+            let next = match i.flow {
+                Flow::Call { ret, .. } | Flow::IndirectCall { ret, .. } => ret,
+                _ => i.next(),
+            };
+            let name = match &i.flow {
+                Flow::Call { target, .. } => thunks.get(target).copied(),
+                _ => slot(i).and_then(|(at, slot)| {
+                    let name = names.get(&slot).copied()?;
+                    // The slot need not be read any more.
+                    if let Stmt::Let(_, ty, e) = &mut i.body[at] {
+                        *e = Expr::Copy(Val::Const(0, *ty));
+                    }
+                    Some(name)
+                }),
+            };
+            if let Some(name) = name {
+                i.flow = Flow::Syscall { name, args: vec![], next };
+                n += 1;
+            }
+        }
+        n
+    }
+}
+
+/// The families to use: `all`, or names separated by commas.
+pub fn select(system: &'static System, spec: &str) -> Result<Vec<&'static Family>, String> {
+    if spec == "all" {
+        return Ok(system.families.iter().collect());
+    }
+    let wanted: Vec<&str> = spec.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    if let Some(name) = wanted.iter().find(|n| !system.families.iter().any(|f| f.name == **n)) {
+        let known: Vec<_> = system.families.iter().map(|f| f.name).collect();
+        return Err(format!("unknown Windows API family {name:?}; available: all, {}", known.join(", ")));
+    }
+    Ok(system.families.iter().filter(|f| wanted.contains(&f.name)).collect())
+}
+
+/// A lifted Windows program on its way to another system.
+pub struct Port {
+    pub system: &'static System,
+    pub families: Vec<&'static Family>,
+    /// The CPU the IR is for, as Rust names it.
+    pub cpu: &'static str,
+    /// The product name that the system's files have, for programs that look.
+    pub identity: String,
+}
+
+impl Port {
+    /// Leaves out large families that the program does not use.
+    pub fn new(system: &'static System, families: Vec<&'static Family>, cpu: &'static str, identity: String, image: &Image) -> Port {
+        let mut families: Vec<_> =
+            families.into_iter().filter(|f| f.group.is_empty() || !f.imported(image).is_empty()).collect();
+        // Windows can be of the standard classes, so the code for those goes
+        // with them.
+        let has = |fs: &[&Family], name: &str| fs.iter().any(|f| f.name == name);
+        if has(&families, "win-windows") || has(&families, "win-controls") {
+            for name in ["win-windows", "win-drawing", "win-controls", "win-resources"] {
+                if !has(&families, name) {
+                    families.extend(system.families.iter().filter(|f| f.name == name));
+                }
+            }
+        }
+        // OpenGL draws into the windows, so their code comes with it.
+        if families.iter().any(|f| f.group == "opengl") && !families.iter().any(|f| f.group == "windows") {
+            families.extend(system.families.iter().filter(|f| f.name == "win-windows" || f.name == "win-drawing"));
+        }
+        Port { system, families, cpu, identity }
+    }
+
+    /// What goes into the output: families can use each other, even if the
+    /// program's calls do not go to all of them.
+    fn parts(&self) -> impl Iterator<Item = &'static Family> + '_ {
+        let used = |f: &&Family| f.group.is_empty() || self.families.iter().any(|x| x.group == f.group);
+        self.system.families.iter().filter(used)
+    }
+
+    /// The flags that link the program.
+    pub fn links(&self) -> String {
+        let all = self.parts().map(|f| f.links);
+        std::iter::once(self.system.links).chain(all).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
+    }
+
+    /// Modules to put beside the lifted code: file name and text.
+    pub fn support(&self) -> Vec<(String, String)> {
+        let core = std::iter::once(("core", "ll", self.system.core));
+        core.chain(self.parts().map(|f| (f.name.trim_start_matches("win-"), if f.is_c() { "m" } else { "ll" }, f.source)))
+            .map(|(name, kind, text)| (format!("windows_{}.{kind}", name.replace('-', "_")), self.fill(text)))
+            .chain([(self.system.header.0.to_string(), self.system.header.1.replace("\r\n", "\n"))])
+            .collect()
+    }
+
+    fn fill(&self, text: &str) -> String {
+        let mut text = marshal::fill(&text.replace("\r\n", "\n"));
+        for (from, to) in (self.system.substitutions)(self.cpu) {
+            text = text.replace(&format!("${{{from}}}"), to);
+        }
+        text
+    }
+
+    /// Fit the emitted modules, the first of which has the entry point.
+    pub fn adapt(&self, image: &Image, modules: &mut [String]) {
+        let apis: Vec<Api> = self.families.iter().flat_map(|f| f.apis()).collect();
+        modules[0] += &tables(image, apis.clone(), &self.identity);
+        let apis: BTreeMap<String, Api> = apis.into_iter().map(|a| (a.symbol(), a)).collect();
+        for m in &mut modules[1..] {
+            let mut externs = BTreeMap::new();
+            let mut out = String::with_capacity(m.len());
+            for line in m.split_inclusive('\n') {
+                let name = line.strip_prefix("declare void @").and_then(|l| l.strip_suffix("(ptr)\n"));
+                match name.and_then(|n| apis.get(n)) {
+                    Some(api) => out += &marshal::take_arguments(api, &mut externs),
+                    None => out += line,
+                }
+            }
+            for e in externs.values() {
+                out += e;
+            }
+            *m = out;
+        }
+    }
+
+    /// What became of each import, and how many have no replacement.
+    pub fn report(&self, image: &Image) -> (String, usize) {
+        let found: Vec<_> = self.families.iter().map(|f| (f.name, Lookup::new(f.apis()))).collect();
+        let (mut out, mut missing) = (String::new(), 0);
+        for i in imports(image) {
+            let name = i.name.clone().unwrap_or_else(|| format!("#{}", i.ordinal));
+            let to = found.iter().find_map(|(family, apis)| Some((family, apis.find(&i)?)));
+            let what = match to {
+                Some((family, Api { kind: Kind::Call { host, .. }, .. })) => format!("{host}  ({family})"),
+                Some((family, Api { kind: Kind::Constant { value, .. }, .. })) => format!("the value {value}  ({family})"),
+                Some((family, Api { kind: Kind::Data { symbol }, .. })) => format!("{symbol}  ({family})"),
+                None => {
+                    missing += 1;
+                    "NOT MAPPED: the program ends if it calls this".into()
+                }
+            };
+            let _ = writeln!(out, "{}!{name} -> {what}", i.dll);
+        }
+        (out, missing)
+    }
+}
+
+/// What the core needs to know about the program: where its code was, what goes
+/// into the import table, and every function by name.
+fn tables(image: &Image, apis: Vec<Api>, identity: &str) -> String {
+    let mut externs = BTreeMap::new();
+    let mut out = String::from("\n; The functions that replace those of Windows.\n");
+    let mut strings = String::new();
+    let mut rows = Vec::new();
+    let mut data = BTreeSet::new();
+    let mut row = |function: Option<String>, name: &str| {
+        let n = rows.len();
+        let _ = writeln!(strings, "@bl.name{n} = private constant [{} x i8] c\"{}\\00\"", name.len() + 1, quote(name));
+        rows.push(format!("  {{ ptr, ptr }} {{ ptr {}, ptr @bl.name{n} }}", function.map_or("null".into(), |f| format!("@{f}"))));
+        n
+    };
+    let mut index = HashMap::new();
+    for a in &apis {
+        if let Kind::Data { symbol } = &a.kind {
+            data.insert(symbol.clone());
+        } else if !index.contains_key(&a.name) {
+            out += &marshal::take_arguments(a, &mut externs);
+            index.insert(a.name.clone(), row(Some(a.symbol()), &a.name));
+        }
+    }
+    let lookup = Lookup::new(apis);
+    let slots: Vec<String> = imports(image)
+        .iter()
+        .map(|i| {
+            let value = match lookup.find(i) {
+                Some(Api { kind: Kind::Data { symbol }, .. }) => format!("@{symbol}"),
+                found => {
+                    let n = found.map(|a| index[&a.name]).unwrap_or_else(|| {
+                        let name = i.name.clone().unwrap_or_else(|| format!("#{}", i.ordinal));
+                        row(None, &format!("{}!{name}", i.dll))
+                    });
+                    format!("getelementptr ({{ ptr, ptr }}, ptr @bl.apis, i64 {n})")
+                }
+            };
+            format!("  {{ i64, ptr }} {{ i64 {}, ptr {value} }}", i.slot)
+        })
+        .collect();
+    for e in externs.values() {
+        out += e;
+    }
+    for d in data {
+        let _ = writeln!(out, "@{d} = external global i8");
+    }
+    let code: Vec<String> = image
+        .segments
+        .iter()
+        .filter(|s| s.executable)
+        .map(|s| format!("[2 x i64] [i64 {}, i64 {}]", s.addr, s.range().end))
+        .collect();
+    let base = image.segments.first().map_or(0, |s| s.addr);
+    let end = image.segments.iter().map(|s| s.range().end).max().unwrap_or(base);
+    let headers = image.segments.first().and_then(|s| Pe::parse(&s.bytes));
+    let tls = headers.and_then(|pe| pe.directory(pe::directory::TLS)).map_or(0, |d| base + d.0 as u64);
+    let _ = write!(
+        out,
+        "{strings}
+@bl.apis = constant [{} x {{ ptr, ptr }}] [\n{}\n]
+@bl.api_count = constant i64 {}
+@bl.imports = constant [{} x {{ i64, ptr }}] [\n{}\n]
+@bl.import_count = constant i64 {}
+@bl.code = constant [{} x [2 x i64]] [{}]
+@bl.code_count = constant i64 {}
+; Address and size of the image, and its TLS directory.
+@bl.image = constant {{ i64, i64, i64 }} {{ i64 {base}, i64 {}, i64 {tls} }}
+",
+        rows.len(),
+        rows.join(",\n"),
+        rows.len(),
+        slots.len(),
+        slots.join(",\n"),
+        slots.len(),
+        code.len(),
+        code.join(", "),
+        code.len(),
+        end - base,
+    );
+    out + &identity::ir(identity, base, end - base)
+}
+
+fn quote(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_graphic() && b != b'"' && b != b'\\' { (b as char).to_string() } else { format!("\\{b:02X}") }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declarations() {
+        let a = Api::parse("ok DeleteFileW(wpath) = unlink").unwrap();
+        let kind = Kind::Call { ret: "ok".into(), params: vec!["wpath".into()], host: "unlink".into(), blocks: false };
+        assert_eq!(a, [Api { name: "DeleteFileW".into(), ordinal: None, kind }]);
+        let a = Api::parse("i32 GetACP|GetOEMCP() => 65001").unwrap();
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[1].kind, Kind::Constant { ret: "i32".into(), value: "65001".into() });
+        let a = Api::parse("i32 recv#16(i64, ptr) blocks").unwrap();
+        assert_eq!(a[0].ordinal, Some(16));
+        assert!(matches!(&a[0].kind, Kind::Call { host, blocks: true, .. } if host == "recv"));
+        assert!(Api::parse("i32 broken(i32) unlink").is_none());
+    }
+
+    /// Each name belongs to one family, and what the files refer to exists.
+    #[test]
+    fn families_are_consistent() {
+        for s in SYSTEMS {
+            let mut seen = BTreeSet::new();
+            let all: String = s.families.iter().map(|f| f.source).chain([s.core]).collect();
+            for a in s.families.iter().flat_map(|f| f.apis()) {
+                assert!(seen.insert(a.name.clone()), "{} is declared twice", a.name);
+                let own = match &a.kind {
+                    Kind::Call { host, .. } => host,
+                    Kind::Data { symbol } => symbol,
+                    Kind::Constant { .. } => continue,
+                };
+                let defined = all.contains(&format!("@{own}(")) || all.contains(&format!("@{own} ="));
+                assert!(!own.contains('.') || defined, "{} needs {own}", a.name);
+            }
+        }
+    }
+
+    #[test]
+    fn system_dlls() {
+        for dll in ["KERNEL32.dll", "msvcr120.dll", "api-ms-win-crt-runtime-l1-1-0.dll", "WS2_32.dll"] {
+            assert!(is_system(dll), "{dll}");
+        }
+        assert!(!is_system("game.dll"));
+    }
+}

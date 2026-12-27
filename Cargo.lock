@@ -136,6 +136,7 @@ dependencies = [
  "lift-sm83",
  "lift-sms",
  "lift-snes",
+ "lift-winapi",
  "lift-x86",
  "lift-z80",
  "lynx-runtime",
@@ -955,6 +956,16 @@ version = "0.1.0"
 dependencies = [
  "lift-65816",
  "lift-core",
+]
+
+[[package]]
+name = "lift-winapi"
+version = "0.1.0"
+dependencies = [
+ "lift-analysis",
+ "lift-core",
+ "lift-formats",
+ "lift-x86",
 ]
 
 [[package]]

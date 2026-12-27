@@ -1,6 +1,6 @@
 //! Recursive-descent code discovery.
 
-use crate::symbolic::{Path, Step};
+use crate::symbolic::{Path, Resolved, Step};
 use crate::transform::{Constants, Context, Inlined, LiteralPools, Transform};
 use lift_core::program::{merge, JumpTable};
 use lift_core::*;
@@ -253,17 +253,64 @@ impl Walker<'_> {
     }
 
     /// Symbolic state on arrival at `at`, along the way it was first reached.
-    fn path_to(&self, w: &Walk, mut at: CodeAddr) -> Path<'_> {
+    fn path_to(&self, w: &Walk, at: CodeAddr) -> Path<'_> {
+        self.path_assuming(w, at, HashMap::new(), MAX_PATH)
+    }
+
+    /// The same for the last steps of the way only.
+    fn path_assuming(&self, w: &Walk, mut at: CodeAddr, values: HashMap<RegId, u64>, steps: usize) -> Path<'_> {
         let mut path = Vec::new();
-        while let (Some(&(p, taken)), true) = (w.prev.get(&at), path.len() < MAX_PATH) {
+        while let (Some(&(p, taken)), true) = (w.prev.get(&at), path.len() < steps) {
             path.push(Step { insn: &w.insns[&p], taken });
             at = p;
         }
         let mut s = Path::new(self.arch, self.image);
+        s.assume(values);
         for step in path.iter().rev() {
             s.run(step);
         }
         s
+    }
+
+    /// The constants that registers are set to in what was walked so far.
+    /// Compilers put the address of a jump table into one before a loop, and a
+    /// call in the loop ends the path that the table is looked for on.
+    fn constants_set(&self, w: &Walk) -> BTreeSet<(RegId, u64)> {
+        let pointer = |r: RegId| self.arch.registers()[r.0 as usize].ty.bytes() >= 4;
+        let sets = |i: &&Lifted| i.pre.iter().chain(&i.body).any(|s| matches!(s, Stmt::SetReg(r, _) if pointer(*r)));
+        let mut found = BTreeSet::new();
+        for i in w.insns.values().filter(sets) {
+            let mut alone = Path::new(self.arch, self.image);
+            alone.run(&Step { insn: i, taken: true });
+            for s in i.pre.iter().chain(&i.body) {
+                let Stmt::SetReg(r, _) = s else { continue };
+                // Tables are in the image.
+                let v = alone.reg_constant(*r).filter(|&v| pointer(*r) && self.image.segment(v).is_some());
+                found.extend(v.map(|v| (*r, v)));
+            }
+        }
+        found
+    }
+
+    /// Resolve a jump that depends on such a register, if just one of the
+    /// constants makes sense of it.
+    fn resolve_assuming(&self, w: &Walk, i: &Lifted) -> Option<Resolved> {
+        let stack = self.arch.stack_register()?;
+        // Returns read the stack, and there are too many of them to try this.
+        if i.body.iter().any(|s| matches!(s, Stmt::Let(_, _, Expr::Reg(r)) if *r == stack)) {
+            return None;
+        }
+        // The way it was first reached can also give the index a value that it
+        // only has then, so look at less of it.
+        let all = self.constants_set(w);
+        [MAX_PATH, 24, 12, 6].into_iter().find_map(|steps| {
+            let mut good = all.iter().filter_map(|&(r, v)| {
+                let resolved = self.path_assuming(w, i.at, HashMap::from([(r, v)]), steps).resolve(i)?;
+                (resolved.bounded && !resolved.constant).then_some(resolved)
+            });
+            let first = good.next()?;
+            good.all(|other| other.targets == first.targets).then_some(first)
+        })
     }
 
     /// Some compilers implement `switch` as a call to a helper that looks up
@@ -335,6 +382,7 @@ impl Walker<'_> {
             i.flow = Flow::IndirectCall { target, mode, ret };
             return;
         }
+        let resolved = resolved.or_else(|| self.resolve_assuming(w, i));
         let Some(r) = resolved else { return };
         self.add_elsewhere(w, i.at, &r.elsewhere);
         if !r.constant {

@@ -19,6 +19,7 @@ pub use overlays::Overlay;
 use anyhow::{bail, Context as _, Result};
 use lift_analysis::transform::Context;
 use lift_analysis::{discover, Options, Transform, TRANSFORMS};
+use lift_winapi::{Family, Port, System};
 use lift_core::{Architecture, Asset, Image, Platform, Program};
 use std::ops::Range;
 
@@ -41,6 +42,8 @@ pub struct Lifted {
     pub assets: Vec<Asset>,
     /// Comments from a [symbol database](symbols).
     pub notes: lift_llvm::Notes,
+    /// Where the Windows calls go, if the program is to leave Windows.
+    pub port: Option<Port>,
 }
 
 /// Parse a transform list: `all`, or names separated by commas.
@@ -108,7 +111,7 @@ pub fn lift_with(
     let cx = Context { arch, image: &image, facts: &facts };
     let applied = transforms.iter().map(|t| (t.name(), t.run(&mut program, &cx))).collect();
     let reports = transforms.iter().filter_map(|t| Some((t.name(), t.report(&program, &cx)?))).collect();
-    Ok(Lifted { image, arch, platform, program, overlays, companion, applied, reports, data, assets, notes: Default::default() })
+    Ok(Lifted { image, arch, platform, program, overlays, companion, applied, reports, data, assets, notes: Default::default(), port: None })
 }
 
 /// The modules that a PlayStation 2 disc brings for its second processor,
@@ -150,7 +153,39 @@ fn data_ranges(image: &Image, p: &Program) -> Vec<Range<u64>> {
     out
 }
 
+/// Move a 64-bit Windows program to where nothing is on `system`. One that
+/// cannot be moved keeps its address.
+pub fn rebase(bytes: Vec<u8>, system: &System) -> Result<Vec<u8>> {
+    use lift_formats::pe::{Pe, MACHINE_AMD64};
+    let pe = Pe::parse(&bytes).context("not a PE file")?;
+    // Its pointers would have 32 bits, but nothing can be that low on macOS.
+    anyhow::ensure!(
+        pe.machine == MACHINE_AMD64,
+        "only 64-bit x86 programs can be rebuilt for {}; use --to windows for others",
+        system.name
+    );
+    anyhow::ensure!(pe.characteristics & 0x2000 == 0, "DLLs cannot be rebuilt yet");
+    anyhow::ensure!(pe.directory(14).is_none(), ".NET programs hold no native code to rebuild");
+    Ok(pe.rebased(&bytes, system.base).unwrap_or(bytes))
+}
+
 impl Lifted {
+    /// Turn the Windows calls of these families into those of `system`. After
+    /// all other transforms, which do not know the result. `identity` is the
+    /// product name of the system for programs that check it.
+    pub fn port(&mut self, system: &'static System, families: Vec<&'static Family>, identity: Option<&str>) {
+        let identity = lift_winapi::identity::product(identity).to_string();
+        let port = Port::new(system, families, std::env::consts::ARCH, identity, &self.image);
+        let cx = Context { arch: self.arch, image: &self.image, facts: &Default::default() };
+        for f in &port.families {
+            let sites = f.run(&mut self.program, &cx);
+            if sites > 0 {
+                self.applied.push((f.name(), sites));
+            }
+        }
+        self.port = Some(port);
+    }
+
     /// LLVM modules; the first holds the entry point.
     pub fn llvm(&self) -> Vec<String> {
         let mut emitter = lift_llvm::Emitter::new(self.arch, self.platform, &self.image, &self.program);

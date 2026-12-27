@@ -58,7 +58,7 @@ fn code_ranges(image: &Image) -> String {
 }
 /// Guest memory is the process's own, so define the accessors in place of
 /// declaring them. Volatile keeps the accesses and their order.
-fn with_memory(module: &str) -> String {
+pub(crate) fn with_memory(module: &str) -> String {
     let mut out = module.to_string();
     for bits in [8, 16, 32, 64] {
         let load = format!("declare zeroext i{bits} @blrt_load{bits}(ptr, i64)");

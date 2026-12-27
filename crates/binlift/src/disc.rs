@@ -13,6 +13,7 @@ use std::path::Path;
 const SECTOR: usize = 2048;
 const BUILD_PS1: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/templates/disc.ps1"));
 const BUILD_CMD: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/templates/build.cmd"));
+const BUILD_SH: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/templates/disc.sh"));
 
 /// Whether this is a CD image.
 pub fn detect(bytes: &[u8]) -> bool {
@@ -334,6 +335,7 @@ pub fn lift(bytes: &[u8], dir: &Path, name: &str, mut progress: impl FnMut(&str)
     fs::write(dir.join("binaries.txt"), listing)?;
     fs::write(dir.join("build.ps1"), BUILD_PS1.replace("@NAME@", name))?;
     fs::write(dir.join("build.cmd"), BUILD_CMD)?;
+    crate::build::write_shell(&dir.join("build.sh"), &BUILD_SH.replace("@NAME@", name))?;
     Ok(report)
 }
 

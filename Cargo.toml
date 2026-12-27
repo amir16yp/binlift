@@ -24,6 +24,7 @@ megadrive-machine = { path = "crates/megadrive-machine" }
 lift-sms = { path = "crates/lift-sms" }
 sms-runtime = { path = "crates/sms-runtime" }
 lift-x86 = { path = "crates/lift-x86" }
+lift-winapi = { path = "crates/lift-winapi" }
 lift-mips = { path = "crates/lift-mips" }
 lift-ps1 = { path = "crates/lift-ps1" }
 ps1-machine = { path = "crates/ps1-machine" }
@@ -190,6 +191,11 @@ debug-assertions = false
 overflow-checks = false
 
 [profile.dev.package.lift-x86]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lift-winapi]
 opt-level = 3
 debug-assertions = false
 overflow-checks = false

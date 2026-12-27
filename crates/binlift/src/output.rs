@@ -8,6 +8,7 @@
 //! data/*.bin          the original image in pieces; edit these to mod it
 //! data/decoded/*.bin  decompressed resources, for inspection
 //! data/strings.txt
+//! imports.txt         for Windows programs: what each imported function became
 //! runtime/            the runtime library of the platform
 //! build.*             recompiles everything; needs only clang
 //! ```
@@ -103,7 +104,7 @@ pub fn write(l: &Lifted, dir: &Path, runtime: Option<&Path>) -> Result<Manifest>
         assets: vec![],
     };
     // A Windows program keeps its data in its own patched executable.
-    let windows = l.image.format == "PE";
+    let windows = l.image.format == "PE" && l.port.is_none();
     for (r, kind) in pieces(l).into_iter().filter(|_| !windows) {
         let file = format!("data/{:08x}_{kind}.bin", r.start);
         let bytes = l.image.bytes(r.start, (r.end - r.start) as usize).context("piece outside the image")?;
@@ -134,6 +135,17 @@ pub fn write(l: &Lifted, dir: &Path, runtime: Option<&Path>) -> Result<Manifest>
     let mut modules = l.llvm();
     if windows {
         rebuild::adapt(&l.image, &mut modules);
+    }
+    if let Some(port) = &l.port {
+        for m in &mut modules[1..] {
+            *m = rebuild::with_memory(m);
+        }
+        port.adapt(&l.image, &mut modules);
+        for (file, text) in port.support() {
+            fs::write(code.join(file), text)?;
+        }
+        fs::write(dir.join("imports.txt"), port.report(&l.image).0)?;
+        build::install_port(dir, &program_name(&m.title), &port.links(), runtime)?;
     }
     progress::step(format_args!("writing {} LLVM modules", modules.len()));
     fs::write(dir.join("main.ll"), &modules[0])?;

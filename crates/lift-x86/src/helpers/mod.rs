@@ -53,6 +53,19 @@ pub extern "C" fn x86_pure(code: u32, a: u64, b: u64, c: u64, control: u64) -> u
     vector::pure(vector::Code::from_index(code as u64), a, b, c, control)
 }
 
+/// A new thread's state, for platforms that are not written in Rust.
+#[no_mangle]
+pub extern "C" fn x86_state_new(mode: u8) -> *mut State {
+    Box::into_raw(Box::new(State { mode, ..State::default() }))
+}
+
+/// # Safety
+/// `cpu` must come from [`x86_state_new`], and nothing may use it any more.
+#[no_mangle]
+pub unsafe extern "C" fn x86_state_free(cpu: *mut State) {
+    drop(Box::from_raw(cpu));
+}
+
 /// # Safety
 /// `cpu` must point to the [`State`] a lifted function was called with.
 #[no_mangle]

@@ -33,6 +33,7 @@ lift-z80.workspace = true
 sms-runtime.workspace = true
 lift-x86.workspace = true
 lift-mips.workspace = true
+lift-winapi.workspace = true
 lift-ps1.workspace = true
 ps1-machine.workspace = true
 lift-n64.workspace = true

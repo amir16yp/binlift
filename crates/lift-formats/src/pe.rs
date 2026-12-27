@@ -7,12 +7,14 @@ use lift_core::{BinaryFormat, CodeAddr, Detection, Image, Isa, PlatformId, Segme
 pub mod directory {
     pub const EXPORT: usize = 0;
     pub const IMPORT: usize = 1;
+    pub const RESOURCE: usize = 2;
     pub const EXCEPTION: usize = 3;
     pub const SECURITY: usize = 4;
     pub const RELOCATION: usize = 5;
     pub const TLS: usize = 9;
     pub const LOAD_CONFIG: usize = 10;
     pub const BOUND_IMPORT: usize = 11;
+    pub const DELAY_IMPORT: usize = 13;
 }
 
 pub const MACHINE_I386: u16 = 0x14c;
@@ -32,6 +34,17 @@ pub struct Section {
     pub raw_size: u32,
     pub raw_offset: u32,
     pub characteristics: u32,
+}
+
+/// A function or variable that a program takes from a DLL.
+#[derive(Clone, Debug)]
+pub struct Import {
+    /// Address of the pointer to it.
+    pub slot: u64,
+    pub dll: String,
+    /// `None` if it is known by `ordinal` only.
+    pub name: Option<String>,
+    pub ordinal: u16,
 }
 
 /// The headers of a PE file.
@@ -176,12 +189,42 @@ impl Pe {
         parse().unwrap_or_default()
     }
 
-    /// Where each function with unwind information begins (PE32+).
+    /// Where each function with unwind information begins (PE32+). A function
+    /// in several pieces has an entry for each. Those of all but the first are
+    /// chained to it, and no function begins there.
     pub fn unwind_entries(&self, b: &[u8]) -> Vec<u32> {
+        const CHAINED: u8 = 4;
         let Some((at, size)) = self.directory(directory::EXCEPTION).filter(|_| self.machine == MACHINE_AMD64) else {
             return vec![];
         };
-        (0..size / 12).filter_map(|i| self.word(b, at + 12 * i)).filter(|&r| r != 0).collect()
+        let chained = |entry: u32| {
+            let info = self.word(b, entry + 8).and_then(|i| b.get(self.offset(i)?));
+            info.is_some_and(|flags| flags >> 3 & CHAINED != 0)
+        };
+        (0..size / 12)
+            .map(|i| at + 12 * i)
+            .filter(|&e| !chained(e))
+            .filter_map(|e| self.word(b, e))
+            .filter(|&r| r != 0)
+            .collect()
+    }
+
+    /// The functions that Control Flow Guard lets computed calls go to (PE32+).
+    /// Short ones that call nothing have no unwind information.
+    pub fn guarded_functions(&self, b: &[u8]) -> Vec<u32> {
+        let parse = || {
+            let (at, _) = self.directory(directory::LOAD_CONFIG).filter(|_| self.machine == MACHINE_AMD64)?;
+            // Older linkers write a shorter structure.
+            if self.word(b, at)? < 148 {
+                return None;
+            }
+            let table = u32::try_from(self.pointer(b, at + 128)?.checked_sub(self.image_base)?).ok()?;
+            let count = self.pointer(b, at + 136)?.min(self.size_of_image as u64 / 4) as u32;
+            // Each address has so many bytes of flags after it.
+            let step = 4 + (self.word(b, at + 144)? >> 28);
+            Some((0..count).map_while(|i| self.word(b, table + step * i)).collect())
+        };
+        parse().unwrap_or_default()
     }
 
     /// Relative addresses of the absolute pointers the loader would adjust.
@@ -219,6 +262,60 @@ impl Pe {
         Some((self.offset(array)?, callbacks))
     }
 
+    /// What the program takes from DLLs, by the slot that the loader fills in.
+    /// Including those that the program would only load when it needs them.
+    pub fn imports(&self, b: &[u8]) -> Vec<Import> {
+        let mut out = Vec::new();
+        let text = |rva: u32| {
+            let name = b.get(self.offset(rva)?..)?.split(|&c| c == 0).next()?;
+            Some(String::from_utf8_lossy(name).into_owned())
+        };
+        let step = if self.wide { 8 } else { 4 };
+        // Each directory's entry size, and where it has the names of the
+        // functions, the name of the library and the slots.
+        let mut libraries = Vec::new();
+        for (which, size, fields) in [(directory::IMPORT, 20, [0, 12, 16]), (directory::DELAY_IMPORT, 32, [16, 4, 12])] {
+            let Some((at, _)) = self.directory(which) else { continue };
+            for n in 0..1024 {
+                let word = |i: u32| self.word(b, at + size * n + i);
+                let [Some(names), Some(dll), Some(table)] = fields.map(word) else { break };
+                // Delayed entries of very old linkers hold addresses, which
+                // the first field's lowest bit tells apart.
+                if table == 0 || which == directory::DELAY_IMPORT && word(0).is_none_or(|a| a & 1 == 0) {
+                    break;
+                }
+                libraries.push((names, dll, table));
+            }
+        }
+        for (names, dll, table) in libraries {
+            let Some(dll) = text(dll) else { continue };
+            let names = if names == 0 { table } else { names };
+            for i in 0..65536 {
+                let Some(entry) = self.pointer(b, names + step * i).filter(|&e| e != 0) else { break };
+                let by_ordinal = entry >> (8 * step - 1) != 0;
+                let name = if by_ordinal { None } else { text((entry as u32).wrapping_add(2)) };
+                let slot = self.image_base + (table + step * i) as u64;
+                out.push(Import { slot, dll: dll.clone(), name, ordinal: entry as u16 });
+            }
+        }
+        out
+    }
+
+    /// The file as if it had been linked for the address `base`. `None` without
+    /// a relocation table, which says what to change.
+    pub fn rebased(&self, b: &[u8], base: u64) -> Option<Vec<u8>> {
+        self.directory(directory::RELOCATION).filter(|_| self.wide)?;
+        let mut out = b.to_vec();
+        let by = base.wrapping_sub(self.image_base);
+        for rva in self.relocations(b) {
+            let at = self.offset(rva)?;
+            let v = u64le(b, at)?.wrapping_add(by);
+            out[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        out[self.optional + 24..self.optional + 32].copy_from_slice(&base.to_le_bytes());
+        Some(out)
+    }
+
     /// Everything the headers and tables say is the start of a function.
     fn functions(&self, b: &[u8], mode: u8) -> Vec<Symbol> {
         let symbol = |rva: u32, name: String| Symbol { at: CodeAddr::new(self.image_base + rva as u64, mode), name };
@@ -229,6 +326,7 @@ impl Pe {
             }
         }
         let mut rest: Vec<u32> = self.unwind_entries(b);
+        rest.extend(self.guarded_functions(b));
         // Pointers into code that the image holds are callbacks, virtual
         // functions and jump tables.
         for at in self.relocations(b) {
@@ -282,13 +380,18 @@ impl Pe {
                 read_only: true,
             },
         );
+        // The loader replaces what the file has in the import table.
+        let step = if self.wide { 8 } else { 4 };
+        let mut volatile: Vec<_> = self.imports(b).iter().map(|i| i.slot..i.slot + step).collect();
+        volatile.sort_by_key(|r| r.start);
+        volatile.dedup();
         Ok(Image {
             format: "PE",
             isa,
             platform: PlatformId::Generic,
             title: String::new(),
             segments,
-            volatile: vec![],
+            volatile,
             banking: None,
             entry: CodeAddr::new(self.image_base + self.entry as u64, mode),
             functions: self.functions(b, mode),

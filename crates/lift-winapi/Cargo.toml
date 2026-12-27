@@ -1,0 +1,14 @@
+[package]
+name = "lift-winapi"
+description = "Transforms that turn the Windows calls of a lifted program into another system's"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lift-analysis.workspace = true
+lift-core.workspace = true
+lift-formats.workspace = true
+lift-x86.workspace = true
+
+[lints]
+workspace = true
