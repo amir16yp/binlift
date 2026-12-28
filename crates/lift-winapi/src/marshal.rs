@@ -69,7 +69,7 @@ pub fn take_arguments(api: &Api, externs: &mut BTreeMap<String, String>) -> Stri
     };
     let (ret, value) = match &api.kind {
         // A pointer that is always the same is written as a number.
-        Kind::Constant { ret, value } => (if ret == "ptr" { "i64" } else { ret.as_str() }, value.clone()),
+        Kind::Constant { ret, value, .. } => (if ret == "ptr" { "i64" } else { ret.as_str() }, value.clone()),
         Kind::Data { .. } => unreachable!("variables are not called"),
         Kind::Call { ret, params, host, blocks } => {
             let (mut n, mut args, mut owned) = (0u32, Vec::new(), Vec::new());
@@ -190,8 +190,11 @@ pub fn take_arguments32(api: &Api, externs: &mut BTreeMap<String, String>) -> St
         externs.insert(name.into(), format!("declare {ret} @{name}({params})\n"));
     };
     declare("ptr", "bl32.host", "i32");
-    let Kind::Call { ret, params, host, blocks } = &api.kind else {
-        unreachable!("{}: 32-bit functions are all calls", api.name)
+    let none = String::new();
+    let (ret, params, host, blocks, constant) = match &api.kind {
+        Kind::Call { ret, params, host, blocks } => (ret, params, host, blocks, None),
+        Kind::Constant { ret, params, value } => (ret, params, &none, &false, Some(value)),
+        Kind::Data { .. } => unreachable!("{}: 32-bit programs share no variables", api.name),
     };
     let (mut slot, mut args, mut owned, mut variadic) = (0u32, Vec::new(), Vec::new(), false);
     for (n, t) in params.iter().enumerate() {
@@ -240,9 +243,16 @@ pub fn take_arguments32(api: &Api, externs: &mut BTreeMap<String, String>) -> St
     let kind = host_type(ret);
     assert!(!matches!(kind, "float" | "double"), "{}: returns on the FPU stack", api.name);
     let assign = if kind == "void" { "" } else { "%r = " };
-    let _ = writeln!(o, "  {assign}call {kind} @{host}({})", args.join(", "));
-    let types: Vec<&str> = params.iter().map(|p| host_type(p)).collect();
-    declare(kind, host, &types.join(", "));
+    if let Some(value) = constant {
+        if kind != "void" {
+            let value = if kind == "ptr" { "null" } else { value };
+            let _ = writeln!(o, "  %r = select i1 true, {kind} {value}, {kind} {value}");
+        }
+    } else {
+        let _ = writeln!(o, "  {assign}call {kind} @{host}({})", args.join(", "));
+        let types: Vec<&str> = params.iter().map(|p| host_type(p)).collect();
+        declare(kind, host, &types.join(", "));
+    }
     if *blocks {
         o += "  call void @bl.enter()\n";
         declare("void", "bl.leave", "");

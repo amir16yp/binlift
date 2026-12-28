@@ -36,8 +36,55 @@ extern int dialog_message(void *, const char *, const char *, int) __asm("_dialo
 //= i32 CheckDlgButton(i64, i32, i32) = w_CheckDlgButton
 //= i32 IsDlgButtonChecked(i64, i32) = w_IsDlgButtonChecked
 //= void PostQuitMessage(i32) = w_PostQuitMessage
-//= i64 GetStockObject(i32) = w_GetStockObject
+//= i64 GetDC|GetWindowDC(i64) = w_GetDC
+//= i64 GetDCEx(i64, i64, i32) = w_GetDC
+//= i32 ReleaseDC(i64, i64) = w_ReleaseDC
+//= i64 WindowFromDC(i64) = w_WindowFromDC
+//= i32 InvalidateRect(i64, ptr, i32) = w_InvalidateRect
+//= i32 InvalidateRgn(i64, i64, i32) = w_InvalidateRgn
+//= i32 ValidateRect(i64, ptr) = w_ValidateRect
+//= i32 GetUpdateRect(i64, ptr, i32) = w_GetUpdateRect
+//= i32 RedrawWindow(i64, ptr, i64, i32) = w_RedrawWindow
+//= i32 ClientToScreen(i64, ptr) = w_ClientToScreen
+//= i32 SetCursorPos(i32, i32) = w_SetCursorPos
+//= i32 ShowCursor(i32) = w_ShowCursor
+//= i32 ClipCursor(ptr) => 1
+//= i16 GetKeyState(i32) = w_GetKeyState
+//= i64 SetCapture(i64) = w_SetCapture
+//= i32 ReleaseCapture() = w_ReleaseCapture
+//= i64 GetCapture() = w_GetCapture
+//= i64 SetFocus(i64) = w_SetFocus
+//= i64 GetFocus() = w_GetFocus
+//= i64 GetForegroundWindow|GetActiveWindow() = w_GetForegroundWindow
+//= i32 SetForegroundWindow|BringWindowToTop(i64) = w_SetForegroundWindow
+//= i64 GetParent(i64) = w_GetParent
+//= i64 GetDesktopWindow() => 0
+//= i32 IsWindow(i64) = w_IsWindow
+//= i32 IsWindowVisible(i64) = w_IsWindowVisible
+//= i32 IsIconic(i64) = w_IsIconic
+//= i32 IsZoomed(i64) = w_IsZoomed
+//= i64 SetTimer(i64, i64, i32, i64) = w_SetTimer
+//= i32 KillTimer(i64, i64) = w_KillTimer
+//= i32 GetSysColor(i32) = w_GetSysColor
+//= i64 GetSysColorBrush(i32) = w_GetSysColorBrush
+//= i32 MapVirtualKeyA|MapVirtualKeyW(i32, i32) = w_MapVirtualKeyW
+//= i32 GetKeyboardState(ptr) = w_GetKeyboardState
+//= i32 SetRect(ptr, i32, i32, i32, i32) = w_SetRect
+//= i32 SetRectEmpty(ptr) = w_SetRectEmpty
+//= i32 IsRectEmpty(ptr) = w_IsRectEmpty
+//= i32 OffsetRect(ptr, i32, i32) = w_OffsetRect
+//= i32 InflateRect(ptr, i32, i32) = w_InflateRect
+//= i32 CopyRect(ptr, ptr) = w_CopyRect
+//= i32 EqualRect(ptr, ptr) = w_EqualRect
+//= i32 IntersectRect(ptr, ptr, ptr) = w_IntersectRect
+//= i32 UnionRect(ptr, ptr, ptr) = w_UnionRect
+//= i32 InvertRect(i64, ptr) = w_InvertRect
+//= i32 DrawFocusRect(i64, ptr) => 1
+//= i32 DrawIcon(i64, i32, i32, i64) = w_DrawIcon
+//= i32 DestroyIcon(i64) = w_DestroyIcon
+//= i32 DestroyCursor(i64) => 1
 //= i32 AdjustWindowRect(ptr, i32, i32)
+//= i32 AdjustWindowRectEx(ptr, i32, i32, i32) = w_AdjustWindowRectEx
 extern int w_AdjustWindowRectEx(void *, uint32_t, int, uint32_t);
 int x_AdjustWindowRect(void *r, uint32_t style, int menu) { return w_AdjustWindowRectEx(r, style, menu, 0); }
 

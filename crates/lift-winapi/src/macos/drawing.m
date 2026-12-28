@@ -16,7 +16,6 @@
 //= i32 OffsetRgn(i64, i32, i32)
 //= i32 GetRgnBox(i64, ptr)
 //= i32 SelectClipRgn(i64, i64)
-//= i32 ExcludeClipRect(i64, i32, i32, i32, i32) => 2
 //= i32 IntersectClipRect(i64, i32, i32, i32, i32)
 //= i32 GetClipRgn(i64, i64)
 //= i32 GetClipBox(i64, ptr)
@@ -29,7 +28,6 @@
 //= i32 GetObjectW(i64, i32, ptr)
 //= i32 GetObjectType(i64)
 //= i32 GdiFlush() => 1
-//= i32 GetMapMode(i64) => 1
 //= i32 DPtoLP(i64, ptr, i32)
 //= i32 LPtoDP(i64, ptr, i32)
 //= i32 SetViewportOrgEx(i64, i32, i32, ptr)
@@ -62,31 +60,145 @@
 //= i32 GetDIBits(i64, i64, i32, i32, ptr, ptr, i32)
 //= i32 SetDIBits(i64, i64, i32, i32, ptr, ptr, i32)
 //= i64 CreateDIBitmap(i64, ptr, i32, ptr, ptr, i32)
-//= i32 GetDIBColorTable(i64, i32, i32, ptr) => 0
 //= i64 CreateBrushIndirect(ptr)
 //= i64 CreatePatternBrush(i64)
 //= i64 ExtCreatePen(i32, i32, ptr, i32, ptr)
 //= i64 CreateRoundRectRgn(i32, i32, i32, i32, i32, i32)
 //= i32 FillRgn(i64, i64, i64)
-//= i32 SetDCBrushColor|SetPolyFillMode|SetStretchBltMode|SetMapMode(i64, i32) => 1
-//= i32 SetROP2|GetROP2(i64) => 13
-//= i32 ExtFloodFill(i64, i32, i32, i32, i32) => 0
-//= i32 GdiTransparentBlt(i64, i32, i32, i32, i32, i64, i32, i32, i32, i32, i32)
 //= i32 MaskBlt(i64, i32, i32, i32, i32, i64, i32, i32, i64, i32, i32, i32)
 //= i32 BeginPath|EndPath|WidenPath(i64) => 1
 //= i64 PathToRegion(i64) => 0
 //= i32 EnumFontFamiliesExW(i64, ptr, ptr, i64, i32)
-//= i32 EnumFontFamiliesW(i64, ptr, ptr, i64)
 //= i32 AddFontResourceW(ptr)
 //= i32 RemoveFontResourceW(ptr) => 1
 //= i32 GetFontResourceInfoW(ptr, ptr, ptr, i32) => 0
 //= i32 GetTextFaceW(i64, i32, ptr)
-//= i32 GetOutlineTextMetricsW(i64, i32, ptr) => 0
 //= i32 StartDocW(i64, ptr) => -1
 //= i32 StartPage|EndPage|EndDoc|AbortDoc(i64) => -1
 //= i64 GetEnhMetaFileHeader(i64, i32, ptr) => 0
 //= i32 PlayEnhMetaFile(i64, i64, ptr) => 0
 //= i32 DeleteEnhMetaFile(i64) => 0
+//= i32 ExcludeClipRect(i64, i32, i32, i32, i32)
+//= i32 SetMapMode(i64, i32) => 1
+//= i32 GetMapMode(i64) => 1
+//= i32 SetGraphicsMode(i64, i32) => 1
+//= i32 GetGraphicsMode(i64) => 1
+//= i32 SetLayout(i64, i32) => 0
+//= i32 GetLayout(i64) => 0
+//= i32 GdiSetBatchLimit(i32) => 1
+//= i32 GdiGetBatchLimit() => 1
+//= i32 ExtFloodFill(i64, i32, i32, i32, i32)
+//= i32 FloodFill(i64, i32, i32, i32)
+//= i32 GetBkColor(i64)
+//= i32 GetBkMode(i64)
+//= i32 SetTextAlign(i64, i32)
+//= i32 GetTextAlign(i64)
+//= i32 SetROP2(i64, i32)
+//= i32 GetROP2(i64)
+//= i32 SetPolyFillMode(i64, i32)
+//= i32 GetPolyFillMode(i64)
+//= i32 SetStretchBltMode(i64, i32)
+//= i32 GetStretchBltMode(i64)
+//= i32 SetDCBrushColor(i64, i32)
+//= i32 GetDCBrushColor(i64)
+//= i32 SetDCPenColor(i64, i32)
+//= i32 GetDCPenColor(i64)
+//= i32 SetTextCharacterExtra(i64, i32)
+//= i32 GetTextCharacterExtra(i64)
+//= i32 SetTextJustification(i64, i32, i32) => 1
+//= i32 SetBrushOrgEx(i64, i32, i32, ptr)
+//= i32 GetBrushOrgEx(i64, ptr)
+//= i32 SetWindowOrgEx(i64, i32, i32, ptr)
+//= i32 GetWindowOrgEx(i64, ptr)
+//= i32 GetViewportOrgEx(i64, ptr)
+//= i32 OffsetWindowOrgEx(i64, i32, i32, ptr)
+//= i32 OffsetViewportOrgEx(i64, i32, i32, ptr)
+//= i32 SetWindowExtEx|SetViewportExtEx(i64, i32, i32, ptr) = w_set_extent
+//= i32 GetWindowExtEx|GetViewportExtEx(i64, ptr) = w_get_extent
+//= i32 GetCurrentPositionEx(i64, ptr)
+//= i64 CreateDCA|CreateDCW|CreateICA|CreateICW(ptr, ptr, ptr, ptr) = w_CreateDCW
+//= i32 CancelDC(i64) => 1
+//= i32 SetRectRgn(i64, i32, i32, i32, i32)
+//= i32 CombineRgn(i64, i64, i64, i32)
+//= i32 EqualRgn(i64, i64)
+//= i32 PtInRegion(i64, i32, i32)
+//= i32 RectInRegion(i64, ptr)
+//= i32 PtVisible(i64, i32, i32)
+//= i32 RectVisible(i64, ptr)
+//= i32 ExtSelectClipRgn(i64, i64, i32)
+//= i32 OffsetClipRgn(i64, i32, i32)
+//= i32 PaintRgn(i64, i64)
+//= i32 FrameRgn(i64, i64, i64, i32, i32)
+//= i32 InvertRgn(i64, i64)
+//= i64 CreateEllipticRgn(i32, i32, i32, i32) = w_CreateRectRgn
+//= i64 CreateEllipticRgnIndirect(ptr) = w_CreateRectRgnIndirect
+//= i64 CreatePolygonRgn(ptr, i32, i32)
+//= i32 Arc(i64, i32, i32, i32, i32, i32, i32, i32, i32)
+//= i32 ArcTo(i64, i32, i32, i32, i32, i32, i32, i32, i32)
+//= i32 Chord(i64, i32, i32, i32, i32, i32, i32, i32, i32)
+//= i32 Pie(i64, i32, i32, i32, i32, i32, i32, i32, i32)
+//= i32 PolylineTo(i64, ptr, i32)
+//= i32 PolyBezierTo(i64, ptr, i32)
+//= i32 PolyPolygon(i64, ptr, ptr, i32)
+//= i32 PolyPolyline(i64, ptr, ptr, i32)
+//= i32 GradientFill|GdiGradientFill(i64, ptr, i32, ptr, i32, i32) = w_GradientFill
+//= i64 CreateHatchBrush(i32, i32)
+//= i64 CreateDIBPatternBrushPt(ptr, i32)
+//= i64 CreatePenIndirect(ptr)
+//= i32 TransparentBlt|GdiTransparentBlt(i64, i32, i32, i32, i32, i64, i32, i32, i32, i32, i32) = w_TransparentBlt
+//= i32 StretchDIBits(i64, i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i32, i32)
+//= i32 SetDIBitsToDevice(i64, i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i32)
+//= i32 GetDIBColorTable(i64, i32, i32, ptr)
+//= i32 SetDIBColorTable(i64, i32, i32, ptr)
+//= i32 GetBitmapBits(i64, i32, ptr)
+//= i32 SetBitmapBits(i64, i32, ptr)
+//= i32 GetBitmapDimensionEx(i64, ptr)
+//= i64 CreateDiscardableBitmap(i64, i32, i32) = w_CreateCompatibleBitmap
+//= i64 CreatePalette(ptr)
+//= i64 CreateHalftonePalette(i64)
+//= i64 SelectPalette(i64, i64, i32)
+//= i32 RealizePalette(i64)
+//= i32 UpdateColors(i64) => 1
+//= i32 UnrealizeObject(i64) => 1
+//= i32 ResizePalette(i64, i32)
+//= i32 GetPaletteEntries(i64, i32, i32, ptr)
+//= i32 SetPaletteEntries(i64, i32, i32, ptr)
+//= i32 AnimatePalette(i64, i32, i32, ptr) = w_SetPaletteEntries
+//= i32 GetSystemPaletteEntries(i64, i32, i32, ptr)
+//= i32 GetSystemPaletteUse(i64) => 1
+//= i32 SetSystemPaletteUse(i64, i32) => 1
+//= i32 GetNearestPaletteIndex(i64, i32)
+//= i32 GetNearestColor(i64, i32)
+//= i32 GetTextCharset(i64) => 0
+//= i32 GetTextCharsetInfo(i64, ptr, i32) => 0
+//= i32 GetFontData(i64, i32, i32, ptr, i32) => -1
+//= i32 GetKerningPairsA|GetKerningPairsW(i64, i32, ptr) => 0
+//= i32 GetFontLanguageInfo(i64) => 0
+//= i32 SetMapperFlags(i64, i32) => 0
+//= i32 GetRasterizerCaps(ptr, i32)
+//= i32 GetCharWidth32W|GetCharWidthW(i64, i32, i32, ptr) = w_GetCharWidth32W
+//= i32 GetCharWidth32A|GetCharWidthA(i64, i32, i32, ptr) = w_GetCharWidth32W
+//= i32 GetCharABCWidthsA|GetCharABCWidthsW(i64, i32, i32, ptr) = w_GetCharABCWidthsW
+//= i32 GetTextExtentExPointW(i64, ptr, i32, i32, ptr, ptr, ptr)
+//= i32 GetTextExtentExPointA(i64, ptr, i32, i32, ptr, ptr, ptr)
+//= i32 GetGlyphOutlineA|GetGlyphOutlineW(i64, i32, i32, ptr, i32, ptr, ptr) = w_GetGlyphOutlineW
+//= i32 GetOutlineTextMetricsA|GetOutlineTextMetricsW(i64, i32, ptr) => 0
+//= i32 EnumFontFamiliesW(i64, ptr, ptr, i64)
+//= i32 EnumFontsW(i64, ptr, ptr, i64) = w_EnumFontFamiliesW
+//= i32 EnumFontFamiliesExA(i64, ptr, ptr, i64, i32)
+//= i32 EnumFontFamiliesA(i64, ptr, ptr, i64)
+//= i32 EnumFontsA(i64, ptr, ptr, i64) = w_EnumFontFamiliesA
+//= i64 CreateFontIndirectA(ptr)
+//= i64 CreateFontA(i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, ptr)
+//= i32 TextOutA(i64, i32, i32, ptr, i32)
+//= i32 ExtTextOutA(i64, i32, i32, i32, ptr, ptr, i32, ptr)
+//= i32 DrawTextA(i64, ptr, i32, ptr, i32)
+//= i32 GetTextExtentPoint32A|GetTextExtentPointA(i64, ptr, i32, ptr) = w_GetTextExtentPoint32A
+//= i32 GetTextMetricsA(i64, ptr)
+//= i32 GetTextFaceA(i64, i32, ptr)
+//= i32 GetObjectA(i64, i32, ptr)
+//= i32 AddFontResourceA(ptr)
+//= i32 RemoveFontResourceA(ptr) => 1
 
 #include "windows_api.h"
 
@@ -147,6 +259,7 @@ struct bitmap *new_bitmap(int width, int height, void *bits, int stride, bool bo
 }
 void free_bitmap(struct bitmap *b) {
     if (b && b->owned) free(b->bits);
+    if (b) free(b->palette);
     free(b);
 }
 CGContextRef bitmap_context(struct bitmap *b) {
@@ -180,14 +293,26 @@ handle w_CreateCompatibleBitmap(handle dc, int width, int height) {
     return new_handle(BITMAP, new_bitmap(width, height, NULL, 0, false));
 }
 struct info { uint32_t size; int32_t width, height; uint16_t planes, depth; uint32_t compression, bytes, unused[4]; };
+static uint32_t *colors_of(const struct info *h) {
+    // BITMAPINFOHEADER has more fields than declared: the number of colours is
+    // the first of the last two.
+    uint32_t *c = calloc(256, 4), n = 1u << h->depth, given = h->unused[2];
+    memcpy(c, (const uint8_t *)h + h->size, (given && given < n ? given : n) * 4);
+    return c;
+}
 handle w_CreateDIBSection(handle dc, const struct info *info, uint32_t use, void **bits, handle section, uint32_t offset) {
     // A program that does not ask for the pixels cannot tell how they are kept.
-    if (info->depth != 32 && (bits || info->depth != 24)) {
+    int depth = bits ? info->depth : 32;
+    if (depth != 1 && depth != 4 && depth != 8 && depth != 16 && depth != 24 && depth != 32) {
         if (bits) *bits = NULL;
         bl_error(87);
         return 0;
     }
-    struct bitmap *b = new_bitmap(info->width, abs(info->height), NULL, 0, info->height > 0);
+    struct bitmap *b = new_bitmap(info->width, abs(info->height), NULL, (info->width * depth + 31) / 32 * 4, info->height > 0);
+    b->depth = depth;
+    if (depth <= 8) b->palette = colors_of(info);
+    // The masks of 16 bits follow the header.
+    if (depth == 16 && info->compression == 3) b->green6 = ((const uint32_t *)((const uint8_t *)info + 40))[1] == 0x7e0;
     if (bits) *bits = b->bits;
     return new_handle(BITMAP, b);
 }
@@ -230,6 +355,7 @@ handle new_dc(struct bitmap *b, point origin, rect limits, handle window) {
     d->window = window;
     d->mode = 2;
     d->back = 0xffffff;
+    d->rop = 13, d->fill = d->stretch = 1, d->brush_color = 0xffffff;
     attach(d, b);
     return d->self = new_handle(DC, d);
 }
@@ -391,7 +517,7 @@ int w_DeleteObject(handle h) {
     for (int i = 0; i < 20; i++)
         if (h == w_GetStockObject(i)) return 1;
     int kind = kind_of(h);
-    if (!kind || kind > REGION) return 0;
+    if (!kind || (kind > REGION && kind != PALETTE)) return 0;
     void *o = drop_handle(h);
     if (kind == BITMAP) {
         free_bitmap(o);
@@ -493,8 +619,9 @@ int w_GetTextColor(handle dc) {
 int w_SetViewportOrgEx(handle dc, int x, int y, point *old) {
     struct dc *d = object_of(dc, DC);
     if (!d) return 0;
-    if (old) *old = d->viewport;
-    d->viewport = (point){x, y};
+    if (old) *old = d->viewport_origin;
+    d->viewport_origin = (point){x, y};
+    d->viewport = (point){x - d->window_origin.x, y - d->window_origin.y};
     renew(d);
     return 1;
 }
@@ -535,17 +662,29 @@ static void fill_color(CGContextRef cg, uint32_t c) {
 }
 extern uint32_t w_GetSysColor(int);
 // A brush can also be one more than the number of a system colour.
+// The colour of the stock brush that a device context has.
+static uint32_t dc_brush_color = 0xffffff;
 static bool brush_color(handle h, uint32_t *color) {
     struct brush *b = object_of(h, BRUSH);
-    if (b) *color = b->color;
+    if (h && h == w_GetStockObject(18)) *color = dc_brush_color;
+    else if (b) *color = b->color;
     else if (h && h < 64) *color = w_GetSysColor((int)h - 1);
     else return false;
     return !b || !b->hollow;
 }
+static int combine(handle, int, int, int, int, handle, int, int, int, int, uint32_t, bool, uint32_t);
 int w_FillRect(handle dc, const rect *r, handle brush) {
     WITH_DC(d, dc);
     uint32_t c;
     if (!brush_color(brush, &c)) return 1;
+    if (d->bitmap->depth != 32) {
+        handle old = d->brush;
+        d->brush = brush < 64 ? w_CreateSolidBrush(c) : brush;
+        combine(dc, r->left, r->top, r->right - r->left, r->bottom - r->top, 0, 0, 0, 0, 0, 0xf00021, false, 0);
+        if (brush < 64) w_DeleteObject(d->brush);
+        d->brush = old;
+        return 1;
+    }
     fill_color(d->cg, c);
     CGContextSetShouldAntialias(d->cg, false);
     // Windows leaves the alpha at 0. That only shows with black, which is how
@@ -588,10 +727,11 @@ int w_Ellipse(handle dc, int l, int t, int r, int b) {
     shape(d, CGRectMake(l + 0.5, t + 0.5, r - l - 1, b - t - 1), true);
     return 1;
 }
-static point pen_at;
 int w_MoveToEx(handle dc, int x, int y, point *old) {
-    if (old) *old = pen_at;
-    pen_at = (point){x, y};
+    struct dc *d = object_of(dc, DC);
+    if (!d) return 0;
+    if (old) *old = d->pen_at;
+    d->pen_at = (point){x, y};
     return 1;
 }
 int w_LineTo(handle dc, int x, int y) {
@@ -600,11 +740,11 @@ int w_LineTo(handle dc, int x, int y) {
     if (pen && pen->style != 5) {
         fill_color(d->cg, pen->color);
         CGContextSetLineWidth(d->cg, pen->width);
-        CGContextMoveToPoint(d->cg, pen_at.x + 0.5, pen_at.y + 0.5);
+        CGContextMoveToPoint(d->cg, d->pen_at.x + 0.5, d->pen_at.y + 0.5);
         CGContextAddLineToPoint(d->cg, x + 0.5, y + 0.5);
         CGContextStrokePath(d->cg);
     }
-    pen_at = (point){x, y};
+    d->pen_at = (point){x, y};
     return 1;
 }
 int w_SetPixelV(handle dc, int x, int y, uint32_t c) {
@@ -614,13 +754,14 @@ int w_SetPixelV(handle dc, int x, int y, uint32_t c) {
     return 1;
 }
 uint32_t w_SetPixel(handle dc, int x, int y, uint32_t c) { return w_SetPixelV(dc, x, y, c) ? c : -1; }
+static uint32_t color_at(struct bitmap *, int, int);
 uint32_t w_GetPixel(handle dc, int x, int y) {
     struct dc *d = object_of(dc, DC);
-    if (!d || !d->bitmap || d->bitmap->depth != 32) return -1;
+    if (!d || !d->bitmap) return -1;
     x += d->origin.x + d->viewport.x, y += d->origin.y + d->viewport.y;
     if (x < 0 || y < 0 || x >= d->bitmap->width || y >= d->bitmap->height) return -1;
-    uint8_t *p = pixel(d->bitmap, x, y);
-    return p[2] | p[1] << 8 | p[0] << 16;
+    uint32_t c = color_at(d->bitmap, x, y);
+    return (c >> 16 & 255) | (c & 0xff00) | (c & 255) << 16;
 }
 
 // ---- Copying ---------------------------------------------------------------
@@ -636,10 +777,102 @@ static CGImageRef part_of(struct dc *from, int x, int y, int w, int h) {
     CGImageRelease(all);
     return part;
 }
+// A pixel of any depth as 0xRRGGBB, with the top byte as it is.
+static uint32_t color_at(struct bitmap *b, int x, int y) {
+    const uint8_t *row = b->bits + (size_t)(b->bottom_up ? b->height - 1 - y : y) * b->stride;
+    uint32_t v;
+    switch (b->depth) {
+    case 32: return ((const uint32_t *)row)[x];
+    case 24: return 0xff000000 | row[3 * x + 2] << 16 | row[3 * x + 1] << 8 | row[3 * x];
+    case 16:
+        v = ((const uint16_t *)row)[x];
+        if (b->green6) return 0xff000000 | (v >> 11) * 255 / 31 << 16 | (v >> 5 & 63) * 255 / 63 << 8 | (v & 31) * 255 / 31;
+        return 0xff000000 | (v >> 10 & 31) * 255 / 31 << 16 | (v >> 5 & 31) * 255 / 31 << 8 | (v & 31) * 255 / 31;
+    case 8: v = row[x]; break;
+    case 4: v = row[x / 2] >> (x & 1 ? 0 : 4) & 15; break;
+    case 1: v = row[x / 8] >> (7 - (x & 7)) & 1; break;
+    default: return 0;
+    }
+    return 0xff000000 | (b->palette ? b->palette[v] & 0xffffff : b->depth == 1 ? v * 0xffffff : v * 0x010101);
+}
+static uint32_t nearest(const uint32_t *palette, int n, uint32_t c) {
+    uint32_t best = 0, least = ~0u;
+    for (int i = 0; i < n; i++) {
+        int r = (int)(palette[i] >> 16 & 255) - (int)(c >> 16 & 255), g = (int)(palette[i] >> 8 & 255) - (int)(c >> 8 & 255),
+            b = (int)(palette[i] & 255) - (int)(c & 255);
+        uint32_t far = r * r + g * g + b * b;
+        if (far < least) least = far, best = i;
+    }
+    return best;
+}
+static void set_color_at(struct bitmap *b, int x, int y, uint32_t c) {
+    uint8_t *row = b->bits + (size_t)(b->bottom_up ? b->height - 1 - y : y) * b->stride;
+    uint32_t v = 0;
+    if (b->depth <= 8) v = b->palette ? nearest(b->palette, 1 << b->depth, c) : (c & 0xffffff) != 0 ? (1u << b->depth) - 1 : 0;
+    switch (b->depth) {
+    case 32: ((uint32_t *)row)[x] = c; break;
+    case 24: row[3 * x] = c, row[3 * x + 1] = c >> 8, row[3 * x + 2] = c >> 16; break;
+    case 16:
+        ((uint16_t *)row)[x] = b->green6 ? (c >> 19 & 31) << 11 | (c >> 10 & 63) << 5 | (c >> 3 & 31)
+                                         : (c >> 19 & 31) << 10 | (c >> 11 & 31) << 5 | (c >> 3 & 31);
+        break;
+    case 8: row[x] = v; break;
+    case 4: row[x / 2] = x & 1 ? (row[x / 2] & 0xf0) | v : (row[x / 2] & 15) | v << 4; break;
+    case 1: row[x / 8] = (row[x / 8] & ~(0x80 >> (x & 7))) | v << (7 - (x & 7)); break;
+    }
+}
+static bool brush_color(handle h, uint32_t *color);
+// Copy pixel by pixel, for what CoreGraphics does not do: other depths, and any
+// of the 256 ways to combine source, destination and brush, which the third
+// byte of `op` is a table of. A negative size mirrors.
+static int combine(handle to, int x, int y, int w, int h, handle from, int fx, int fy, int fw, int fh, uint32_t op, bool keyed, uint32_t key) {
+    struct dc *d = object_of(to, DC), *s = object_of(from, DC);
+    if (!d || !d->bitmap || !w || !h) return 0;
+    if (s && !s->bitmap) return 0;
+    uint32_t brush = 0, table = op >> 16 & 255;
+    brush_color(d->brush ?: w_GetStockObject(0), &brush);
+    brush = (brush & 255) << 16 | (brush & 0xff00) | (brush >> 16 & 255);
+    key = (key & 255) << 16 | (key & 0xff00) | (key >> 16 & 255);
+    rect limits = intersect(d->limits, (rect){0, 0, d->bitmap->width, d->bitmap->height});
+    if (d->clipped) limits = intersect(limits, (rect){d->clip.left + d->origin.x, d->clip.top + d->origin.y, d->clip.right + d->origin.x, d->clip.bottom + d->origin.y});
+    int across = abs(w), down = abs(h);
+    // From another place of the same bitmap, the rows must not run into each other.
+    uint32_t *line = s ? malloc((size_t)across * 4) : NULL;
+    bool up = s && s->bitmap == d->bitmap && y + d->origin.y > fy + s->origin.y;
+    for (int n = 0; n < down; n++) {
+        int j = up ? down - 1 - n : n;
+        int ty = (h < 0 ? y + h + 1 + j : y + j) + d->origin.y + d->viewport.y;
+        if (ty < limits.top || ty >= limits.bottom) continue;
+        if (s) {
+            int part = (h < 0) != (fh < 0) ? down - 1 - j : j;
+            int sy = (int)((int64_t)part * abs(fh) / down) + (fh < 0 ? fy + fh + 1 : fy) + s->origin.y + s->viewport.y;
+            for (int i = 0; i < across; i++) {
+                int step = (w < 0) != (fw < 0) ? across - 1 - i : i;
+                int sx = (int)((int64_t)step * abs(fw) / across) + (fw < 0 ? fx + fw + 1 : fx) + s->origin.x + s->viewport.x;
+                bool there = sx >= 0 && sy >= 0 && sx < s->bitmap->width && sy < s->bitmap->height;
+                line[i] = there ? color_at(s->bitmap, sx, sy) : 0;
+            }
+        }
+        for (int i = 0; i < across; i++) {
+            int tx = (w < 0 ? x + w + 1 + i : x + i) + d->origin.x + d->viewport.x;
+            if (tx < limits.left || tx >= limits.right) continue;
+            uint32_t S = s ? line[i] : 0, D = color_at(d->bitmap, tx, ty), result = 0;
+            if (keyed && (S & 0xffffff) == key) continue;
+            if (table == 0xcc) result = S;
+            else
+                for (int k = 0; k < 8; k++)
+                    if (table >> k & 1) result |= (k & 4 ? brush : ~brush) & (k & 2 ? S : ~S) & (k & 1 ? D : ~D);
+            set_color_at(d->bitmap, tx, ty, result | 0xff000000);
+        }
+    }
+    free(line);
+    return 1;
+}
 static int copy(handle to, int x, int y, int w, int h, handle from, int fx, int fy, int fw, int fh, CGBlendMode mode, double alpha) {
     WITH_DC(d, to);
     struct dc *s = object_of(from, DC);
-    if (!s || !s->bitmap || s->bitmap->depth != 32 || w <= 0 || h <= 0) return s != NULL;
+    if (!s || !s->bitmap || w <= 0 || h <= 0) return s != NULL;
+    if (s->bitmap->depth != 32 || d->bitmap->depth != 32) return combine(to, x, y, w, h, from, fx, fy, fw, fh, 0xcc0020, false, 0);
     // What is outside of the source is left alone.
     if (w == fw && h == fh) {
         point o = {s->origin.x + s->viewport.x, s->origin.y + s->viewport.y};
@@ -669,6 +902,9 @@ static int copy(handle to, int x, int y, int w, int h, handle from, int fx, int 
 int w_PatBlt(handle dc, int x, int y, int w, int h, uint32_t op) {
     struct dc *d = object_of(dc, DC);
     if (!d) return 0;
+    op &= 0xffffff;
+    if (op != 0x42 && op != 0xff0062 && op != 0xf00021) return combine(dc, x, y, w, h, 0, 0, 0, 0, 0, op, false, 0);
+    if (d->bitmap && d->bitmap->depth != 32) return combine(dc, x, y, w, h, 0, 0, 0, 0, 0, op, false, 0);
     rect r = {x, y, x + w, y + h};
     handle brush = op == 0x42 ? w_GetStockObject(4) : op == 0xff0062 ? w_GetStockObject(0) : d->brush ?: w_GetStockObject(0);
     return w_FillRect(dc, &r, brush);
@@ -676,9 +912,13 @@ int w_PatBlt(handle dc, int x, int y, int w, int h, uint32_t op) {
 int w_BitBlt(handle to, int x, int y, int w, int h, handle from, int fx, int fy, uint32_t op) {
     op &= 0xffffff;
     if (op == 0x42 || op == 0xff0062 || op == 0xf00021) return w_PatBlt(to, x, y, w, h, op);
+    if (op != 0xcc0020) return combine(to, x, y, w, h, from, fx, fy, w, h, op, false, 0);
     return copy(to, x, y, w, h, from, fx, fy, w, h, kCGBlendModeCopy, 1);
 }
 int w_StretchBlt(handle to, int x, int y, int w, int h, handle from, int fx, int fy, int fw, int fh, uint32_t op) {
+    op &= 0xffffff;
+    if (op == 0x42 || op == 0xff0062 || op == 0xf00021) return w_PatBlt(to, x, y, w, h, op);
+    if (op != 0xcc0020 || w < 0 || h < 0 || fw < 0 || fh < 0) return combine(to, x, y, w, h, from, fx, fy, fw, fh, op, false, 0);
     return copy(to, x, y, w, h, from, fx, fy, fw, fh, kCGBlendModeCopy, 1);
 }
 int w_AlphaBlend(handle to, int x, int y, int w, int h, handle from, int fx, int fy, int fw, int fh, uint32_t blend) {
@@ -715,6 +955,13 @@ static int height_of(struct dc *d) {
 // The corner at the top left is at x and y.
 static void write_line(struct dc *d, int x, int y, const utf16 *s, size_t n) {
     if (!n) return;
+    if (d->align & 1) x = d->pen_at.x, y = d->pen_at.y;
+    int across = d->align & 6 || d->align & 1 ? width_of(d, s, n) : 0;
+    if ((d->align & 6) == 6) x -= across / 2;
+    else if (d->align & 2) x -= across;
+    else if (d->align & 1) d->pen_at.x += across;
+    if ((d->align & 24) == 24) y -= ceil(CTFontGetAscent(font_of(d)));
+    else if (d->align & 8) y -= height_of(d);
     if (d->mode == 2) {
         fill_color(d->cg, d->back);
         CGContextFillRect(d->cg, CGRectMake(x, y, width_of(d, s, n), height_of(d)));
@@ -742,7 +989,10 @@ int w_ExtTextOutW(handle dc, int x, int y, uint32_t options, const rect *r, cons
     }
     CGContextSaveGState(d->cg);
     if (options & 4 && r) CGContextClipToRect(d->cg, cg_rect(*r));
-    if (s) write_line(d, x, y, s, n);
+    if (s && gaps) {
+        // Each character has its distance to the next.
+        for (uint32_t i = 0; i < n; x += gaps[i++]) write_line(d, x, y, s + i, 1);
+    } else if (s) write_line(d, x, y, s, n);
     CGContextRestoreGState(d->cg);
     return 1;
 }
@@ -910,6 +1160,8 @@ int w_RestoreDC(handle dc, int level) {
     if (!d || level < 1 || level > saved_count || saved[level - 1].dc != dc) return 0;
     struct dc s = saved[level - 1].state;
     d->brush = s.brush, d->pen = s.pen, d->font = s.font, d->viewport = s.viewport;
+    d->window_origin = s.window_origin, d->viewport_origin = s.viewport_origin, d->align = s.align, d->pen_at = s.pen_at;
+    d->rop = s.rop, d->fill = s.fill, d->stretch = s.stretch, d->palette = s.palette;
     d->text = s.text, d->back = s.back, d->mode = s.mode;
     d->clipped = s.clipped, d->clip = s.clip;
     saved_count = level - 1;
@@ -935,23 +1187,34 @@ int w_FillRgn(handle dc, handle region, handle brush) {
 
 struct header { uint32_t size; int32_t width, height; uint16_t planes, depth; uint32_t compression, image; int32_t x, y; uint32_t used, important; };
 
-// Copy between a bitmap and rows of 24 or 32 bits laid out as a header says.
+// Rows laid out as a header says, as a bitmap. Not to be freed as one.
+static struct bitmap rows_as(const struct header *h, const void *bits, const uint32_t *palette) {
+    struct bitmap b = {h->width, abs(h->height), (h->width * h->depth + 31) / 32 * 4, h->depth, h->height > 0, false, (uint8_t *)bits, (uint32_t *)palette};
+    if (h->depth == 16 && h->compression == 3) b.green6 = ((const uint32_t *)((const uint8_t *)h + 40))[1] == 0x7e0;
+    return b;
+}
+// Copy between a bitmap and `count` rows from `first` on.
 static int move_bits(struct bitmap *b, uint32_t first, uint32_t count, uint8_t *bits, const struct header *h, bool get) {
-    int depth = h->depth, width = h->width, height = abs(h->height);
-    if (!b || (depth != 24 && depth != 32) || b->depth < 24) return 0;
-    int stride = (width * depth / 8 + 3) & ~3, done = 0;
+    int depth = h->depth, height = abs(h->height), done = 0;
+    if (!b || (depth != 1 && depth != 4 && depth != 8 && depth != 16 && depth != 24 && depth != 32)) return 0;
+    if (h->compression && h->compression != 3) return 0;
+    uint32_t *palette = depth > 8 ? NULL : get ? calloc(256, 4) : colors_of((const struct info *)h);
+    if (palette && get) {
+        for (int i = 0; i < 1 << depth; i++) palette[i] = b->palette && b->depth == depth ? b->palette[i] : i * 0xffu / ((1 << depth) - 1) * 0x010101;
+        memcpy((uint8_t *)h + h->size, palette, 4u << depth);
+    }
+    struct bitmap theirs = rows_as(h, bits, palette);
+    // The first row that is there is not the first of the picture.
+    theirs.bottom_up = false;
     for (uint32_t n = 0; n < count && first + n < (uint32_t)height; n++, done++) {
         int y = h->height > 0 ? height - 1 - (int)(first + n) : (int)(first + n);
         if (y >= b->height) continue;
-        for (int x = 0; x < width && x < b->width; x++) {
-            uint8_t *mine = pixel(b, x, y), *theirs = bits + (size_t)stride * n + x * depth / 8;
-            if (get) memcpy(theirs, mine, depth / 8);
-            else {
-                memcpy(mine, theirs, 3);
-                mine[3] = 255;
-            }
+        for (int x = 0; x < h->width && x < b->width; x++) {
+            if (get) set_color_at(&theirs, x, n, color_at(b, x, y));
+            else set_color_at(b, x, y, color_at(&theirs, x, n) | 0xff000000);
         }
     }
+    free(palette);
     return done;
 }
 int w_GetDIBits(handle dc, handle bitmap, uint32_t first, uint32_t count, void *bits, struct header *h, uint32_t use) {
@@ -972,8 +1235,8 @@ handle w_CreateDIBitmap(handle dc, const struct header *h, uint32_t init, const 
     if (init & 4 && bits) w_SetDIBits(dc, bitmap, 0, abs(info->height), bits, info, use);
     return bitmap;
 }
-int w_GdiTransparentBlt(handle to, int x, int y, int w, int h, handle from, int fx, int fy, int fw, int fh, uint32_t key) {
-    return w_StretchBlt(to, x, y, w, h, from, fx, fy, fw, fh, 0x00cc0020);
+int w_TransparentBlt(handle to, int x, int y, int w, int h, handle from, int fx, int fy, int fw, int fh, uint32_t key) {
+    return combine(to, x, y, w, h, from, fx, fy, fw, fh, 0xcc0020, true, key);
 }
 int w_MaskBlt(handle to, int x, int y, int w, int h, handle from, int fx, int fy, handle mask, int mx, int my, uint32_t op) {
     return w_BitBlt(to, x, y, w, h, from, fx, fy, op);
@@ -982,30 +1245,39 @@ int w_MaskBlt(handle to, int x, int y, int w, int h, handle from, int fx, int fy
 // ---- Fonts -----------------------------------------------------------------
 
 // Programs ask which of these are there; macOS has most under the same names.
-int w_EnumFontFamiliesExW(handle dc, const uint8_t *wanted, uint64_t f, int64_t parameter, uint32_t flags) {
+static int enumerate(const utf16 *face, uint64_t f, int64_t parameter, bool narrow) {
     static const char *const names[] = {"Arial", "Courier New", "Georgia", "Helvetica", "Menlo", "Segoe UI", "Tahoma",
                                         "Times New Roman", "Trebuchet MS", "Verdana"};
     int result = 1;
-    const utf16 *face = wanted ? (const utf16 *)(wanted + 28) : 0;
     for (size_t i = 0; i < sizeof names / sizeof *names && result; i++) {
-        uint8_t font[348] = {0}, metrics[100] = {0};
+        uint8_t *font = calloc(1, 348), *metrics = calloc(1, 100);
         utf16 *name = bl_widen(names[i]);
         bool asked = !face || !*face;
         for (size_t c = 0; !asked && text_lower(face[c]) == text_lower(name[c]); c++)
             if (!face[c]) asked = true;
         if (asked) {
             *(int32_t *)font = -16, *(int32_t *)(font + 16) = 400;
-            memcpy(font + 28, name, (bl_wcslen(name) + 1) * 2);
-            memcpy(font + 92, name, (bl_wcslen(name) + 1) * 2);
+            if (narrow) {
+                strcpy((char *)font + 28, names[i]);
+                strcpy((char *)font + 60, names[i]);
+            } else {
+                memcpy(font + 28, name, (bl_wcslen(name) + 1) * 2);
+                memcpy(font + 92, name, (bl_wcslen(name) + 1) * 2);
+            }
             *(int32_t *)metrics = 19, *(int32_t *)(metrics + 4) = 15, *(int32_t *)(metrics + 8) = 4;
             result = (int)call(f, (uint64_t)font, (uint64_t)metrics, 4, parameter);
         }
         free(name);
+        free(font);
+        free(metrics);
     }
     return result;
 }
+int w_EnumFontFamiliesExW(handle dc, const uint8_t *wanted, uint64_t f, int64_t parameter, uint32_t flags) {
+    return enumerate(wanted ? (const utf16 *)(wanted + 28) : NULL, f, parameter, false);
+}
 int w_EnumFontFamiliesW(handle dc, const utf16 *family, uint64_t f, int64_t parameter) {
-    return w_EnumFontFamiliesExW(dc, 0, f, parameter, 0);
+    return enumerate(family, f, parameter, false);
 }
 int w_AddFontResourceW(const utf16 *file) {
     @autoreleasepool {
@@ -1027,4 +1299,600 @@ int w_GetTextFaceW(handle dc, int room, utf16 *to) {
         to[n] = 0;
         return n + 1;
     }
+}
+
+// ---- More state --------------------------------------------------------------
+
+#define GETTER(name, field) int name(handle dc) { struct dc *d = object_of(dc, DC); return d ? (int)d->field : 0; }
+GETTER(w_GetBkColor, back)
+GETTER(w_GetBkMode, mode)
+SETTER(w_SetTextAlign, align)
+GETTER(w_GetTextAlign, align)
+SETTER(w_SetROP2, rop)
+GETTER(w_GetROP2, rop)
+SETTER(w_SetPolyFillMode, fill)
+GETTER(w_GetPolyFillMode, fill)
+SETTER(w_SetStretchBltMode, stretch)
+GETTER(w_GetStretchBltMode, stretch)
+SETTER(w_SetTextCharacterExtra, gap)
+GETTER(w_GetTextCharacterExtra, gap)
+SETTER(w_SetDCPenColor, pen_color)
+GETTER(w_GetDCPenColor, pen_color)
+GETTER(w_GetDCBrushColor, brush_color)
+int w_SetDCBrushColor(handle dc, uint32_t color) {
+    struct dc *d = object_of(dc, DC);
+    if (!d) return -1;
+    uint32_t old = d->brush_color;
+    d->brush_color = dc_brush_color = color;
+    return old;
+}
+int w_SetBrushOrgEx(handle dc, int x, int y, point *old) {
+    if (old) *old = (point){0, 0};
+    return 1;
+}
+int w_GetBrushOrgEx(handle dc, point *to) {
+    *to = (point){0, 0};
+    return 1;
+}
+int w_SetWindowOrgEx(handle dc, int x, int y, point *old) {
+    struct dc *d = object_of(dc, DC);
+    if (!d) return 0;
+    if (old) *old = d->window_origin;
+    d->window_origin = (point){x, y};
+    d->viewport = (point){d->viewport_origin.x - x, d->viewport_origin.y - y};
+    renew(d);
+    return 1;
+}
+int w_GetWindowOrgEx(handle dc, point *to) {
+    struct dc *d = object_of(dc, DC);
+    if (d) *to = d->window_origin;
+    return d != NULL;
+}
+int w_GetViewportOrgEx(handle dc, point *to) {
+    struct dc *d = object_of(dc, DC);
+    if (d) *to = d->viewport_origin;
+    return d != NULL;
+}
+int w_OffsetWindowOrgEx(handle dc, int x, int y, point *old) {
+    struct dc *d = object_of(dc, DC);
+    return d ? w_SetWindowOrgEx(dc, d->window_origin.x + x, d->window_origin.y + y, old) : 0;
+}
+int w_OffsetViewportOrgEx(handle dc, int x, int y, point *old) {
+    struct dc *d = object_of(dc, DC);
+    return d ? w_SetViewportOrgEx(dc, d->viewport_origin.x + x, d->viewport_origin.y + y, old) : 0;
+}
+// A unit is always a pixel.
+int w_set_extent(handle dc, int x, int y, point *old) {
+    static bool said;
+    if ((x != 1 || y != 1) && !said) said = true, fprintf(stderr, "gdi: scaled coordinates are not implemented\n");
+    if (old) *old = (point){1, 1};
+    return 1;
+}
+int w_get_extent(handle dc, point *to) {
+    *to = (point){1, 1};
+    return 1;
+}
+int w_GetCurrentPositionEx(handle dc, point *to) {
+    struct dc *d = object_of(dc, DC);
+    if (d) *to = d->pen_at;
+    return d != NULL;
+}
+extern uint64_t w_GetDC(uint64_t);
+handle w_CreateDCW(const void *driver, const void *device, const void *port, const void *mode) { return w_GetDC(0); }
+
+// ---- More of regions ------------------------------------------------------------
+
+int w_SetRectRgn(handle h, int l, int t, int r, int b) {
+    rect *o = object_of(h, REGION);
+    if (o) *o = (rect){l, t, r, b};
+    return o != NULL;
+}
+static rect joined(rect a, rect b) {
+    if (complexity(a) == 1) return b;
+    if (complexity(b) == 1) return a;
+    return (rect){MIN(a.left, b.left), MIN(a.top, b.top), MAX(a.right, b.right), MAX(a.bottom, b.bottom)};
+}
+// What is left of `a`, if that is a rectangle, or else all of it.
+static rect without(rect a, rect b) {
+    b = intersect(a, b);
+    if (complexity(b) == 1) return a;
+    bool wide = b.left == a.left && b.right == a.right, high = b.top == a.top && b.bottom == a.bottom;
+    if (wide && high) return (rect){0};
+    if (wide && b.top == a.top) a.top = b.bottom;
+    else if (wide && b.bottom == a.bottom) a.bottom = b.top;
+    else if (high && b.left == a.left) a.left = b.right;
+    else if (high && b.right == a.right) a.right = b.left;
+    return a;
+}
+static rect combined(rect a, rect b, int how) {
+    return how == 1 ? intersect(a, b) : how == 2 || how == 3 ? joined(a, b) : how == 4 ? without(a, b) : a;
+}
+int w_CombineRgn(handle to, handle one, handle two, int how) {
+    rect *t = object_of(to, REGION), *a = object_of(one, REGION), *b = object_of(two, REGION);
+    if (!t || !a || (!b && how != 5)) return 0;
+    *t = combined(*a, b ? *b : *a, how);
+    return complexity(*t);
+}
+int w_ExtSelectClipRgn(handle dc, handle region, int how) {
+    WITH_DC(d, dc);
+    rect *r = object_of(region, REGION);
+    if (!r) return how == 5 ? w_SelectClipRgn(dc, 0) : 0;
+    rect all = {-0x8000, -0x8000, 0x7fff, 0x7fff}, old = d->clipped ? d->clip : all;
+    d->clip = how == 5 ? *r : combined(old, *r, how);
+    d->clipped = true;
+    renew(d);
+    return complexity(d->clip);
+}
+int w_ExcludeClipRect(handle dc, int l, int t, int r, int b) {
+    WITH_DC(d, dc);
+    rect old = d->clipped ? d->clip : (rect){-d->origin.x, -d->origin.y, d->bitmap->width - d->origin.x, d->bitmap->height - d->origin.y};
+    d->clip = without(old, (rect){l + d->viewport.x, t + d->viewport.y, r + d->viewport.x, b + d->viewport.y});
+    d->clipped = true;
+    renew(d);
+    return complexity(d->clip);
+}
+int w_OffsetClipRgn(handle dc, int x, int y) {
+    WITH_DC(d, dc);
+    d->clip = (rect){d->clip.left + x, d->clip.top + y, d->clip.right + x, d->clip.bottom + y};
+    renew(d);
+    return complexity(d->clip);
+}
+int w_EqualRgn(handle one, handle two) {
+    rect *a = object_of(one, REGION), *b = object_of(two, REGION);
+    return a && b && !memcmp(a, b, sizeof *a);
+}
+static bool holds(const rect *r, int x, int y) { return r && x >= r->left && x < r->right && y >= r->top && y < r->bottom; }
+int w_PtInRegion(handle h, int x, int y) { return holds(object_of(h, REGION), x, y); }
+int w_RectInRegion(handle h, const rect *r) {
+    rect *o = object_of(h, REGION);
+    return o && complexity(intersect(*o, *r)) == 2;
+}
+int w_PtVisible(handle dc, int x, int y) {
+    rect r;
+    return w_GetClipBox(dc, &r) && holds(&r, x, y);
+}
+int w_RectVisible(handle dc, const rect *r) {
+    rect c;
+    return w_GetClipBox(dc, &c) && complexity(intersect(c, *r)) == 2;
+}
+int w_PaintRgn(handle dc, handle region) {
+    struct dc *d = object_of(dc, DC);
+    return d ? w_FillRgn(dc, region, d->brush ?: w_GetStockObject(0)) : 0;
+}
+int w_FrameRgn(handle dc, handle region, handle brush, int width, int height) {
+    rect r;
+    if (!w_GetRgnBox(region, &r)) return 0;
+    rect edges[4] = {{r.left, r.top, r.right, r.top + height}, {r.left, r.bottom - height, r.right, r.bottom},
+                     {r.left, r.top, r.left + width, r.bottom}, {r.right - width, r.top, r.right, r.bottom}};
+    for (int i = 0; i < 4; i++) w_FillRect(dc, &edges[i], brush);
+    return 1;
+}
+int w_InvertRgn(handle dc, handle region) {
+    rect r;
+    return w_GetRgnBox(region, &r) ? w_PatBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x550009) : 0;
+}
+handle w_CreatePolygonRgn(const point *p, int n, int mode) {
+    rect r = {0x7fffffff, 0x7fffffff, -0x7fffffff, -0x7fffffff};
+    for (int i = 0; i < n; i++) r = (rect){MIN(r.left, p[i].x), MIN(r.top, p[i].y), MAX(r.right, p[i].x), MAX(r.bottom, p[i].y)};
+    return n > 0 ? w_CreateRectRgnIndirect(&r) : 0;
+}
+
+// ---- More shapes ---------------------------------------------------------------
+
+// Part of an ellipse, from the ray through one point to that through another,
+// against the clock. `how`: a an arc, c closed by a line, p by the centre.
+static int part_of_ellipse(handle dc, int l, int t, int r, int b, int x1, int y1, int x2, int y2, int how) {
+    WITH_DC(d, dc);
+    double w = (r - l) / 2.0, h = (b - t) / 2.0, x = l + w, y = t + h;
+    if (w <= 0 || h <= 0) return 0;
+    double from = atan2((y1 - y) / h, (x1 - x) / w), to = atan2((y2 - y) / h, (x2 - x) / w);
+    CGMutablePathRef path = CGPathCreateMutable();
+    CGAffineTransform m = CGAffineTransformMake(w, 0, 0, h, x, y);
+    if (how == 'p') CGPathMoveToPoint(path, NULL, x, y);
+    if (how == 't') CGPathMoveToPoint(path, NULL, d->pen_at.x + 0.5, d->pen_at.y + 0.5);
+    CGPathAddArc(path, &m, 0, 0, 1, from, to, true);
+    if (how == 'p' || how == 'c') CGPathCloseSubpath(path);
+    if (how == 't') d->pen_at = (point){x + w * cos(to), y + h * sin(to)};
+    finish_shape(d, d->cg, path, how == 'p' || how == 'c');
+    CGPathRelease(path);
+    return 1;
+}
+int w_Arc(handle dc, int l, int t, int r, int b, int x1, int y1, int x2, int y2) { return part_of_ellipse(dc, l, t, r, b, x1, y1, x2, y2, 'a'); }
+int w_ArcTo(handle dc, int l, int t, int r, int b, int x1, int y1, int x2, int y2) { return part_of_ellipse(dc, l, t, r, b, x1, y1, x2, y2, 't'); }
+int w_Chord(handle dc, int l, int t, int r, int b, int x1, int y1, int x2, int y2) { return part_of_ellipse(dc, l, t, r, b, x1, y1, x2, y2, 'c'); }
+int w_Pie(handle dc, int l, int t, int r, int b, int x1, int y1, int x2, int y2) { return part_of_ellipse(dc, l, t, r, b, x1, y1, x2, y2, 'p'); }
+static int points_from_here(handle dc, const point *at, int n, int kind) {
+    struct dc *d = object_of(dc, DC);
+    if (!d || n < 1) return 0;
+    point *all = malloc((n + 1) * sizeof *all);
+    all[0] = d->pen_at;
+    memcpy(all + 1, at, n * sizeof *all);
+    int done = points(dc, all, n + 1, kind);
+    d->pen_at = at[n - 1];
+    free(all);
+    return done;
+}
+int w_PolylineTo(handle dc, const point *at, int n) { return points_from_here(dc, at, n, 'l'); }
+int w_PolyBezierTo(handle dc, const point *at, int n) { return points_from_here(dc, at, n, 'b'); }
+int w_PolyPolyline(handle dc, const point *at, const uint32_t *counts, uint32_t n) {
+    for (uint32_t i = 0; i < n; at += counts[i++]) points(dc, at, counts[i], 'l');
+    return 1;
+}
+int w_PolyPolygon(handle dc, const point *at, const int *counts, int n) {
+    WITH_DC(d, dc);
+    CGMutablePathRef path = CGPathCreateMutable();
+    for (int i = 0; i < n; at += counts[i++])
+        for (int k = 0; k < counts[i]; k++) {
+            if (k) CGPathAddLineToPoint(path, NULL, at[k].x + 0.5, at[k].y + 0.5);
+            else CGPathMoveToPoint(path, NULL, at[k].x + 0.5, at[k].y + 0.5);
+            if (k == counts[i] - 1) CGPathCloseSubpath(path);
+        }
+    finish_shape(d, d->cg, path, true);
+    CGPathRelease(path);
+    return 1;
+}
+struct corner { int x, y; uint16_t red, green, blue, alpha; };
+int w_GradientFill(handle dc, const struct corner *v, uint32_t count, const uint32_t *mesh, uint32_t n, uint32_t mode) {
+    WITH_DC(d, dc);
+    if (mode > 1) {
+        static bool said;
+        if (!said) said = true, fprintf(stderr, "gdi: triangles with gradients are not implemented\n");
+        return 0;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        if (mesh[2 * i] >= count || mesh[2 * i + 1] >= count) return 0;
+        struct corner a = v[mesh[2 * i]], b = v[mesh[2 * i + 1]];
+        CGFloat colors[8] = {a.red / 65535.0, a.green / 65535.0, a.blue / 65535.0, 1, b.red / 65535.0, b.green / 65535.0, b.blue / 65535.0, 1};
+        CGGradientRef g = CGGradientCreateWithColorComponents(rgb(), colors, NULL, 2);
+        CGContextSaveGState(d->cg);
+        CGContextClipToRect(d->cg, CGRectStandardize(CGRectMake(a.x, a.y, b.x - a.x, b.y - a.y)));
+        CGContextDrawLinearGradient(d->cg, g, CGPointMake(a.x, a.y), mode ? CGPointMake(a.x, b.y) : CGPointMake(b.x, a.y), 0);
+        CGContextRestoreGState(d->cg);
+        CGGradientRelease(g);
+    }
+    return 1;
+}
+int w_ExtFloodFill(handle dc, int x, int y, uint32_t color, uint32_t how) {
+    struct dc *d = object_of(dc, DC);
+    if (!d || !d->bitmap) return 0;
+    struct bitmap *b = d->bitmap;
+    x += d->origin.x + d->viewport.x, y += d->origin.y + d->viewport.y;
+    rect limits = intersect(d->limits, (rect){0, 0, b->width, b->height});
+    uint32_t wanted = (color & 255) << 16 | (color & 0xff00) | (color >> 16 & 255), brush = 0;
+    brush_color(d->brush ?: w_GetStockObject(0), &brush);
+    brush = 0xff000000 | (brush & 255) << 16 | (brush & 0xff00) | (brush >> 16 & 255);
+    // 0 fills up to the colour, 1 what has the colour.
+#define FILLS(x, y) (holds(&limits, x, y) && !seen[(size_t)(y) * b->width + (x)] && ((color_at(b, x, y) & 0xffffff) == wanted) == (how != 0))
+    uint8_t *seen = calloc((size_t)b->width * b->height ?: 1, 1);
+    point *stack = malloc(sizeof *stack * 64);
+    size_t used = 0, room = 64;
+    bool any = FILLS(x, y);
+    if (any) stack[used++] = (point){x, y}, seen[(size_t)y * b->width + x] = 1;
+    while (used) {
+        point p = stack[--used];
+        set_color_at(b, p.x, p.y, brush);
+        point next[4] = {{p.x + 1, p.y}, {p.x - 1, p.y}, {p.x, p.y + 1}, {p.x, p.y - 1}};
+        if (used + 4 > room) stack = realloc(stack, (room *= 2) * sizeof *stack);
+        for (int i = 0; i < 4; i++)
+            if (FILLS(next[i].x, next[i].y)) seen[(size_t)next[i].y * b->width + next[i].x] = 1, stack[used++] = next[i];
+    }
+    free(seen);
+    free(stack);
+    return any;
+}
+int w_FloodFill(handle dc, int x, int y, uint32_t color) { return w_ExtFloodFill(dc, x, y, color, 0); }
+
+// Patterns are not drawn: hatching is its colour, others a middle grey.
+handle w_CreateHatchBrush(int hatch, uint32_t color) { return new_brush(color, false); }
+handle w_CreateDIBPatternBrushPt(const void *dib, uint32_t use) { return new_brush(0x808080, false); }
+handle w_CreatePenIndirect(const uint32_t *p) { return w_CreatePen(p[0], p[1], p[3]); }
+
+// ---- More bits -----------------------------------------------------------------
+
+int w_StretchDIBits(handle dc, int x, int y, int w, int h, int fx, int fy, int fw, int fh, const void *bits, const struct header *info,
+                    uint32_t use, uint32_t op) {
+    if (!bits || (info->compression && info->compression != 3)) return 0;
+    uint32_t *palette = info->depth <= 8 ? colors_of((const struct info *)info) : NULL;
+    struct bitmap from = rows_as(info, bits, palette);
+    struct bitmap *b = new_bitmap(from.width, from.height, NULL, 0, false);
+    for (int j = 0; j < from.height; j++)
+        for (int i = 0; i < from.width; i++) ((uint32_t *)(b->bits + (size_t)j * b->stride))[i] = color_at(&from, i, j) | 0xff000000;
+    free(palette);
+    handle memory = new_dc(b, (point){0, 0}, (rect){0, 0, b->width, b->height}, 0);
+    // Rows count from the bottom of the picture if it is kept that way.
+    if (info->height > 0) fy = from.height - fy - fh;
+    int done = w_StretchBlt(dc, x, y, w, h, memory, fx, fy, fw, fh, op);
+    delete_dc(memory);
+    free_bitmap(b);
+    return done ? from.height : 0;
+}
+int w_SetDIBitsToDevice(handle dc, int x, int y, uint32_t w, uint32_t h, int fx, int fy, uint32_t first, uint32_t count, const void *bits,
+                        const struct header *info, uint32_t use) {
+    if (!first && count >= (uint32_t)abs(info->height)) return w_StretchDIBits(dc, x, y, w, h, fx, fy, w, h, bits, info, use, 0xcc0020);
+    // A band of the picture.
+    struct { struct header h; uint32_t colors[256]; } part;
+    size_t size = MIN(sizeof part, info->size + (info->depth <= 8 ? 4u << info->depth : 12));
+    memcpy(&part, info, size);
+    part.h.height = info->height > 0 ? (int)count : -(int)count;
+    int top = info->height > 0 ? info->height - (int)(first + count) : (int)first;
+    return w_StretchDIBits(dc, x, y + top, w, count, fx, 0, w, count, bits, &part.h, use, 0xcc0020) ? count : 0;
+}
+int w_GetDIBColorTable(handle dc, uint32_t first, uint32_t n, uint32_t *to) {
+    struct dc *d = object_of(dc, DC);
+    if (!d || !d->bitmap || !d->bitmap->palette || first >= 256) return 0;
+    n = MIN(n, 256 - first);
+    memcpy(to, d->bitmap->palette + first, n * 4);
+    return n;
+}
+int w_SetDIBColorTable(handle dc, uint32_t first, uint32_t n, const uint32_t *from) {
+    struct dc *d = object_of(dc, DC);
+    if (!d || !d->bitmap || !d->bitmap->palette || first >= 256) return 0;
+    n = MIN(n, 256 - first);
+    memcpy(d->bitmap->palette + first, from, n * 4);
+    return n;
+}
+int w_GetBitmapBits(handle h, int size, void *to) {
+    struct bitmap *b = object_of(h, BITMAP);
+    if (!b) return 0;
+    int all = b->stride * b->height;
+    if (!to) return all;
+    size = MIN(size, all);
+    memcpy(to, b->bits, size);
+    return size;
+}
+int w_SetBitmapBits(handle h, uint32_t size, const void *from) {
+    struct bitmap *b = object_of(h, BITMAP);
+    if (!b) return 0;
+    size = MIN(size, (uint32_t)(b->stride * b->height));
+    memcpy(b->bits, from, size);
+    return size;
+}
+int w_GetBitmapDimensionEx(handle h, point *to) {
+    *to = (point){0, 0};
+    return object_of(h, BITMAP) != NULL;
+}
+
+// ---- Palettes -------------------------------------------------------------------
+
+// The screen has no palette, but programs keep theirs in these.
+struct palette { uint32_t count, colors[256]; };
+static void twenty(uint32_t *c) {
+    static const uint32_t first[10] = {0, 0x80, 0x8000, 0x8080, 0x800000, 0x800080, 0x808000, 0xc0c0c0, 0xc0dcc0, 0xf0caa6};
+    static const uint32_t last[10] = {0xf0fbff, 0xa4a0a0, 0x808080, 0xff, 0xff00, 0xffff, 0xff0000, 0xff00ff, 0xffff00, 0xffffff};
+    memcpy(c, first, 40), memcpy(c + 246, last, 40);
+}
+handle w_CreatePalette(const uint16_t *from) {
+    struct palette *p = calloc(1, sizeof *p);
+    p->count = MIN(from[1], 256);
+    memcpy(p->colors, from + 2, p->count * 4);
+    return new_handle(PALETTE, p);
+}
+handle w_CreateHalftonePalette(handle dc) {
+    struct palette *p = calloc(1, sizeof *p);
+    p->count = 256;
+    for (int i = 0; i < 216; i++) p->colors[10 + i] = (i % 6) * 51 | (i / 6 % 6) * 51 << 8 | (i / 36) * 51 << 16;
+    twenty(p->colors);
+    return new_handle(PALETTE, p);
+}
+handle w_SelectPalette(handle dc, handle palette, int background) {
+    struct dc *d = object_of(dc, DC);
+    if (!d || !object_of(palette, PALETTE)) return d && palette == w_GetStockObject(15) ? palette : 0;
+    handle old = d->palette ?: w_GetStockObject(15);
+    d->palette = palette;
+    return old;
+}
+int w_RealizePalette(handle dc) { return 0; }
+int w_ResizePalette(handle h, uint32_t n) {
+    struct palette *p = object_of(h, PALETTE);
+    if (!p || n > 256) return 0;
+    p->count = n;
+    return 1;
+}
+int w_GetPaletteEntries(handle h, uint32_t first, uint32_t n, uint32_t *to) {
+    struct palette *p = object_of(h, PALETTE);
+    if (!p) return 0;
+    if (!to) return p->count;
+    if (first >= p->count) return 0;
+    n = MIN(n, p->count - first);
+    memcpy(to, p->colors + first, n * 4);
+    return n;
+}
+int w_SetPaletteEntries(handle h, uint32_t first, uint32_t n, const uint32_t *from) {
+    struct palette *p = object_of(h, PALETTE);
+    if (!p || first >= p->count) return 0;
+    n = MIN(n, p->count - first);
+    memcpy(p->colors + first, from, n * 4);
+    return n;
+}
+int w_GetSystemPaletteEntries(handle dc, uint32_t first, uint32_t n, uint32_t *to) {
+    uint32_t all[256] = {0};
+    twenty(all);
+    if (first >= 256) return 0;
+    n = MIN(n, 256 - first);
+    if (to) memcpy(to, all + first, n * 4);
+    return n;
+}
+int w_GetNearestPaletteIndex(handle h, uint32_t color) {
+    struct palette *p = object_of(h, PALETTE);
+    return p ? nearest(p->colors, p->count, color) : -1;
+}
+int w_GetNearestColor(handle dc, uint32_t color) { return color & 0xffffff; }
+
+// ---- More of text -----------------------------------------------------------------
+
+int w_GetRasterizerCaps(uint16_t *to, uint32_t size) {
+    memcpy(to, (uint16_t[]){6, 3, 9}, MIN(size, 6));
+    return 1;
+}
+int w_GetCharWidth32W(handle dc, uint32_t first, uint32_t last, int *to) {
+    WITH_DC(d, dc);
+    for (uint32_t c = first; c <= last; c++) to[c - first] = width_of(d, (const utf16[]){c}, 1);
+    return 1;
+}
+int w_GetCharABCWidthsW(handle dc, uint32_t first, uint32_t last, int *to) {
+    WITH_DC(d, dc);
+    for (uint32_t c = first; c <= last; c++, to += 3) to[0] = 0, to[1] = width_of(d, (const utf16[]){c}, 1), to[2] = 0;
+    return 1;
+}
+int w_GetTextExtentExPointW(handle dc, const utf16 *s, int n, int room, int *fits, int *widths, point *size) {
+    WITH_DC(d, dc);
+    int count = 0;
+    for (int i = 0; i < n && (fits || widths); i++) {
+        int w = width_of(d, s, i + 1);
+        if (fits && w > room) break;
+        if (widths) widths[i] = w;
+        count++;
+    }
+    if (fits) *fits = count;
+    *size = (point){width_of(d, s, n), height_of(d)};
+    return 1;
+}
+struct glyph { uint32_t width, height; point origin; int16_t next, down; };
+uint32_t w_GetGlyphOutlineW(handle dc, uint32_t character, uint32_t format, struct glyph *g, uint32_t size, uint8_t *to, const void *turn) {
+    struct dc *d = object_of(dc, DC);
+    uint32_t what = format & 0x7f;
+    if (!d || (what > 1 && (what < 4 || what > 6))) return -1;
+    CTFontRef f = font_of(d);
+    CGGlyph id = character;
+    if (!(format & 0x80)) {
+        UniChar c = character;
+        CTFontGetGlyphsForCharacters(f, &c, &id, 1);
+    }
+    CGSize advance;
+    CTFontGetAdvancesForGlyphs(f, kCTFontOrientationHorizontal, &id, &advance, 1);
+    CGRect box = CTFontGetBoundingRectsForGlyphs(f, kCTFontOrientationHorizontal, &id, NULL, 1);
+    int l = floor(box.origin.x), b = floor(box.origin.y), r = ceil(CGRectGetMaxX(box)), t = ceil(CGRectGetMaxY(box));
+    int w = MAX(r - l, 1), h = MAX(t - b, 1);
+    *g = (struct glyph){w, h, {l, t}, lround(advance.width), 0};
+    int stride = what == 1 ? (w + 31) / 32 * 4 : (w + 3) & ~3;
+    if (!what) return 0;
+    if (!to || !size) return stride * h;
+    if (size < (uint32_t)(stride * h)) return -1;
+    uint8_t *grey = calloc(h, w);
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceGray();
+    CGContextRef cg = CGBitmapContextCreate(grey, w, h, 8, w, space, kCGImageAlphaNone);
+    CGContextSetGrayFillColor(cg, 1, 1);
+    CGContextSetShouldAntialias(cg, what != 1);
+    CGPoint at = {-l, -b};
+    CTFontDrawGlyphs(f, &id, &at, 1, cg);
+    CGContextRelease(cg);
+    CGColorSpaceRelease(space);
+    memset(to, 0, stride * h);
+    int levels = what == 4 ? 4 : what == 5 ? 16 : 64;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            uint8_t v = grey[y * w + x];
+            if (what != 1) to[y * stride + x] = v * levels / 255;
+            else if (v >= 128) to[y * stride + x / 8] |= 0x80 >> (x & 7);
+        }
+    free(grey);
+    return stride * h;
+}
+
+// ---- The functions of 8-bit text ----------------------------------------------------
+
+// `n` characters as UTF-16; `n` becomes the number of those.
+static utf16 *wide_text(const char *s, int *n) {
+    if (*n < 0) *n = strlen(s);
+    char *copy = malloc(*n + 1);
+    memcpy(copy, s, *n);
+    copy[*n] = 0;
+    utf16 *w = bl_widen(copy);
+    free(copy);
+    *n = bl_wcslen(w);
+    return w;
+}
+handle w_CreateFontIndirectA(const uint8_t *logfont) {
+    uint8_t wide[92] = {0};
+    char face[33] = {0};
+    memcpy(wide, logfont, 28);
+    memcpy(face, logfont + 28, 32);
+    utf16 *w = bl_widen(face);
+    memcpy(wide + 28, w, MIN(bl_wcslen(w), 31) * 2);
+    free(w);
+    return w_CreateFontIndirectW(wide);
+}
+handle w_CreateFontA(int height, int width, int escapement, int orientation, int weight, uint32_t italic, uint32_t underline,
+                     uint32_t strike, uint32_t charset, uint32_t out, uint32_t clip, uint32_t quality, uint32_t pitch, const char *face) {
+    utf16 *w = bl_widen(face ? face : "");
+    handle h = w_CreateFontW(height, width, escapement, orientation, weight, italic, underline, strike, charset, out, clip, quality, pitch, w);
+    free(w);
+    return h;
+}
+int w_TextOutA(handle dc, int x, int y, const char *s, int n) {
+    utf16 *w = wide_text(s, &n);
+    int r = w_TextOutW(dc, x, y, w, n);
+    free(w);
+    return r;
+}
+int w_ExtTextOutA(handle dc, int x, int y, uint32_t options, const rect *area, const char *s, uint32_t count, const int *gaps) {
+    int n = s ? count : 0;
+    utf16 *w = s ? wide_text(s, &n) : NULL;
+    int r = w_ExtTextOutW(dc, x, y, options, area, w, n, gaps);
+    free(w);
+    return r;
+}
+int w_DrawTextA(handle dc, const char *s, int n, rect *area, uint32_t flags) {
+    utf16 *w = wide_text(s, &n);
+    int r = w_DrawTextW(dc, w, n, area, flags);
+    free(w);
+    return r;
+}
+int w_GetTextExtentPoint32A(handle dc, const char *s, int n, point *to) {
+    utf16 *w = wide_text(s, &n);
+    int r = w_GetTextExtentPoint32W(dc, w, n, to);
+    free(w);
+    return r;
+}
+int w_GetTextExtentExPointA(handle dc, const char *s, int n, int room, int *fits, int *widths, point *size) {
+    utf16 *w = wide_text(s, &n);
+    int r = w_GetTextExtentExPointW(dc, w, n, room, fits, widths, size);
+    free(w);
+    return r;
+}
+int w_GetTextMetricsA(handle dc, uint8_t *to) {
+    int32_t wide[15];
+    if (!w_GetTextMetricsW(dc, wide)) return 0;
+    memcpy(to, wide, 44);
+    // The first, last, default and break characters, and five single bytes.
+    memcpy(to + 44, (uint8_t[12]){32, 255, 31, 32}, 12);
+    return 1;
+}
+int w_GetTextFaceA(handle dc, int room, char *to) {
+    utf16 w[64];
+    if (!w_GetTextFaceW(dc, 64, w)) return 0;
+    char *s = bl_narrow(w);
+    int n = strlen(s) + 1;
+    if (to && room > 0) snprintf(to, room, "%s", s), n = MIN(n, room);
+    free(s);
+    return n;
+}
+int w_GetObjectA(handle h, int size, void *to) {
+    if (kind_of(h) != FONT) return w_GetObjectW(h, size, to);
+    if (!to) return 60;
+    uint8_t wide[94] = {0}, narrow[60] = {0};
+    w_GetObjectW(h, 92, wide);
+    memcpy(narrow, wide, 28);
+    char *face = bl_narrow((const utf16 *)(wide + 28));
+    snprintf((char *)narrow + 28, 32, "%s", face);
+    free(face);
+    size = MIN(size, 60);
+    memcpy(to, narrow, size);
+    return size;
+}
+static int enumerate_narrow(const char *face, uint64_t f, int64_t parameter) {
+    utf16 *w = face ? bl_widen(face) : NULL;
+    int r = enumerate(w, f, parameter, true);
+    free(w);
+    return r;
+}
+int w_EnumFontFamiliesExA(handle dc, const char *wanted, uint64_t f, int64_t parameter, uint32_t flags) {
+    return enumerate_narrow(wanted ? wanted + 28 : NULL, f, parameter);
+}
+int w_EnumFontFamiliesA(handle dc, const char *family, uint64_t f, int64_t parameter) { return enumerate_narrow(family, f, parameter); }
+int w_AddFontResourceA(const char *file) {
+    utf16 *w = bl_widen(file);
+    int r = w_AddFontResourceW(w);
+    free(w);
+    return r;
 }

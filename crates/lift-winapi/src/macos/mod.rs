@@ -3,11 +3,12 @@
 use crate::{Family, System};
 
 macro_rules! families {
-    ($($name:literal, $file:literal, $what:literal, $links:literal, $group:literal;)*) => {
+    ($($name:literal, $file:literal $(+ $more:literal)* $(shares $shares:literal)?, $what:literal, $links:literal, $group:literal;)*) => {
         &[$(Family {
             name: $name,
             what: $what,
-            source: include_str!($file),
+            source: concat!(include_str!($file) $(, include_str!($more))*),
+            shares: concat!($(include_str!($shares))?),
             links: $links,
             group: $group,
         },)*]
@@ -30,9 +31,10 @@ pub static MACOS32: System = System {
     header: ("windows_api.h", include_str!("windows_api.h")),
     families: families! {
         "win32-kernel", "win32/kernel.c", "kernel32 for 32-bit programs", "", "";
-        "win32-user", "win32/user.c", "user32, gdi32, shell32 and advapi32 for 32-bit programs", "", "";
+        "win32-user", "win32/user.c", "user32, shell32 and advapi32 for 32-bit programs", "", "";
+        "win32-gdi", "win32/gdi.m" shares "drawing.m", "GDI for 32-bit programs", "", "";
         "win32-dinput", "win32/dinput.m", "DirectInput 8 for 32-bit programs", "", "";
-        "win32-d3d8", "win32/d3d8.m", "Direct3D 8 to Metal for 32-bit programs", "-framework Metal -framework QuartzCore", "";
+        "win32-d3d8", "win32/d3d8.m" + "win32/d3d9.m" shares "d3d9.m", "Direct3D 8 and 9 to Metal for 32-bit programs", "-framework Metal -framework QuartzCore", "";
         "win32-dsound", "win32/dsound.m", "DirectSound 8 for 32-bit programs", "-framework AudioToolbox", "";
     },
     support: families! {

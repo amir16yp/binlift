@@ -376,7 +376,9 @@ impl<'a> Path<'a> {
                 (leaf, ty, false)
             }
             (Some(_), Some(_)) => {
-                let Some((at, ty, below)) = self.checked_values(&[target, mode]).into_iter().next() else {
+                let roots = [target, mode];
+                let bounded_by = self.checked_values(&roots).into_iter().next();
+                let Some((at, ty, below)) = bounded_by.or_else(|| self.masked_values(&roots).into_iter().next()) else {
                     return self.through_table(i.at, target, mode);
                 };
                 cone = below;
@@ -609,7 +611,30 @@ impl<'a> Path<'a> {
         // The latest one is the closest to the jump.
         checked.sort_by_key(|c| std::cmp::Reverse(c.0));
         checked.dedup_by_key(|c| c.0);
-        let all = checked.into_iter().filter_map(|(value, ty)| {
+        self.cuts(roots, checked)
+    }
+
+    /// Like [`Self::checked_values`], for a mask of low bits, which bounds what
+    /// it gives whatever goes into it, such as a carry rotated in.
+    fn masked_values(&self, roots: &[Id]) -> Vec<(Id, Ty, BTreeSet<Id>)> {
+        let cone = roots.iter().flat_map(|&r| self.cone(r));
+        let masked = cone.filter_map(|i| match self.nodes[i] {
+            Node::Bin(BinOp::And, ty, _, c) => {
+                let low = self.constant(c).filter(|&c| c < MAX_INDEX && c & (c + 1) == 0);
+                low.map(|_| (i, ty))
+            }
+            _ => None,
+        });
+        let mut masked: Vec<(Id, Ty)> = masked.collect();
+        masked.sort_by_key(|c| std::cmp::Reverse(c.0));
+        masked.dedup_by_key(|c| c.0);
+        self.cuts(roots, masked)
+    }
+
+    /// Those of `values` that are all `roots` depend on, each with what the
+    /// roots then consist of.
+    fn cuts(&self, roots: &[Id], values: Vec<(Id, Ty)>) -> Vec<(Id, Ty, BTreeSet<Id>)> {
+        let all = values.into_iter().filter_map(|(value, ty)| {
             let mut below = BTreeSet::new();
             let mut work = roots.to_vec();
             while let Some(i) = work.pop() {

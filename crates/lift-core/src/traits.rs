@@ -98,6 +98,16 @@ impl CodeSource for Image {
 pub trait Architecture: Sync {
     fn isa(&self) -> Isa;
     fn registers(&self) -> &'static [RegDesc];
+    /// A helper that lifted code is to inline: what to call instead of it, and
+    /// the IR that defines that.
+    fn inline(&self, _helper: &str) -> Option<(&'static str, &'static str)> {
+        None
+    }
+    /// The condition flags this call of a helper reads out of the CPU state,
+    /// and those it is certain to set there.
+    fn flag_effects(&self, _helper: &str, _args: &[crate::Val]) -> (&'static [RegId], &'static [RegId]) {
+        (&[], &[])
+    }
     fn layout(&self) -> StateLayout;
     /// Register that receives return addresses, if any.
     fn link_register(&self) -> Option<RegId>;
@@ -117,6 +127,12 @@ pub trait Architecture: Sync {
     /// A word that is certainly not code, such as a pointer, so that walking
     /// stops rather than run into the data after a call that never returns.
     fn is_data(&self, _code: &dyn CodeSource, _at: CodeAddr) -> bool {
+        false
+    }
+    /// Memory that the file leaves empty, so that walking stops rather than
+    /// run through all of it. Packed programs jump to where they will have
+    /// unpacked their code.
+    fn is_empty(&self, _code: &dyn CodeSource, _at: CodeAddr) -> bool {
         false
     }
     /// The address the bus uses for a load. By default the low bits are ignored,
@@ -196,6 +212,18 @@ pub trait Platform: Sync {
     /// does not describe.
     fn may_switch(&self, _image: &Image, _from: u64, _to: u64) -> bool {
         false
+    }
+    /// LLVM definitions of `@bl_load8/16/32(ptr, i64)` and
+    /// `@bl_store8/16/32(ptr, i64, iN)`, which access plain memory where it
+    /// stands and call the runtime's `@blrt_load8` and so on for the rest.
+    /// Without them every access is a call.
+    fn memory_access(&self) -> Option<String> {
+        None
+    }
+    /// Whether code that was not lifted is run by an interpreter, which reads
+    /// the CPU state as lifted code left it.
+    fn interprets(&self) -> bool {
+        true
     }
     /// Memory locations that hold pointers to interrupt handlers.
     fn vectors(&self) -> &'static [u64] {

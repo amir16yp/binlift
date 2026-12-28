@@ -140,6 +140,28 @@ impl Architecture for X86 {
             _ => Isa::X86_16,
         }
     }
+    fn flag_effects(&self, helper: &str, args: &[Val]) -> (&'static [RegId], &'static [RegId]) {
+        use state::{AF_REG, CF_REG, OF_REG, PF_REG, SF_REG, ZF_REG};
+        const NONE: (&[RegId], &[RegId]) = (&[], &[]);
+        let Some(operation) = args.first().and_then(|a| a.as_const()) else { return NONE };
+        // An x87 instruction, by its two opcode bytes.
+        if helper != helpers::STATE || operation & 0xff != 0 {
+            return NONE;
+        }
+        match ((operation >> 16) & 0xff, (operation >> 8) & 0xff) {
+            // FCMOVcc and FCMOVNcc.
+            (0xda | 0xdb, 0xc0..=0xc7) => (&[CF_REG], &[]),
+            (0xda | 0xdb, 0xc8..=0xcf) => (&[ZF_REG], &[]),
+            (0xda | 0xdb, 0xd0..=0xd7) => (&[CF_REG, ZF_REG], &[]),
+            (0xda | 0xdb, 0xd8..=0xdf) => (&[PF_REG], &[]),
+            // FCOMI, FUCOMI and their popping forms.
+            (0xdb | 0xdf, 0xe8..=0xf7) => (&[], &[CF_REG, PF_REG, AF_REG, ZF_REG, SF_REG, OF_REG]),
+            _ => NONE,
+        }
+    }
+    fn inline(&self, helper: &str) -> Option<(&'static str, &'static str)> {
+        helpers::inline::inline(helper)
+    }
     fn registers(&self) -> &'static [RegDesc] {
         &state::REGISTERS
     }
@@ -168,6 +190,11 @@ impl Architecture for X86 {
         let rare = matches!(i.op, Op::Hlt | Op::In | Op::Out | Op::Ins | Op::Outs | Op::Int1 | Op::Into | Op::Bound)
             || matches!(i.op, Op::Arpl | Op::Salc | Op::Daa | Op::Das | Op::Aaa | Op::Aas | Op::Iret);
         zeroes || rare && self.mode != MODE_REAL
+    }
+    fn is_empty(&self, code: &dyn CodeSource, at: CodeAddr) -> bool {
+        // A few zeroes can be the end of an instruction that was misread, but
+        // no code has this many.
+        (0..16).all(|i| code.fetch8(at.addr + i) == Some(0))
     }
     fn address_taken(&self, code: &dyn CodeSource, at: CodeAddr) -> Option<u64> {
         let i = decode(self.level, code, at.addr, at.mode)?;

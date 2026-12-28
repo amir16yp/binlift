@@ -95,6 +95,9 @@ pub fn platform(id: PlatformId) -> &'static dyn Platform {
 struct Bare;
 
 impl Platform for Bare {
+    fn interprets(&self) -> bool {
+        false
+    }
     fn cycles(&self, _: CodeAddr, _: u32) -> u32 {
         1
     }

@@ -86,7 +86,9 @@ fn start(program: Program) -> Result<(), String> {
     if config.save.is_none() && !config.headless {
         config.save = Some(exe.with_extension("sav"));
     }
-    Gba::new(program, Host::open(config, CONTROLLER, WIDTH, HEIGHT)?).run();
+    let mut g = Gba::new(program, Host::open(config, CONTROLLER, WIDTH, HEIGHT)?);
+    g.publish_memory();
+    g.run();
     Ok(())
 }
 

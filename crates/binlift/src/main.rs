@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Context as _, Result};
 use binlift::build::{build, build_web};
-use binlift::{disc, interpret, lift, lift_with, output, rebuild, registry, select_transforms, symbols};
+use binlift::{disc, interpret, lift, lift_with, output, rebuild, registry, select_transforms, symbols, unpack};
 use clap::{Args, Parser, Subcommand};
 use lift_analysis::transform::Context;
 use lift_analysis::{identify, Options, Transform, TRANSFORMS};
@@ -94,6 +94,14 @@ struct LiftArgs {
     /// runs them: `libernt`, `windows`, or any product name [default: libernt]
     #[arg(long, value_name = "NAME")]
     identity: Option<String>,
+    /// With --to macos: let the compiler optimise accesses to memory. Faster,
+    /// but programs whose threads wait on each other may hang
+    #[arg(long)]
+    fast_memory: bool,
+    /// Keep every condition flag up to date across calls and returns, also
+    /// those that no code was seen to read
+    #[arg(long)]
+    keep_flags: bool,
     /// Names of functions and variables: a directory of databases, or one of
     /// them [default: `symbols` here or beside binlift]
     #[arg(long, value_name = "PATH")]
@@ -133,7 +141,7 @@ fn add_firmware(path: &Path, bytes: &mut Vec<u8>) {
 
 /// `name` is what the program to build is called, unless the file names itself.
 fn run_lift(file: &Path, dir: &Path, name: &Path, args: &LiftArgs) -> Result<()> {
-    let mut bytes = read(file)?;
+    let mut bytes = unpack::if_packed(read(file)?);
     let mut image = registry::load(&bytes)?;
     let system = lift_winapi::system(&args.to).filter(|_| image.format == "PE");
     if let Some(system) = system {
@@ -161,7 +169,9 @@ fn run_lift(file: &Path, dir: &Path, name: &Path, args: &LiftArgs) -> Result<()>
         l.lift_libraries(file, system, &options, &transforms)?;
         }
         l.port(system, lift_winapi::select(system, &args.api).map_err(|e| anyhow!(e))?, args.identity.as_deref());
+        l.fast_memory = args.fast_memory;
     }
+    l.keep_flags = args.keep_flags;
     let named = database.as_ref().map(|d| d.apply(&mut l));
     let m = output::write(&l, dir, args.runtime.as_deref())?;
     if args.web {

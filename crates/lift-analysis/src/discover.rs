@@ -105,6 +105,10 @@ impl Walker<'_> {
                 if self.arch.is_data(self.image, at) {
                     break;
                 }
+                if self.arch.is_empty(self.image, at) {
+                    w.unlikely |= !doubt;
+                    break;
+                }
                 let Some(mut i) = self.arch.lift(self.image, at) else { break };
                 if let Some(f) = from {
                     w.prev.insert(at, f);
@@ -567,20 +571,35 @@ impl Walker<'_> {
             .filter(|t| self.image.is_executable(t.addr) && !in_code(t.addr) && self.arch.is_prologue(self.image, *t))
             .collect();
         let mut found = found;
-        found.extend(self.table_candidates().into_iter().filter(|t| !in_code(t.addr)));
+        found.extend(self.table_candidates(&in_code).into_iter().filter(|t| !in_code(t.addr)));
         found.into_iter().collect()
     }
 
     /// Targets of tables of code pointers in a Windows program, such as those
     /// of virtual functions and of what runs before `main`. Several in a row
     /// are no chance, so a function there need not begin like most do: it is
-    /// enough that it is aligned, after padding or a return.
-    fn table_candidates(&self) -> Vec<CodeAddr> {
+    /// enough that it is aligned, after padding or a return. In what was
+    /// unpacked, code and data are one writable section and nothing is aligned.
+    fn table_candidates(&self, in_code: &dyn Fn(u64) -> bool) -> Vec<CodeAddr> {
         const ENOUGH: usize = 3;
         if self.image.format != "PE" {
             return vec![];
         }
+        let unpacked = |a: u64| self.image.segment(a).is_some_and(|s| s.executable && !s.read_only);
+        // Whether what is before ends a function: a return, a jump or padding.
+        let ends_before = |at: u64| {
+            let Some(s) = self.image.segment(at) else { return false };
+            let n = (at - s.addr) as usize;
+            let byte = |back: usize| n.checked_sub(back).and_then(|i| s.bytes.get(i)).copied();
+            matches!(byte(1), Some(0x90 | 0xc3 | 0xcc))
+                || byte(3) == Some(0xc2) && byte(1) == Some(0)
+                || byte(2) == Some(0xeb)
+                || byte(5) == Some(0xe9)
+        };
         let begins = |at: u64| {
+            if unpacked(at) {
+                return ends_before(at);
+            }
             let before = at.checked_sub(1).and_then(|a| {
                 let s = self.image.segment(a)?;
                 s.bytes.get((a - s.addr) as usize)
@@ -590,7 +609,8 @@ impl Walker<'_> {
         let mut found = Vec::new();
         let mut run: Vec<u64> = Vec::new();
         let mut last = 0;
-        let words = self.words().filter(|(a, _)| !self.image.is_executable(*a));
+        let mut alone = Vec::new();
+        let words = self.words().filter(|&(a, _)| !self.image.is_executable(a) || unpacked(a) && !in_code(a));
         for (at, word) in words.chain([(0, 0)]) {
             if at != last + 4 || !self.image.is_executable(word) {
                 if run.len() >= ENOUGH {
@@ -601,7 +621,31 @@ impl Walker<'_> {
             if self.image.is_executable(word) {
                 run.push(word);
             }
+            // Unpacked programs keep single pointers among other values.
+            if unpacked(at) && self.image.is_executable(word) && ends_before(word) {
+                alone.push(self.arch.code_pointer(word));
+            }
             last = at;
+        }
+        found.extend(alone);
+        // Nor are their tables aligned.
+        for s in self.image.segments.iter().filter(|s| unpacked(s.addr)) {
+            for shift in 1..4 {
+                let mut run: Vec<u64> = Vec::new();
+                let words = s.bytes.get(shift..).unwrap_or_default().chunks_exact(4);
+                for (i, w) in words.chain([&[0; 4][..]]).enumerate() {
+                    let word = u32::from_le_bytes(w.try_into().unwrap()) as u64;
+                    let at = s.addr + (shift + 4 * i) as u64;
+                    if !in_code(at) && self.image.is_executable(word) {
+                        run.push(word);
+                        continue;
+                    }
+                    if run.len() >= ENOUGH {
+                        found.extend(run.iter().filter(|&&t| ends_before(t)).map(|&t| self.arch.code_pointer(t)));
+                    }
+                    run.clear();
+                }
+            }
         }
         found
     }

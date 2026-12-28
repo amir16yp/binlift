@@ -61,7 +61,7 @@ uint32_t w_SizeofResource(void *module, const void *found);
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
 
-enum { BITMAP = 1, BRUSH, PEN, FONT, REGION, DC, ICON, MENU, WINDOW, CURSOR };
+enum { BITMAP = 1, BRUSH, PEN, FONT, REGION, DC, ICON, MENU, WINDOW, CURSOR, PALETTE };
 
 // Handles are small numbers, like those of Windows.
 handle new_handle(int kind, void *object);
@@ -74,6 +74,10 @@ struct bitmap {
     int width, height, stride, depth;
     bool bottom_up, owned;
     uint8_t *bits;
+    // The colours of one with less than 16 bits a pixel, as in a DIB; whether
+    // one of 16 has 6 bits of green.
+    uint32_t *palette;
+    bool green6;
 };
 struct dc {
     struct bitmap *bitmap;
@@ -87,6 +91,11 @@ struct dc {
     point viewport;
     uint32_t text, back;
     int mode, color_space;
+    // What a program sets and may ask for again.
+    point window_origin, viewport_origin, pen_at;
+    uint32_t align, brush_color, pen_color;
+    int stretch, rop, fill, gap;
+    handle palette;
 };
 struct bitmap *new_bitmap(int width, int height, void *bits, int stride, bool bottom_up);
 void free_bitmap(struct bitmap *);

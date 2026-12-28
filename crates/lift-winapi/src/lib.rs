@@ -60,6 +60,9 @@ pub struct Family {
     pub name: &'static str,
     what: &'static str,
     source: &'static str,
+    /// Another file whose functions it offers too, but for those it has itself:
+    /// 32-bit programs can use what has no pointers in its structures.
+    shares: &'static str,
     /// Flags for linking programs that use it.
     links: &'static str,
     /// Large families are only for programs that import something of them.
@@ -100,7 +103,7 @@ pub struct Api {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
     Call { ret: String, params: Vec<String>, host: String, blocks: bool },
-    Constant { ret: String, value: String },
+    Constant { ret: String, params: Vec<String>, value: String },
     Data { symbol: String },
 }
 
@@ -126,10 +129,10 @@ impl Api {
         let (params, rest) = rest.split_once(')')?;
         let ret = ret.to_string();
         let rest = rest.trim();
-        if let Some(value) = rest.strip_prefix("=>") {
-            return all(names, Kind::Constant { ret, value: value.trim().into() });
-        }
         let params: Vec<String> = params.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+        if let Some(value) = rest.strip_prefix("=>") {
+            return all(names, Kind::Constant { ret, params, value: value.trim().into() });
+        }
         let (rest, blocks) = match rest.strip_suffix("blocks") {
             Some(r) => (r.trim(), true),
             None => (rest, false),
@@ -170,6 +173,11 @@ impl Family {
                     *host = if c { format!("{prefix}{}", a.name) } else { a.name.clone() };
                 }
             }
+        }
+        if !self.shares.is_empty() {
+            let own: BTreeSet<String> = all.iter().map(|a| a.name.clone()).collect();
+            let shared = Family { name: "win-", what: "", source: self.shares, shares: "", links: "", group: "" };
+            all.extend(shared.apis().into_iter().filter(|a| !own.contains(&a.name)));
         }
         all
     }
@@ -693,14 +701,14 @@ mod tests {
         assert_eq!(a, [Api { name: "DeleteFileW".into(), ordinal: None, kind }]);
         let a = Api::parse("i32 GetACP|GetOEMCP() => 65001").unwrap();
         assert_eq!(a.len(), 2);
-        assert_eq!(a[1].kind, Kind::Constant { ret: "i32".into(), value: "65001".into() });
+        assert_eq!(a[1].kind, Kind::Constant { ret: "i32".into(), params: vec![], value: "65001".into() });
         let a = Api::parse("i32 recv#16(i64, ptr) blocks").unwrap();
         assert_eq!(a[0].ordinal, Some(16));
         // A host that is not named is filled in by the family, as C needs a
         // name of its own.
         assert!(matches!(&a[0].kind, Kind::Call { host, blocks: true, .. } if host.is_empty()));
         for (source, want) in [(";= i32 recv(i64)", "recv"), ("//= i32 recv(i64)", "w_recv"), ("//= i32 recv(i64) = recv", "recv")] {
-            let family = Family { name: "test", what: "", source, links: "", group: "" };
+            let family = Family { name: "test", what: "", source, shares: "", links: "", group: "" };
             assert!(matches!(&family.apis()[0].kind, Kind::Call { host, .. } if host == want), "{source}");
         }
         assert!(Api::parse("i32 broken(i32) unlink").is_none());

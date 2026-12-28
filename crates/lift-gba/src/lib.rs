@@ -86,7 +86,93 @@ pub fn adopt(image: &mut Image) -> bool {
 
 pub struct Gba;
 
+/// Work RAM and the cartridge, read and written where they are: the same
+/// addresses, mirrors and alignment as `gba_runtime`'s memory map, which
+/// publishes `bl_ewram`, `bl_iwram`, `bl_rom` and `bl_rom_length`.
+fn memory_access() -> String {
+    let mut out = String::from(
+        "@bl_ewram = external global ptr\n@bl_iwram = external global ptr\n\
+         @bl_rom = external global ptr\n@bl_rom_length = external global i64\n",
+    );
+    for bits in [8u32, 16, 32] {
+        let size = bits / 8;
+        // Accesses are aligned.
+        let (ewram, iwram, rom) = (0x3_ffff & !(size - 1), 0x7fff & !(size - 1), 0x1ff_ffff & !(size - 1));
+        // Region 13 also holds the serial save chip of some cartridges.
+        out += &format!(
+            "define internal zeroext i{bits} @bl_load{bits}(ptr %cpu, i64 %a) alwaysinline {{
+  %a32 = and i64 %a, 4294967295
+  %region = lshr i64 %a32, 24
+  switch i64 %region, label %slow [
+    i64 2, label %ewram
+    i64 3, label %iwram
+    i64 8, label %rom
+    i64 9, label %rom
+    i64 10, label %rom
+    i64 11, label %rom
+    i64 12, label %rom
+  ]
+ewram:
+  %eat = and i64 %a, {ewram}
+  %ebase = load ptr, ptr @bl_ewram
+  %ep = getelementptr i8, ptr %ebase, i64 %eat
+  %ev = load i{bits}, ptr %ep, align {size}
+  ret i{bits} %ev
+iwram:
+  %iat = and i64 %a, {iwram}
+  %ibase = load ptr, ptr @bl_iwram
+  %ip = getelementptr i8, ptr %ibase, i64 %iat
+  %iv = load i{bits}, ptr %ip, align {size}
+  ret i{bits} %iv
+rom:
+  %rat = and i64 %a, {rom}
+  %length = load i64, ptr @bl_rom_length
+  %end = add i64 %rat, {size}
+  %inside = icmp ule i64 %end, %length
+  br i1 %inside, label %cartridge, label %slow
+cartridge:
+  %rbase = load ptr, ptr @bl_rom
+  %rp = getelementptr i8, ptr %rbase, i64 %rat
+  %rv = load i{bits}, ptr %rp, align 1
+  ret i{bits} %rv
+slow:
+  %v = call zeroext i{bits} @blrt_load{bits}(ptr %cpu, i64 %a)
+  ret i{bits} %v
+}}
+define internal void @bl_store{bits}(ptr %cpu, i64 %a, i{bits} zeroext %v) alwaysinline {{
+  %a32 = and i64 %a, 4294967295
+  %region = lshr i64 %a32, 24
+  switch i64 %region, label %slow [
+    i64 2, label %ewram
+    i64 3, label %iwram
+  ]
+ewram:
+  %eat = and i64 %a, {ewram}
+  %ebase = load ptr, ptr @bl_ewram
+  %ep = getelementptr i8, ptr %ebase, i64 %eat
+  store i{bits} %v, ptr %ep, align {size}
+  ret void
+iwram:
+  %iat = and i64 %a, {iwram}
+  %ibase = load ptr, ptr @bl_iwram
+  %ip = getelementptr i8, ptr %ibase, i64 %iat
+  store i{bits} %v, ptr %ip, align {size}
+  ret void
+slow:
+  call void @blrt_store{bits}(ptr %cpu, i64 %a, i{bits} zeroext %v)
+  ret void
+}}
+"
+        );
+    }
+    out
+}
+
 impl Platform for Gba {
+    fn memory_access(&self) -> Option<String> {
+        Some(memory_access())
+    }
+
     fn cycles(&self, at: CodeAddr, size: u32) -> u32 {
         let halfwords = size.div_ceil(2);
         match at.addr >> 24 {

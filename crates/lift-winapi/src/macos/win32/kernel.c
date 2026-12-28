@@ -628,6 +628,8 @@ void x_Sleep(uint32_t ms) {
 
 // ---- Time -------------------------------------------------------------------
 
+//= i32 timeGetTime() = x_GetTickCount
+//= i32 timeBeginPeriod|timeEndPeriod(i32) => 0
 //= i32 GetTickCount()
 int x_GetTickCount(void) { return (uint32_t)milliseconds(); }
 //= i32 QueryPerformanceCounter(ptr)

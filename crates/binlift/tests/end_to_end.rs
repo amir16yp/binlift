@@ -118,7 +118,7 @@ fn check(name: &str, flags: &[&str], undo: &str) {
     assert!(l.assets.iter().any(|a| a.kind == "lz77" && a.decoded == Some(b"GBA!".repeat(16))), "{:?}", l.assets);
     let out = rom.dir.join("lifted");
     output::write(&l, &out, None).unwrap();
-    let exe = rom.dir.join("lifted").with_extension(std::env::consts::EXE_EXTENSION);
+    let exe = rom.dir.join("program").with_extension(std::env::consts::EXE_EXTENSION);
     build(&out, &exe, "1").unwrap();
 
     let (log, frame) = play(&exe, &rom.dir);

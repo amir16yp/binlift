@@ -12,6 +12,7 @@ pub mod progress;
 pub mod rebuild;
 pub mod registry;
 pub mod symbols;
+pub mod unpack;
 
 pub use interpret::interpret;
 pub use overlays::Overlay;
@@ -20,7 +21,7 @@ use anyhow::{bail, Context as _, Result};
 use lift_analysis::transform::Context;
 use lift_analysis::{discover, Options, Transform, TRANSFORMS};
 use lift_winapi::{Family, Library, Port, System};
-use lift_core::{Architecture, Asset, Image, Platform, Program};
+use lift_core::{Architecture, Asset, Flow, Image, Platform, Program};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -51,6 +52,11 @@ pub struct Lifted {
     pub libraries: Vec<(String, Lifted)>,
     /// This is one of those.
     pub library: bool,
+    /// Leave guest memory accesses of a program ported to another system to the
+    /// compiler to reorder, combine and keep in registers.
+    pub fast_memory: bool,
+    /// Write every flag back at calls and returns, even those no code reads.
+    pub keep_flags: bool,
 }
 
 /// Parse a transform list: `all`, or names separated by commas.
@@ -101,6 +107,13 @@ pub fn lift_with(
     let companion = (image.platform == lift_core::PlatformId::Ps2).then(|| second_processor(bytes)).flatten();
     progress::step("analysing code");
     let mut program = discover(arch, platform, &image, &options);
+    if let Some(to) = unpacked_code(&image, arch, &program) {
+        bail!(
+            "this program is packed: it starts at {:#x} by unpacking its real code, which begins at {to:#x} \
+             and is not in the file as such. binlift could not unpack it",
+            image.entry.addr
+        );
+    }
     progress::step(format_args!("found {} functions; extracting data", program.functions.len()));
     let data = data_ranges(&image, &program);
     let assets = platform.extract_assets(&image, &data);
@@ -118,7 +131,23 @@ pub fn lift_with(
     let cx = Context { arch, image: &image, facts: &facts };
     let applied = transforms.iter().map(|t| (t.name(), t.run(&mut program, &cx))).collect();
     let reports = transforms.iter().filter_map(|t| Some((t.name(), t.report(&program, &cx)?))).collect();
-    Ok(Lifted { image, arch, platform, program, overlays, companion, applied, reports, data, assets, notes: Default::default(), port: None, libraries: vec![], library: false })
+    Ok(Lifted { image, arch, platform, program, overlays, companion, applied, reports, data, assets, notes: Default::default(), port: None, libraries: vec![], library: false, fast_memory: false, keep_flags: false })
+}
+
+/// Where a packed Windows program goes once it has unpacked itself: its first
+/// function jumps to memory that the file leaves empty. What follows a call
+/// does not count, as the call may never return.
+fn unpacked_code(image: &Image, arch: &dyn Architecture, program: &Program) -> Option<u64> {
+    if image.format != "PE" {
+        return None;
+    }
+    let blocks = program.functions.get(&image.entry)?.blocks.values();
+    let mut targets = blocks.flat_map(|b| match &b.last().flow {
+        Flow::Jump(t) => vec![*t],
+        Flow::Indirect { known, .. } => known.clone(),
+        _ => vec![],
+    });
+    targets.find(|t| image.is_executable(t.addr) && arch.is_empty(image, *t)).map(|t| t.addr)
 }
 
 /// The modules that a PlayStation 2 disc brings for its second processor,
@@ -296,6 +325,9 @@ impl Lifted {
         }
         for o in &self.overlays {
             emitter.overlay(&o.image, &o.program);
+        }
+        if !self.keep_flags {
+            emitter.drop_unread_flags();
         }
         let mut modules = emitter.code();
         if let Some(c) = &self.companion {

@@ -199,7 +199,8 @@
 //= i32 DestroyCaret() => 1
 //= i32 ShowCaret(i64) => 1
 //= i32 SetCaretPos(i32, i32) => 1
-//= i32 SetCursorPos(i32, i32) => 1
+//= i32 SetCursorPos(i32, i32)
+//= i32 ShowCursor(i32)
 //= i32 GetCursorInfo(ptr)
 //= i32 GetKeyboardState(ptr)
 //= i64 GetKeyboardLayout(i32) => 67699721
@@ -543,6 +544,22 @@ int w_GetCursorPos(point *to) {
     *to = (point){r.left, r.top};
     return 1;
 }
+int w_SetCursorPos(int x, int y) {
+    if (getenv("BINLIFT_HIDDEN")) return 1;
+    double k = screen_scale();
+    CGWarpMouseCursorPosition(CGPointMake(x / k, y / k));
+    // Or the mouse stands still for a moment after each time.
+    CGAssociateMouseAndMouseCursorPosition(true);
+    return 1;
+}
+int w_ShowCursor(int show) {
+    static int shown;
+    if (show ? ++shown == 0 : --shown == -1) {
+        if (show) [NSCursor unhide];
+        else [NSCursor hide];
+    }
+    return shown;
+}
 static void wake(void) {
     [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:0
                                     windowNumber:0 context:nil subtype:0 data1:0 data2:0] atStart:NO];
@@ -646,6 +663,14 @@ static void pump(bool wait) {
     }
 }
 static void start(void);
+// For a program that draws for long without asking for messages, as while it
+// loads: without this its window never reaches the screen.
+void w_pump_events(void) {
+    static double last;
+    if (!NSThread.isMainThread || now() - last < 0.05) return;
+    last = now();
+    pump(false);
+}
 int w_GetMessageW(struct message *m, uint64_t h, uint32_t low, uint32_t high) {
     start();
     pump(false);

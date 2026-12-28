@@ -4,6 +4,8 @@ use lift_core::{RegDesc, RegId, StateLayout, Ty};
 use std::mem::offset_of;
 
 /// The x87 unit. The MMX registers are the significands of its registers.
+/// `helpers/x87.c` addresses the fields by offset.
+#[repr(C)]
 #[derive(Clone, Debug)]
 pub struct Fpu {
     /// Physical registers: significand, then sign and exponent. `ST(i)` is
@@ -171,7 +173,11 @@ impl State {
             37 => self.if_ as u64,
             38 => self.eflags_rest as u64,
             39 => self.mxcsr as u64,
-            _ => self.ymm[(n - 40) / 4][n % 4],
+            40..=103 => self.ymm[(n - 40) / 4][n % 4],
+            104..=111 => self.fpu.regs[n - 104].0,
+            112..=119 => self.fpu.regs[n - 112].1 as u64,
+            120 => self.fpu.empty as u64,
+            _ => self.fpu.status as u64,
         }
     }
 
@@ -193,7 +199,11 @@ impl State {
             37 => self.if_ = v as u8,
             38 => self.eflags_rest = v as u32,
             39 => self.mxcsr = v as u32,
-            _ => self.ymm[(n - 40) / 4][n % 4] = v,
+            40..=103 => self.ymm[(n - 40) / 4][n % 4] = v,
+            104..=111 => self.fpu.regs[n - 104].0 = v,
+            112..=119 => self.fpu.regs[n - 112].1 = v as u16,
+            120 => self.fpu.empty = v as u8,
+            _ => self.fpu.status = v as u16,
         }
     }
 }
@@ -227,12 +237,24 @@ pub const fn ymm(n: u8, q: u8) -> RegId {
     RegId(40 + 4 * n as u16 + q as u16)
 }
 
+/// An MMX register: the significand of an x87 register. Generated code uses
+/// these directly, so that an MMX instruction is not a call.
+pub const fn mm(n: u8) -> RegId {
+    RegId(104 + n as u16)
+}
+/// The sign and exponent above an MMX register.
+pub const fn mm_exponent(n: u8) -> RegId {
+    RegId(112 + n as u16)
+}
+pub const FPU_EMPTY: RegId = RegId(120);
+pub const FPU_STATUS: RegId = RegId(121);
+
 const fn reg(name: &'static str, ty: Ty, offset: usize) -> RegDesc {
     RegDesc { name, ty, offset: offset as u32 }
 }
 
-const fn build() -> [RegDesc; 104] {
-    let mut out = [reg("", Ty::I64, 0); 104];
+const fn build() -> [RegDesc; 122] {
+    let mut out = [reg("", Ty::I64, 0); 122];
     let gprs = crate::insn::GPR64;
     let mut i = 0;
     while i < 16 {
@@ -282,10 +304,22 @@ const fn build() -> [RegDesc; 104] {
         out[40 + i] = reg(quads[i], Ty::I64, offset_of!(State, ymm) + 8 * i);
         i += 1;
     }
+    let mmx = ["mm0", "mm1", "mm2", "mm3", "mm4", "mm5", "mm6", "mm7"];
+    let exponents = ["mm0_se", "mm1_se", "mm2_se", "mm3_se", "mm4_se", "mm5_se", "mm6_se", "mm7_se"];
+    let regs = offset_of!(State, fpu) + offset_of!(Fpu, regs);
+    let mut i = 0;
+    while i < 8 {
+        let at = regs + i * std::mem::size_of::<(u64, u16)>();
+        out[104 + i] = reg(mmx[i], Ty::I64, at + offset_of!((u64, u16), 0));
+        out[112 + i] = reg(exponents[i], Ty::I16, at + offset_of!((u64, u16), 1));
+        i += 1;
+    }
+    out[120] = reg("fpu_empty", Ty::I8, offset_of!(State, fpu) + offset_of!(Fpu, empty));
+    out[121] = reg("fpu_status", Ty::I16, offset_of!(State, fpu) + offset_of!(Fpu, status));
     out
 }
 
-pub static REGISTERS: [RegDesc; 104] = build();
+pub static REGISTERS: [RegDesc; 122] = build();
 
 pub const LAYOUT: StateLayout = StateLayout {
     pc: PC,

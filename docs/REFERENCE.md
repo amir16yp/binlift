@@ -352,7 +352,15 @@ cargo build --release -p pe-runtime --target i686-pc-windows-msvc
 
 Not handled yet: DLLs, exceptions thrown through lifted
 code, the `LOCK` prefix (programs whose threads share data can misbehave), and
-packed or self-modifying code. Code that was not found is reported by address.
+self-modifying code. Code that was not found is reported by address.
+
+Packed programs, which hold their code compressed as UPX and kkrunchy leave it,
+are unpacked first. No packer is known by name: binlift interprets the program's
+own unpacker until it reaches the code it has written, and lifts what is in
+memory then, with the imports that were looked up. This covers `.exe` files
+whose unpacker only loads libraries, looks up functions and allocates memory.
+It does not cover DLLs, or protectors that resist being interpreted; `binlift`
+says why a program was not unpacked. Data appended to a packed file is lost.
 
 ### On macOS
 
@@ -371,6 +379,13 @@ out/app/build.sh
 | --- | --- |
 | `--api LIST` | Which families to use, such as `win-files,win-crt`. All by default |
 | `--identity NAME` | What programs find when they check which system runs them: `libernt` (the default), `windows`, or any product name |
+| `--fast-memory` | Let the compiler optimise accesses to memory. Faster, but programs whose threads wait on each other may hang |
+| `--keep-flags` | Keep every condition flag up to date across calls and returns. Try it if a program with hand-written code misbehaves |
+
+Condition flags that no code was seen to read after a call or a return are not
+written back there. On the Game Boy Advance, lifted code also reads and writes
+work RAM and reads the cartridge itself, and calls the runtime only for
+hardware and save memory.
 
 The families are in `crates/lift-winapi/src/macos/`. Those for processes,
 memory, files, the console, threads, time, text, the C library and random
@@ -404,16 +419,24 @@ space. Services, COM objects, permissions and devices are reported as missing.
 A 32-bit program keeps its memory in a 4 GB window, and the Windows functions it
 calls are written in C and Objective-C in `macos/win32/`. Fewer are written than
 for 64-bit programs, its own DLLs are not rebuilt, and code that binlift did not
-find ends the program with its address. x87 arithmetic is done in software,
-which is slow for programs that use it heavily.
+find ends the program with its address. The common x87 and MMX instructions are
+compiled to the processor's own, inlined from `lift-x86/src/helpers`; the rest,
+and x87 arithmetic at extended precision, are calls into the runtime, which does
+it in software. Programs that use the x87 heavily still run several times slower
+than on an x86.
 
-Direct3D 9 (64-bit programs) and Direct3D 8 (32-bit programs) are drawn with
-Metal: fixed-function vertices with lighting and up to eight texture stages,
-vertex and index buffers, 2D textures, depth, blending and culling. Direct3D 9
-also has shader models 2 and 3, and Direct3D 8 vertex shaders of version 1.
-Missing are stencil tests, specular light, fog, drawing into textures, cube and
-volume textures, state blocks and pixel shaders of version 1; most of these are
-reported by name.
+Direct3D 8 (32-bit programs) and Direct3D 9 (both) are drawn with Metal:
+fixed-function vertices with lighting, highlights, fog and texture coordinate
+generation, up to eight texture stages, 2D, cube and volume textures, drawing
+into textures, depth and stencil, blending, state blocks, and shaders of models
+1 to 3. GDI is available to both widths.
+
+Of Direct3D this is missing: user clip planes, multisampling, depth textures,
+mipmaps generated for a texture, occlusion queries, palettes, patches,
+`ProcessVertices`, additional swap chains and `GetDC` on a surface; and of
+Direct3D 8, cube and volume textures. Of GDI: metafiles, printing, paths, scaled
+coordinates, patterns of brushes and gradient triangles. Much of what is there
+has not been tried by any program.
 
 32-bit programs also have DirectInput 8 for the keyboard and mouse, without
 game controllers, and DirectSound 8 with distance and panning for sounds placed

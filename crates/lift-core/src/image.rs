@@ -210,7 +210,9 @@ impl Image {
         let banked = self.banking.is_some() && (0x200..0x1_0000).contains(&cpu);
         // The N64's data is unpacked next to its code, tables and variables alike.
         let data = self.platform == PlatformId::N64 && !s.read_only;
-        data || s.executable && (banked || matches!(self.platform, PlatformId::PlayStation | PlatformId::Psp | PlatformId::N64 | PlatformId::Ps2))
+        // What was unpacked is all writable, its jump tables with it.
+        let loaded = matches!(self.platform, PlatformId::PlayStation | PlatformId::Psp | PlatformId::N64 | PlatformId::Ps2 | PlatformId::Generic);
+        data || s.executable && (banked || loaded)
     }
 
     /// All code that CPU address `addr` might refer to, most likely first.

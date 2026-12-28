@@ -7,7 +7,31 @@ fn get<const N: usize>(m: &[u8], a: usize) -> [u8; N] {
     m.get(a..a + N).map_or([0; N], |b| b.try_into().unwrap())
 }
 
+/// Where lifted code finds the memory it accesses itself; see
+/// `lift_gba`'s definitions of `@bl_load8` and the rest. There is one machine
+/// in a program.
+#[no_mangle]
+pub static mut bl_ewram: *mut u8 = std::ptr::null_mut();
+#[no_mangle]
+pub static mut bl_iwram: *mut u8 = std::ptr::null_mut();
+#[no_mangle]
+pub static mut bl_rom: *const u8 = std::ptr::null();
+#[no_mangle]
+pub static mut bl_rom_length: usize = 0;
+
 impl Gba {
+    /// Set the addresses above. The memory is not moved once the machine is
+    /// built.
+    pub(crate) fn publish_memory(&mut self) {
+        // SAFETY: written once, before any lifted code runs.
+        unsafe {
+            bl_ewram = self.ewram.as_mut_ptr();
+            bl_iwram = self.iwram.as_mut_ptr();
+            bl_rom = self.rom.as_ptr();
+            bl_rom_length = self.rom.len();
+        }
+    }
+
     /// Plain memory at `a`, already masked for mirroring. Accesses are
     /// aligned, and every region size is a multiple of four.
     fn read_mem<const N: usize>(&self, a: u32) -> [u8; N] {

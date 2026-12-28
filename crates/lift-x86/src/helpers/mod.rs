@@ -6,7 +6,8 @@
 //! A platform provides memory, and the traps and port accesses named by the
 //! constants of this module.
 
-pub mod fpu;
+pub mod inline;
+mod fpu;
 pub mod soft;
 pub mod system;
 pub mod vector;

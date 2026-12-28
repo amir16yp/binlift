@@ -84,6 +84,9 @@ pub struct Emitter<'a> {
     companion: Option<&'static str>,
     library: bool,
     watch: Option<Watch>,
+    /// Flags that nothing reads once they are left in the CPU state, so they
+    /// are not written there when a function calls or returns.
+    unread: Set,
 }
 
 /// One emitted function and what it needs declared.
@@ -147,7 +150,7 @@ impl Body<'_> {
 impl<'a> Emitter<'a> {
     pub fn new(arch: &'a dyn Architecture, platform: &'a dyn Platform, image: &'a Image, program: &'a Program) -> Self {
         let symbols = program.functions.iter().map(|(a, f)| (*a, symbol(f))).collect();
-        Emitter { notes: None, arch, platform, image, program, symbols, tag: 0, overlays: vec![], companion: None, library: false, watch: None }
+        Emitter { notes: None, arch, platform, image, program, symbols, tag: 0, overlays: vec![], companion: None, library: false, watch: None, unread: Set::default() }
     }
 
     /// Emit the program of a second processor, to be linked into an executable
@@ -168,6 +171,36 @@ impl<'a> Emitter<'a> {
     /// Comment the program's instructions. Overlays have none.
     pub fn watch(&mut self, watch: Watch) {
         self.watch = Some(watch);
+    }
+
+    /// Do not write flags that no code of the program reads back to the CPU
+    /// state at calls and returns. Only for programs all of whose code is found,
+    /// and whose interrupts do not look at every instruction.
+    pub fn drop_unread_flags(&mut self) {
+        if self.platform.exact_interrupts() || self.image.banking.is_some() || !self.overlays.is_empty() {
+            return;
+        }
+        let mut flags = Set::default();
+        for (n, d) in self.arch.registers().iter().enumerate() {
+            if d.ty == Ty::I1 && d.name != "df" {
+                flags.insert(RegId(n as u16));
+            }
+        }
+        self.unread = flags.minus(sync::flags_read(self.program, self.arch, self.platform.interprets()));
+    }
+
+    /// The function that makes an access of this width.
+    fn accessor(&self, kind: &str, bits: u32) -> String {
+        let inline = bits <= 32 && self.platform.memory_access().is_some();
+        format!("{}_{kind}{bits}", if inline { "bl" } else { "blrt" })
+    }
+
+    /// Write back what another function may need.
+    fn leave(&self, b: &mut Body) {
+        let dirty = b.dirty;
+        b.dirty = dirty.minus(self.unread);
+        self.flush(b);
+        b.dirty = dirty;
     }
 
     pub fn annotate(&mut self, notes: &'a Notes) {
@@ -332,6 +365,9 @@ impl<'a> Emitter<'a> {
         for bits in [8, 16, 32, 64] {
             let _ = writeln!(o, "declare zeroext i{bits} @blrt_load{bits}(ptr, i64)");
             let _ = writeln!(o, "declare void @blrt_store{bits}(ptr, i64, i{bits} zeroext)");
+        }
+        if let Some(access) = self.platform.memory_access() {
+            o += &access;
         }
 
         // PC and mode accessors.
@@ -507,7 +543,7 @@ refuse:
             line!(b, "  br label %{}", label(a));
             return;
         }
-        self.flush(b);
+        self.leave(b);
         self.set_pc(b, a);
         if let Some(s) = self.symbols.get(&a).filter(|_| !far) {
             b.calls.insert(a);
@@ -572,6 +608,7 @@ refuse:
     fn tick(&self, b: &mut Body, exhausted: &str, at: CodeAddr, live: Set) {
         let l = &exhausted[1..];
         line!(b, "  br i1 {exhausted}, label %{l}.tick, label %{l}.run, !prof !{{!\"branch_weights\", i32 1, i32 1000}}\n{l}.tick:");
+        // Everything: an interrupt saves the flags, and may resume elsewhere.
         self.flush(b);
         self.set_pc(b, at);
         line!(b, "  call void @blrt_tick(ptr %cpu)");
@@ -609,7 +646,7 @@ refuse:
             }
             Flow::Jump(t) => self.goto(b, *t),
             Flow::Call { target, ret } => {
-                self.flush(b);
+                self.leave(b);
                 self.set_pc(b, *target);
                 let ok = match self.symbols.get(target).filter(|_| !self.far(b, *target)) {
                     Some(s) => {
@@ -626,7 +663,7 @@ refuse:
                 self.resume(b, &ok, *ret);
             }
             Flow::IndirectCall { target, mode, ret } => {
-                self.flush(b);
+                self.leave(b);
                 let target = self.with_bank(b, *target);
                 self.set_pc_dynamic(b, &target, *mode);
                 line!(b, "  call void @blrt_call_indirect(ptr %cpu, i64 {})", self.key(*ret));
@@ -656,7 +693,7 @@ refuse:
                     }
                     line!(b, "  ]\n{}.other:", &k[1..]);
                 }
-                self.flush(b);
+                self.leave(b);
                 self.set_pc_dynamic(b, &target, *mode);
                 line!(b, "  ret void");
             }
@@ -703,15 +740,19 @@ refuse:
         let values: String = args.iter().map(|a| format!(", {}", b.typed(*a))).collect();
         let ty = ret.as_ref().map_or("void".to_string(), |r| r.1.to_string());
         let assign = ret.map_or(String::new(), |r| format!("{} = ", r.0));
-        line!(b, "  {assign}call {ty} @{name}(ptr %cpu{values})");
-        b.externs.insert(name, format!("declare {ty} @{name}(ptr{types})"));
+        let inline = self.arch.inline(name);
+        line!(b, "  {assign}call {ty} @{}(ptr %cpu{values})", inline.map_or(name, |i| i.0));
+        let declaration = || format!("declare {ty} @{name}(ptr{types})");
+        b.externs.insert(name, inline.map_or_else(declaration, |i| i.1.to_string()));
     }
 
     fn pure(&self, b: &mut Body, name: &'static str, args: &[Val], ret: &str, ty: Ty) {
         let list = |f: &dyn Fn(&Val) -> String| args.iter().map(f).collect::<Vec<_>>().join(", ");
         let (types, values) = (list(&|a| a.ty().to_string()), list(&|a| b.typed(*a)));
-        line!(b, "  {ret} = call {ty} @{name}({values})");
-        b.externs.insert(name, format!("declare {ty} @{name}({types}) nounwind willreturn memory(none)"));
+        let inline = self.arch.inline(name);
+        line!(b, "  {ret} = call {ty} @{}({values})", inline.map_or(name, |i| i.0));
+        let declaration = || format!("declare {ty} @{name}({types}) nounwind willreturn memory(none)");
+        b.externs.insert(name, inline.map_or_else(declaration, |i| i.1.to_string()));
     }
 
     /// Intrinsics see and may change the whole CPU state.
@@ -787,7 +828,8 @@ refuse:
                         }
                         Expr::Load(a) => {
                             let a = self.address(b, *a);
-                            line!(b, "  {d} = call zeroext {ty} @blrt_load{}(ptr %cpu, i64 {a})", ty.bits());
+                            let load = self.accessor("load", ty.bits());
+                            line!(b, "  {d} = call zeroext {ty} @{load}(ptr %cpu, i64 {a})");
                         }
                         Expr::Intrinsic(name, args) => self.intrinsic(b, i, name, args, Some((d, *ty))),
                         Expr::Pure(name, args) => self.pure(b, name, args, &d, *ty),
@@ -800,7 +842,8 @@ refuse:
                 Stmt::Store { addr, val } => {
                     let a = self.address(b, *addr);
                     let (bits, ty, v) = (val.ty().bits(), val.ty(), b.val(*val));
-                    line!(b, "  call void @blrt_store{bits}(ptr %cpu, i64 {a}, {ty} zeroext {v})");
+                    let store = self.accessor("store", bits);
+                    line!(b, "  call void @{store}(ptr %cpu, i64 {a}, {ty} zeroext {v})");
                 }
                 Stmt::Spend(n) => {
                     let (v, n) = (b.name(), b.val(*n));

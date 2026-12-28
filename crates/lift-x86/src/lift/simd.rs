@@ -15,7 +15,8 @@ impl Ctx<'_> {
                 (0..n).map(|q| self.b.reg(state::ymm(num, q), Ty::I64)).collect()
             }
             Arg::Reg(Reg { class: RegClass::Mm, num }) => {
-                vec![self.state(Operation::MmxRead, num as u32, k64(0), k64(0))]
+                self.use_mmx();
+                vec![self.b.reg(state::mm(num), Ty::I64)]
             }
             Arg::Mem(m) if m.width >= 128 => {
                 let at = self.address(m);
@@ -31,6 +32,15 @@ impl Ctx<'_> {
                 vec![self.b.zext(v, Ty::I64)]
             }
         }
+    }
+
+    /// What any use of an MMX register does to the x87: the top of its stack
+    /// becomes 0 and every register holds something.
+    fn use_mmx(&mut self) {
+        let status = self.b.reg(state::FPU_STATUS, Ty::I16);
+        let status = self.b.and(status, Val::Const(!0x3800 & 0xffff, Ty::I16));
+        self.b.set(state::FPU_STATUS, status);
+        self.b.set(state::FPU_EMPTY, Val::Const(0, Ty::I8));
     }
 
     /// Write quads to an operand, as many as it holds. A VEX instruction
@@ -49,7 +59,9 @@ impl Ctx<'_> {
                 }
             }
             Arg::Reg(Reg { class: RegClass::Mm, num }) => {
-                self.state(Operation::MmxWrite, num as u32, quads[0], k64(0));
+                self.use_mmx();
+                self.b.set(state::mm(num), quads[0]);
+                self.b.set(state::mm_exponent(num), Val::Const(0xffff, Ty::I16));
             }
             Arg::Reg(r) => {
                 let bits = self.bits(a);

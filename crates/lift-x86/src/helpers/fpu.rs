@@ -152,6 +152,101 @@ const ARITH: [Option<Arith>; 8] = [
     Some(Arith::DivReverse),
 ];
 
+/// A zero or a normal number as a `double`, if it holds it in `bits` bits and
+/// its exponent is small enough that no operation on two such can leave the
+/// range of a `double`.
+fn host(n: Num, bits: u32) -> Option<f64> {
+    match n.kind {
+        Kind::Zero => Some(if n.sign { -0.0 } else { 0.0 }),
+        Kind::Finite if !n.denormal && n.sig << bits == 0 && (-450..=450).contains(&n.exp) => {
+            Some(f64::from_bits(n.to_f64()))
+        }
+        _ => None,
+    }
+}
+
+/// The same result and flags as the software arithmetic, from the host's, for
+/// the usual case: single or double precision, which is what Windows programs
+/// run with, on operands of that precision. It is many times faster.
+fn host_arith(x: Num, y: Num, op: Arith, f: Format, rc: Round) -> Option<(Num, u8, bool)> {
+    if f.precision == 64 {
+        return None;
+    }
+    let (x, y) = (host(x, f.precision)?, host(y, f.precision)?);
+    // The result in `double`, and which way the exact one is from it.
+    let (r, rest) = match op {
+        Arith::Add => two_sum(x, y),
+        Arith::Sub | Arith::SubReverse => two_sum(x, -y),
+        Arith::Mul => {
+            let r = x * y;
+            (r, x.mul_add(y, -r))
+        }
+        Arith::Div | Arith::DivReverse => {
+            if y == 0.0 {
+                return None;
+            }
+            let r = x / y;
+            (r, (-r).mul_add(y, x) * y.signum())
+        }
+    };
+    // Which way from zero the exact result is: the neighbours of `r` in the
+    // precision wanted, one unit of which is `unit` in the bits of a `double`.
+    let unit = 1u64 << (53 - f.precision);
+    let bits = r.to_bits();
+    let tail = bits & (unit - 1);
+    let beyond = rest != 0.0 && (rest < 0.0) == r.is_sign_negative();
+    let v = if r == 0.0 {
+        // Opposite numbers add to a negative zero when rounding down.
+        let opposite = match op {
+            Arith::Add => x.is_sign_negative() != y.is_sign_negative(),
+            Arith::Sub | Arith::SubReverse => x.is_sign_negative() == y.is_sign_negative(),
+            _ => false,
+        };
+        if opposite && rc == Round::Down { -0.0 } else { r }
+    } else if tail == 0 && rest == 0.0 {
+        r
+    } else {
+        // The magnitudes on either side of the exact result. Rounding twice is
+        // harmless: `double` has more than twice the bits of `float`.
+        // The bits of magnitudes count on across powers of two, so a unit is
+        // a unit in either direction.
+        let below = if tail != 0 {
+            bits - tail
+        } else if beyond {
+            bits
+        } else {
+            bits - unit
+        };
+        let above = below + unit;
+        let away = match rc {
+            Round::Nearest => {
+                // With a tail, its half decides; without one `r` is nearest.
+                if tail != 0 {
+                    let half = unit / 2;
+                    tail > half || tail == half && (beyond || rest == 0.0 && below & unit != 0)
+                } else {
+                    above == bits
+                }
+            }
+            Round::Down => r < 0.0,
+            Round::Up => r > 0.0,
+            Round::Zero => false,
+        };
+        f64::from_bits(if away { above } else { below })
+    };
+    let inexact = v != r || rest != 0.0;
+    let larger = if v != r { v.abs() > r.abs() } else { rest != 0.0 && !beyond };
+    let flags = if inexact { soft::PRECISION } else { 0 };
+    Some((Num::from_f64(v.to_bits()), flags, inexact && larger))
+}
+
+/// A sum and what rounding it lost.
+fn two_sum(x: f64, y: f64) -> (f64, f64) {
+    let sum = x + y;
+    let back = sum - x;
+    (sum, (x - (sum - back)) + (y - back))
+}
+
 /// `ST(dest) = ST(dest) op source`.
 fn arith(f: &mut Fpu, op: Arith, dest: u8, source: Num) {
     let d = f.get(dest);
@@ -161,6 +256,11 @@ fn arith(f: &mut Fpu, op: Arith, dest: u8, source: Num) {
         Arith::SubReverse | Arith::DivReverse => (source, d),
         _ => (d, source),
     };
+    if let Some((result, flags, up)) = host_arith(x, y, op, format, f.rounding()) {
+        f.finish(flags, up);
+        f.put(dest, result);
+        return;
+    }
     let result = match soft::propagate(x, y, true, &mut flags) {
         Some(nan) => {
             f.finish(flags, false);
@@ -423,6 +523,12 @@ fn condition(s: &State, n: u8, negate: bool) -> bool {
 
 /// The mask of valid bits of a result, by store width.
 fn store(f: &mut Fpu, n: Num, bits: u32) -> u64 {
+    // A value that already fits is stored as it is.
+    let (width, range) = if bits == 32 { (24, -126..=127) } else { (53, -1022..=1023) };
+    if n.kind == Kind::Finite && !n.denormal && n.sig << width == 0 && range.contains(&n.exp) {
+        f.finish(0, false);
+        return if bits == 32 { n.to_f32() as u64 } else { n.to_f64() };
+    }
     let mut flags = 0;
     let mut nan = soft::propagate(n, n, true, &mut flags);
     let format = if bits == 32 { SINGLE } else { DOUBLE };
@@ -851,4 +957,61 @@ fn scale(f: &mut Fpu) {
     });
     f.raise(flags);
     f.put(0, result);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The host's arithmetic gives the bits and flags of the software one.
+    #[test]
+    fn host_matches_software() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut checked = 0;
+        for precision in [24, 53] {
+            let format = Format { precision, ..EXTENDED };
+            for n in 0..1_000_000 {
+                let mut number = || {
+                    let r = next();
+                    // Mostly near each other, where rounding is hardest.
+                    let spread = if n & 1 == 0 { 3 } else { 80 };
+                    let exp = (next() % (2 * spread)) as i32 - spread as i32;
+                    let mut sig = r | 1 << 63;
+                    sig &= !0 << (64 - precision);
+                    if r % 7 == 0 {
+                        sig &= !0 << 60;
+                    }
+                    let kind = if r % 29 == 0 { Kind::Zero } else { Kind::Finite };
+                    let sig = if kind == Kind::Zero { 0 } else { sig };
+                    Num { kind, sign: r >> 1 & 1 != 0, exp: if sig == 0 { 0 } else { exp }, sig, denormal: false }
+                };
+                let (x, y) = (number(), number());
+                for op in [Arith::Add, Arith::Sub, Arith::Mul, Arith::Div] {
+                    let rc = Round::from_bits(n as u32 >> 1);
+                    let Some((got, flags, up)) = host_arith(x, y, op, format, rc) else { continue };
+                    let soft = |rc, flags: &mut u8| match op {
+                        Arith::Add => soft::add(x, y, format, rc, flags),
+                        Arith::Mul => soft::mul(x, y, format, rc, flags),
+                        Arith::Sub | Arith::SubReverse => soft::sub(x, y, format, rc, flags),
+                        Arith::Div | Arith::DivReverse => soft::div(x, y, format, rc, flags),
+                    };
+                    let mut want = 0;
+                    let exact = soft(rc, &mut want);
+                    let truncated = soft(Round::Zero, &mut 0);
+                    let larger = (exact.exp, exact.sig) != (truncated.exp, truncated.sig);
+                    assert_eq!(got.to_f80(), exact.to_f80(), "{x:?} {y:?} {precision} {rc:?}");
+                    assert_eq!(flags, want, "{x:?} {y:?} {precision}");
+                    assert_eq!(up, larger && want & soft::PRECISION != 0, "{x:?} {y:?} {precision}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 7_000_000, "{checked}");
+    }
 }

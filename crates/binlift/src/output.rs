@@ -143,6 +143,9 @@ pub fn write(l: &Lifted, dir: &Path, runtime: Option<&Path>) -> Result<Manifest>
             } else {
                 rebuild::with_window(m, lift_winapi::macos::WINDOW)
             };
+            if l.fast_memory {
+                *m = rebuild::without_volatile(m);
+            }
         }
         port.adapt(&l.image, &mut modules);
         for (file, text) in port.support() {

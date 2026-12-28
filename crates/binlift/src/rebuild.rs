@@ -62,6 +62,12 @@ pub(crate) fn with_memory(module: &str) -> String {
     with_window(module, 0)
 }
 
+/// Let the compiler treat the accesses as those of any other memory. Faster, but
+/// a thread that waits for another to write may then never see it.
+pub(crate) fn without_volatile(module: &str) -> String {
+    module.replace("= load volatile ", "= load ").replace("  store volatile ", "  store ")
+}
+
 /// The same for a guest whose addresses begin at `window` in the process.
 pub(crate) fn with_window(module: &str, window: u64) -> String {
     let at = |out: &mut String| {
