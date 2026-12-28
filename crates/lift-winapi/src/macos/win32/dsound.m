@@ -1,4 +1,4 @@
-// DirectSound 8 for 32-bit programs: buffers of samples in the program's memory,
+// DirectSound 8: buffers of samples in the program's memory,
 // mixed to the default output. A sound placed in space fades with its distance
 // and leans to its side; there is no doppler shift and no cones.
 //
@@ -18,12 +18,13 @@ extern int x_SetEvent(int64_t);
 #define FRAMES 1024
 
 struct samples { uint32_t users, size; uint8_t *bytes; };
-struct notify { uint32_t offset, event; };
+struct notify { uint32_t offset; guest event; };
 // The first member of what the program holds is its table of functions.
-struct device { uint32_t table, refs; };
-struct part { uint32_t table; struct buffer *of; };
+struct device { guest table; uint32_t refs; };
+struct part { guest table; struct buffer *of; };
 struct buffer {
-    uint32_t table, refs, flags;
+    guest table;
+    uint32_t refs, flags;
     struct samples *data;   // none for the primary buffer
     uint16_t channels, bits;
     uint32_t rate, frequency;
@@ -141,8 +142,8 @@ static void start_output(void) {
 
 // ---- Objects --------------------------------------------------------------------
 
-static uint32_t table_of(const char *interface, const char *const *names, int count) {
-    uint32_t *t = guest_calloc(count, 4);
+static guest table_of(const char *interface, const char *const *names, int count) {
+    guest *t = guest_calloc(count, sizeof *t);
     for (int i = 0; i < count; i++) {
         char name[128];
         snprintf(name, sizeof name, "%s_%s", interface, names[i]);
@@ -155,7 +156,7 @@ static struct buffer *buffer_new(void) {
     static const char *const names[] = {"QueryInterface", "AddRef", "Release", "GetCaps", "GetCurrentPosition", "GetFormat",
         "GetVolume", "GetPan", "GetFrequency", "GetStatus", "Initialize", "Lock", "Play", "SetCurrentPosition", "SetFormat",
         "SetVolume", "SetPan", "SetFrequency", "Stop", "Unlock", "Restore", "SetFX", "AcquireResources", "GetObjectInPath"};
-    static uint32_t table;
+    static guest table;
     if (!table) table = table_of("IDirectSoundBuffer8", names, 24);
     struct buffer *b = guest_calloc(1, sizeof *b);
     b->table = table, b->refs = 1, b->channels = 2, b->bits = 16, b->rate = RATE;
@@ -169,10 +170,10 @@ static void add(struct buffer *b) {
 }
 
 //= i32 DirectSoundCreate8|DirectSoundCreate(ptr, ptr, ptr)
-int x_DirectSoundCreate8(const void *which, uint32_t *to, void *outer) {
+int x_DirectSoundCreate8(const void *which, guest *to, void *outer) {
     static const char *const names[] = {"QueryInterface", "AddRef", "Release", "CreateSoundBuffer", "GetCaps",
         "DuplicateSoundBuffer", "SetCooperativeLevel", "Compact", "GetSpeakerConfig", "SetSpeakerConfig", "Initialize", "VerifyCertification"};
-    static uint32_t table;
+    static guest table;
     if (!table) table = table_of("IDirectSound8", names, 12);
     struct device *d = guest_calloc(1, sizeof *d);
     d->table = table, d->refs = 1;
@@ -180,10 +181,10 @@ int x_DirectSoundCreate8(const void *which, uint32_t *to, void *outer) {
     *to = bl_guest(d);
     return 0;
 }
-int x_DirectSoundCreate(const void *which, uint32_t *to, void *outer) { return x_DirectSoundCreate8(which, to, outer); }
+int x_DirectSoundCreate(const void *which, guest *to, void *outer) { return x_DirectSoundCreate8(which, to, outer); }
 
 //= i32 IDirectSound8_QueryInterface(ptr, ptr, ptr)
-int x_IDirectSound8_QueryInterface(struct device *d, const void *iid, uint32_t *to) {
+int x_IDirectSound8_QueryInterface(struct device *d, const void *iid, guest *to) {
     d->refs++;
     *to = bl_guest(d);
     return 0;
@@ -198,7 +199,7 @@ int x_IDirectSound8_Release(struct device *d) {
 }
 
 // DSBUFFERDESC and WAVEFORMATEX.
-struct description { uint32_t size, flags, bytes, reserved, format; };
+struct description { uint32_t size, flags, bytes, reserved; guest format; };
 struct format { uint16_t tag, channels; uint32_t rate, bytes_a_second; uint16_t align, bits, extra; } __attribute__((packed));
 static bool take_format(struct buffer *b, const struct format *f) {
     if ((f->tag != 1 && f->tag != 0xfffe) || (f->bits != 8 && f->bits != 16) || f->channels < 1 || f->channels > 2) {
@@ -209,7 +210,7 @@ static bool take_format(struct buffer *b, const struct format *f) {
     return true;
 }
 //= i32 IDirectSound8_CreateSoundBuffer(ptr, ptr, ptr, ptr)
-int x_IDirectSound8_CreateSoundBuffer(struct device *d, const struct description *what, uint32_t *to, void *outer) {
+int x_IDirectSound8_CreateSoundBuffer(struct device *d, const struct description *what, guest *to, void *outer) {
     struct buffer *b = buffer_new();
     b->flags = what->flags;
     *to = 0;
@@ -228,7 +229,7 @@ int x_IDirectSound8_CreateSoundBuffer(struct device *d, const struct description
     return 0;
 }
 //= i32 IDirectSound8_DuplicateSoundBuffer(ptr, ptr, ptr)
-int x_IDirectSound8_DuplicateSoundBuffer(struct device *d, struct buffer *from, uint32_t *to) {
+int x_IDirectSound8_DuplicateSoundBuffer(struct device *d, struct buffer *from, guest *to) {
     if (!from || !from->data) return 0x80070057;
     struct buffer *b = buffer_new();
     b->flags = from->flags, b->channels = from->channels, b->bits = from->bits, b->rate = from->rate;
@@ -247,8 +248,8 @@ int x_IDirectSound8_GetCaps(struct device *d, uint32_t *c) {
     c[1] = 0xf5f, c[2] = 100, c[3] = 200000;
     return 0;
 }
-//= i32 IDirectSound8_SetCooperativeLevel(ptr, i32, i32)
-int x_IDirectSound8_SetCooperativeLevel(struct device *d, uint32_t window, uint32_t level) { return 0; }
+//= i32 IDirectSound8_SetCooperativeLevel(ptr, i64, i32)
+int x_IDirectSound8_SetCooperativeLevel(struct device *d, guest window, uint32_t level) { return 0; }
 //= i32 IDirectSound8_Compact(ptr)
 int x_IDirectSound8_Compact(struct device *d) { return 0; }
 //= i32 IDirectSound8_GetSpeakerConfig(ptr, ptr)
@@ -269,7 +270,7 @@ int x_IDirectSound8_VerifyCertification(struct device *d, uint32_t *to) {
 
 // Another interface of a buffer: a table and the way back to it.
 static int give_part(struct buffer *b, struct part **part, const char *interface, const char *const *names, int count,
-                     uint32_t *table, uint32_t *to) {
+                     guest *table, guest *to) {
     if (!*table) *table = table_of(interface, names, count);
     if (!*part) {
         *part = guest_calloc(1, sizeof **part);
@@ -280,7 +281,7 @@ static int give_part(struct buffer *b, struct part **part, const char *interface
     return 0;
 }
 //= i32 IDirectSoundBuffer8_QueryInterface(ptr, ptr, ptr)
-int x_IDirectSoundBuffer8_QueryInterface(struct buffer *b, const uint32_t *iid, uint32_t *to) {
+int x_IDirectSoundBuffer8_QueryInterface(struct buffer *b, const uint32_t *iid, guest *to) {
     *to = 0;
     static const char *const notify[] = {"QueryInterface", "AddRef", "Release", "SetNotificationPositions"};
     static const char *const space[] = {"QueryInterface", "AddRef", "Release", "GetAllParameters", "GetConeAngles", "GetConeOrientation",
@@ -289,7 +290,7 @@ int x_IDirectSoundBuffer8_QueryInterface(struct buffer *b, const uint32_t *iid, 
     static const char *const listener[] = {"QueryInterface", "AddRef", "Release", "GetAllParameters", "GetDistanceFactor", "GetDopplerFactor",
         "GetOrientation", "GetPosition", "GetRolloffFactor", "GetVelocity", "SetAllParameters", "SetDistanceFactor", "SetDopplerFactor",
         "SetOrientation", "SetPosition", "SetRolloffFactor", "SetVelocity", "CommitDeferredSettings"};
-    static uint32_t tables[3];
+    static guest tables[3];
     // IDirectSoundNotify, IDirectSound3DBuffer, IDirectSound3DListener
     if (iid[0] == 0xb0210783) return give_part(b, &b->notify, "IDirectSoundNotify", notify, 4, &tables[0], to);
     if (iid[0] == 0x279afa86) return give_part(b, &b->space, "IDirectSound3DBuffer", space, 21, &tables[1], to);
@@ -326,7 +327,7 @@ int x_IDirectSoundBuffer8_Release(struct buffer *b) {
     return 0;
 }
 //= i32 IDirectSoundNotify_QueryInterface(ptr, ptr, ptr)
-int x_IDirectSoundNotify_QueryInterface(struct part *n, const uint32_t *iid, uint32_t *to) {
+int x_IDirectSoundNotify_QueryInterface(struct part *n, const uint32_t *iid, guest *to) {
     return x_IDirectSoundBuffer8_QueryInterface(n->of, iid, to);
 }
 //= i32 IDirectSoundNotify_AddRef(ptr)
@@ -438,8 +439,8 @@ int x_IDirectSoundBuffer8_SetCurrentPosition(struct buffer *b, uint32_t at) {
 // The program writes into the samples themselves, in up to two pieces where
 // they go past the end.
 //= i32 IDirectSoundBuffer8_Lock(ptr, i32, i32, ptr, ptr, ptr, ptr, i32)
-int x_IDirectSoundBuffer8_Lock(struct buffer *b, uint32_t offset, uint32_t count, uint32_t *first, uint32_t *first_count,
-                              uint32_t *second, uint32_t *second_count, uint32_t flags) {
+int x_IDirectSoundBuffer8_Lock(struct buffer *b, uint32_t offset, uint32_t count, guest *first, uint32_t *first_count,
+                              guest *second, uint32_t *second_count, uint32_t flags) {
     if (!b->data) return 0x80070057;
     uint32_t size = b->data->size;
     if (flags & 1) offset = write_cursor(b, play_cursor(b));

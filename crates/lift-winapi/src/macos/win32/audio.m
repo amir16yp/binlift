@@ -13,18 +13,19 @@
 
 // In winmm.m: tells the program what became of a device, the way it asked to be
 // told when it opened it.
-extern void bl_sound_tell(uint32_t how, uint32_t callback, uint32_t handle, uint32_t instance, uint32_t message, uint32_t one,
-                          uint32_t two);
+extern void bl_sound_tell(uint32_t how, guest callback, uint32_t handle, guest instance, uint32_t message, guest one, guest two);
 
 enum { BADDEVICE = 2, ALLOCATED = 4, BADHANDLE = 5, NOMEMORY_ = 7, BADPARAMETER = 11, UNPREPARED = 34, PLAYING = 33 };
 // The flags of headers are those of wave output, in winmm.m.
 
-struct midi_header { uint32_t data, length, recorded, user, flags, next, reserved, offset, more[8]; };
+struct midi_header { guest data; uint32_t length, recorded; guest user; uint32_t flags; guest next, reserved; uint32_t offset; guest more[8]; };
 
 // ---- MIDI out -----------------------------------------------------------------
 
 struct midi_out {
-    uint32_t handle, how, callback, instance, volume;
+    uint32_t handle, how;
+    guest callback, instance;
+    uint32_t volume;
     bool open, stream, running, quit;
     pthread_t player;
     // Of a stream: the buffers to be played, ticks per quarter note,
@@ -63,7 +64,7 @@ static void send_short(uint32_t m) {
 static void silence(void) {
     for (uint32_t c = 0; c < 16; c++) send_short(0x7bb0 | c), send_short(0x40b0 | c);
 }
-static int open_midi(uint32_t *to, uint32_t callback, uint32_t instance, uint32_t flags, bool stream) {
+static int open_midi(guest *to, guest callback, guest instance, uint32_t flags, bool stream) {
     int i = 0;
     while (i < MIDIS && midis[i].open) i++;
     if (i == MIDIS) return ALLOCATED;
@@ -84,8 +85,8 @@ int x_midiOutGetDevCapsA(uint32_t device, void *to, uint32_t size) {
     memcpy(to, &c, size < sizeof c ? size : sizeof c);
     return 0;
 }
-//= i32 midiOutOpen(ptr, i32, i32, i32, i32)
-int x_midiOutOpen(uint32_t *to, uint32_t device, uint32_t callback, uint32_t instance, uint32_t flags) {
+//= i32 midiOutOpen(ptr, i32, i64, i64, i32)
+int x_midiOutOpen(guest *to, uint32_t device, guest callback, guest instance, uint32_t flags) {
     if (device != 0 && device != 0xffffffff) return BADDEVICE;
     return open_midi(to, callback, instance, flags, false);
 }
@@ -213,8 +214,8 @@ static void *play_stream(void *arg) {
     }
     return NULL;
 }
-//= i32 midiStreamOpen(ptr, ptr, i32, i32, i32, i32)
-int x_midiStreamOpen(uint32_t *to, uint32_t *device, uint32_t count, uint32_t callback, uint32_t instance, uint32_t flags) {
+//= i32 midiStreamOpen(ptr, ptr, i32, i64, i64, i32)
+int x_midiStreamOpen(guest *to, uint32_t *device, uint32_t count, guest callback, guest instance, uint32_t flags) {
     int r = open_midi(to, callback, instance, flags, true);
     if (r) return r;
     if (device) *device = 0;
@@ -284,7 +285,8 @@ int x_midiStreamPosition(uint32_t h, uint32_t *time, uint32_t size) {
 
 static struct midi_in {
     bool open, started;
-    uint32_t how, callback, instance;
+    uint32_t how;
+    guest callback, instance;
     MIDIPortRef port;
     uint64_t since;
     struct midi_header *buffers[16];
@@ -321,8 +323,8 @@ static void received(const MIDIPacketList *list, void *context, void *source) {
             i += length;
         }
 }
-//= i32 midiInOpen(ptr, i32, i32, i32, i32)
-int x_midiInOpen(uint32_t *to, uint32_t device, uint32_t callback, uint32_t instance, uint32_t flags) {
+//= i32 midiInOpen(ptr, i32, i64, i64, i32)
+int x_midiInOpen(guest *to, uint32_t device, guest callback, guest instance, uint32_t flags) {
     if (device >= MIDIGetNumberOfSources()) return BADDEVICE;
     int i = 0;
     while (i < 4 && inputs[i].open) i++;
@@ -336,7 +338,7 @@ int x_midiInOpen(uint32_t *to, uint32_t device, uint32_t callback, uint32_t inst
         return NOMEMORY_;
     }
     *to = MIDI_IN + i;
-    bl_sound_tell(m->how, callback, *to, instance, 0x3c1, 0, 0);
+    bl_sound_tell(m->how, callback, MIDI_IN + i, instance, 0x3c1, 0, 0);
     return 0;
 }
 //= i32 midiInStart(i32)
@@ -389,11 +391,12 @@ int x_midiInClose(uint32_t h) {
 
 // ---- Recording ----------------------------------------------------------------
 
-struct wave_header { uint32_t data, length, recorded, user, flags, loops, next, reserved; };
+struct wave_header { guest data; uint32_t length, recorded; guest user; uint32_t flags, loops; guest next, reserved; };
 struct wave_format { uint16_t tag, channels; uint32_t rate, bytes; uint16_t align, bits; };
 static struct recorder {
     AudioQueueRef queue;
-    uint32_t how, callback, instance;
+    uint32_t how;
+    guest callback, instance;
     struct { struct wave_header *header; AudioQueueBufferRef buffer; } pending[64];
     uint64_t recorded;
 } *recorder;
@@ -426,8 +429,8 @@ int x_waveInGetDevCapsA(uint32_t device, void *to, uint32_t size) {
     memcpy(to, &c, size < sizeof c ? size : sizeof c);
     return 0;
 }
-//= i32 waveInOpen(ptr, i32, ptr, i32, i32, i32)
-int x_waveInOpen(uint32_t *to, uint32_t device, const struct wave_format *f, uint32_t callback, uint32_t instance, uint32_t flags) {
+//= i32 waveInOpen(ptr, i32, ptr, i64, i64, i32)
+int x_waveInOpen(guest *to, uint32_t device, const struct wave_format *f, guest callback, guest instance, uint32_t flags) {
     if (!f || f->tag != 1 || !f->rate || f->channels < 1 || f->channels > 2 || (f->bits != 8 && f->bits != 16)) return 32;
     if (flags & 1) return 0;
     if (recorder) return ALLOCATED;
@@ -703,9 +706,9 @@ static int decode(struct codec *c, const uint8_t *from, int size, bool end) {
     return skipped + length;
 }
 
-//= i32 acmStreamOpen(ptr, i32, ptr, ptr, ptr, i32, i32, i32)
-int x_acmStreamOpen(uint32_t *to, uint32_t driver, const struct format_ex *from, const struct format_ex *into, const void *filter,
-                    uint32_t callback, uint32_t instance, uint32_t flags) {
+//= i32 acmStreamOpen(ptr, i64, ptr, ptr, ptr, i64, i64, i32)
+int x_acmStreamOpen(guest *to, uint32_t driver, const struct format_ex *from, const struct format_ex *into, const void *filter,
+                    guest callback, guest instance, uint32_t flags) {
     if (!from || !into || filter || into->tag != PCM || (into->bits != 8 && into->bits != 16) || !into->rate || !from->rate
         || into->channels < 1 || into->channels > 2 || from->channels < 1 || from->channels > 2)
         return NOTPOSSIBLE;
@@ -751,7 +754,7 @@ int x_acmStreamClose(uint32_t h, uint32_t flags) {
     return 0;
 }
 // ACMSTREAMHEADER.
-struct stream_header { uint32_t size, status, user, from, from_length, from_used, from_user, to, to_length, to_used; };
+struct stream_header { uint32_t size, status; guest user, from; uint32_t from_length, from_used; guest from_user, to; uint32_t to_length, to_used; };
 //= i32 acmStreamPrepareHeader(i32, ptr, i32)
 int x_acmStreamPrepareHeader(uint32_t h, struct stream_header *s, uint32_t flags) {
     if (!codec(h)) return BADHANDLE;
@@ -846,7 +849,9 @@ int x_acmFormatSuggest(uint32_t driver, const struct format_ex *from, struct for
 // switch for silence. They act on this program's sound only.
 extern void bl_wave_gain(float);
 struct mixer_line {
-    uint32_t size, destination, source, line, flags, user, component, channels, connections, controls;
+    uint32_t size, destination, source, line, flags;
+    guest user;
+    uint32_t component, channels, connections, controls;
     char brief[16], name[64];
     uint32_t type, device;
     uint16_t maker, product;
@@ -854,10 +859,12 @@ struct mixer_line {
     char product_name[32];
 };
 struct mixer_control { uint32_t size, id, type, flags, items; char brief[16], name[64]; int32_t bounds[6]; uint32_t metrics[6]; };
-struct line_controls { uint32_t size, line, what, count, each, to; };
-struct details { uint32_t size, id, channels, items, each, to; };
+struct line_controls { uint32_t size, line, what, count, each; guest to; };
+// The third is a union with a window's handle, so it is as long as a pointer.
+struct details { uint32_t size, id, channels; guest items; uint32_t each; guest to; };
 static struct { uint32_t volume[2]; int muted; } levels[2] = {{{65535, 65535}, 0}, {{65535, 65535}, 0}};
-static uint32_t mixer_how, mixer_window;
+static uint32_t mixer_how;
+static guest mixer_window;
 #define MIXER 0x5d000000
 
 static void apply(void) {
@@ -867,8 +874,8 @@ static void apply(void) {
     bl_wave_gain(g);
 }
 //= i32 mixerGetNumDevs() => 1
-//= i32 mixerOpen(ptr, i32, i32, i32, i32)
-int x_mixerOpen(uint32_t *to, uint32_t device, uint32_t callback, uint32_t instance, uint32_t flags) {
+//= i32 mixerOpen(ptr, i32, i64, i64, i32)
+int x_mixerOpen(guest *to, uint32_t device, guest callback, guest instance, uint32_t flags) {
     mixer_how = flags & 0x70000, mixer_window = callback;
     if (to) *to = MIXER;
     return 0;

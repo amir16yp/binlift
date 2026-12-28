@@ -706,7 +706,7 @@ int x_RegisterWindowMessageA(const char *name) {
 int x_RegisterClipboardFormatA(const char *name) { return x_RegisterWindowMessageA(name); }
 //= i64 FindWindowA(ptr, ptr)
 uint64_t x_FindWindowA(const void *class, const void *title) { return x_FindWindowExA(0, 0, class, title); }
-//= i32 AppendMenuA|InsertMenuA(i64, i32, i32, i32)
+//= i32 AppendMenuA(i64, i32, i32, i32)
 extern int w_AppendMenuW(uint64_t, uint32_t, uint64_t, const utf16 *);
 int x_AppendMenuA(uint64_t menu, uint32_t flags, uint32_t id, uint32_t text) {
     // Bitmaps and owner-drawn items have no text.
@@ -715,7 +715,14 @@ int x_AppendMenuA(uint64_t menu, uint32_t flags, uint32_t id, uint32_t text) {
     guest_free(w);
     return r;
 }
-int x_InsertMenuA(uint64_t menu, uint32_t flags, uint32_t id, uint32_t text) { return x_AppendMenuA(menu, flags, id, text); }
+//= i32 InsertMenuA(i64, i32, i32, i32, i32)
+extern int w_InsertMenuW(uint64_t, uint32_t, uint32_t, uint64_t, const utf16 *);
+int x_InsertMenuA(uint64_t menu, uint32_t before, uint32_t flags, uint32_t id, uint32_t text) {
+    utf16 *w = !(flags & 0x904) && text >= 0x10000 ? bl_widen(H(text)) : NULL;
+    int r = w_InsertMenuW(menu, before, flags, id, w);
+    guest_free(w);
+    return r;
+}
 extern uint64_t w_SetClipboardData(uint32_t, uint64_t);
 //= i64 SetClipboardData(i32, i32)
 uint64_t x_SetClipboardData(uint32_t format, uint32_t memory) { return w_SetClipboardData(format, memory ? (uint64_t)H(memory) : 0) ? memory : 0; }
@@ -842,12 +849,217 @@ int x_SHGetFolderPathA(uint64_t window, int which, uint64_t token, uint32_t flag
     return x_SHGetSpecialFolderPathA(window, to, which, 0) ? 0 : (int)0x80004005;
 }
 //= i64 ShellExecuteA(i64, ptr, ptr, ptr, ptr, i32) blocks
-extern int x_ShellExecuteExA(void *);
+extern int w_ShellExecuteExA(void *);
 uint64_t x_ShellExecuteA(uint64_t window, const char *verb, const char *file, const char *parameters, const char *directory, int show) {
     uint32_t *e = guest_calloc(15, 4);
     e[0] = 60, e[4] = file ? bl_guest(file) : 0;
-    x_ShellExecuteExA(e);
+    w_ShellExecuteExA(e);
     uint32_t r = e[8];
     guest_free(e);
     return r;
 }
+
+// ---- What 64-bit programs have ------------------------------------------------
+
+// Text, which is the same for both.
+//= ptr CharLowerW(ptr) = text.lower
+//= ptr CharUpperW(ptr) = text.upper
+//= i32 CharLowerBuffW(ptr, i32) = text.lower_some
+//= i32 CharUpperBuffW(ptr, i32) = text.upper_some
+//= i32 lstrcmpW(ptr, ptr) = text.compare_w
+//= i32 lstrcmpiW(ptr, ptr) = text.compare_folded_w
+//= i32 CompareStringEx(ptr, i32, ptr, i32, ptr, i32, ptr, ptr, i32) = text.order_ex
+//= i32 CompareStringOrdinal(ptr, i32, ptr, i32, i32) = text.order_ordinal
+//= i32 LCMapStringEx(ptr, i32, ptr, i32, ptr, i32, ptr, ptr, i32) = text.map_ex
+//= i32 GetUserDefaultLocaleName(ptr, i32) = text.locale
+//= i32 IsTextUnicode(ptr, i32, ptr) = text.is_wide
+//= i32 GetSystemDefaultLCID|GetThreadLocale() => 1033
+//= i32 GetUserDefaultLangID|GetUserDefaultUILanguage|GetSystemDefaultLangID() => 1033
+//= i32 IsDBCSLeadByteEx(i32, i32) => 0
+
+// Message boxes and random numbers.
+//= i32 MessageBoxExA(ptr, ptr, ptr, i32, i32) = dialogs.message blocks
+//= i32 MessageBoxExW(ptr, wstr, wstr, i32, i32) = dialogs.message blocks
+//= i8 SystemFunction036(ptr, i32)
+int8_t x_SystemFunction036(void *to, uint32_t n) {
+    arc4random_buf(to, n);
+    return 1;
+}
+//= i32 ProcessPrng(ptr, i32)
+int x_ProcessPrng(void *to, uint32_t n) {
+    arc4random_buf(to, n);
+    return 1;
+}
+//= i32 BCryptGenRandom(ptr, ptr, i32, i32)
+int x_BCryptGenRandom(void *algorithm, void *to, uint32_t n, uint32_t flags) {
+    arc4random_buf(to, n);
+    return 0;
+}
+
+// Windows: those whose structures hold handles or pointers are turned into the
+// ones that the shared functions take.
+//= i32 AdjustWindowRectExForDpi(ptr, i32, i32, i32, i32) = w_AdjustWindowRectEx5
+//= i32 CloseThemeData(ptr) => 0
+//= i32 DwmDefWindowProc(i64, i32, i32, i32, ptr) => 0
+//= i32 DwmExtendFrameIntoClientArea(i64, ptr) = w_DwmExtendFrameIntoClientArea
+//= i32 DwmFlush() => 0
+//= i32 DwmGetWindowAttribute(i64, i32, ptr, i32) = w_DwmGetWindowAttribute
+//= i32 DwmIsCompositionEnabled(ptr) = w_DwmIsCompositionEnabled
+//= i32 DwmSetWindowAttribute(i64, i32, ptr, i32) = w_DwmSetWindowAttribute
+//= i32 EnableNonClientDpiScaling(i64) => 1
+//= i32 GetGUIThreadInfo(i32, ptr) => 0
+//= i32 GetGuiResources(i64, i32) => 0
+//= i32 GetThemeBool|GetThemeColor|GetThemeInt(ptr, i32, i32, i32, ptr) => -2147467259
+//= i32 GetThemeMetric(ptr, i64, i32, i32, i32, ptr) => -2147467259
+//= i32 IsAppThemed|IsThemeActive() => 1
+//= i32 IsCharAlphaNumericW(i16) = w_IsCharAlphaNumericW
+//= i32 SetProcessDpiAwarenessContext(i64) => 1
+//= i32 SetWindowTheme(i64, ptr, ptr) => 0
+//= i32 ToUnicode(i32, i32, ptr, ptr, i32, i32) => 0
+//= i64 ActivateKeyboardLayout(i64, i32) => 67699721
+//= ptr OpenThemeData(i64, ptr) => 0
+
+struct icon_of { int32_t is_icon; uint32_t x, y; uint64_t mask, color; };
+extern uint64_t w_CreateIconIndirect(const struct icon_of *);
+//= i64 CreateIconIndirect(ptr)
+uint64_t x_CreateIconIndirect(const uint32_t *i) {
+    struct icon_of wide = {i[0], i[1], i[2], i[3], i[4]};
+    return w_CreateIconIndirect(&wide);
+}
+struct class_of { uint32_t size, style; uint64_t proc; int extra, window_extra; uint64_t instance, icon, cursor, background;
+                  const utf16 *menu, *name; uint64_t small_icon; };
+extern int w_GetClassInfoExW(void *, const utf16 *, struct class_of *);
+//= i32 GetClassInfoExW(ptr, ptr, ptr)
+int x_GetClassInfoExW(void *module, const utf16 *name, uint32_t *to) {
+    struct class_of c;
+    int atom = w_GetClassInfoExW(module, name, &c);
+    if (!atom) return 0;
+    uint32_t narrow[12] = {48, c.style, c.proc, c.extra, c.window_extra, c.instance, c.icon, c.cursor, c.background, 0,
+                           bl_guest(name), c.small_icon};
+    memcpy(to, narrow, sizeof narrow);
+    return atom;
+}
+extern int w_GetCursorInfo(uint8_t *);
+//= i32 GetCursorInfo(ptr)
+int x_GetCursorInfo(uint32_t *to) {
+    uint8_t wide[24] = {0};
+    int r = w_GetCursorInfo(wide);
+    to[1] = *(uint32_t *)(wide + 4);
+    to[2] = *(uint64_t *)(wide + 8);
+    memcpy(to + 3, wide + 16, 8);
+    return r;
+}
+struct item_of { uint32_t size, mask, type, state, id; uint64_t menu, checked, unchecked, data; utf16 *text; uint32_t count; uint64_t picture; };
+extern int w_GetMenuItemInfoW(uint64_t, uint32_t, int, struct item_of *);
+extern int w_SetMenuItemInfoW(uint64_t, uint32_t, int, const struct item_of *);
+extern int w_InsertMenuItemW(uint64_t, uint32_t, int, const struct item_of *);
+// `MENUITEMINFOW` of 32 bits is twelve numbers; the last is not in older ones.
+static struct item_of take_item(const uint32_t *from) {
+    bool text = from[1] & 0x50 && from[9] >= 0x10000;
+    return (struct item_of){sizeof(struct item_of), from[1], from[2], from[3], from[4], from[5], from[6], from[7], from[8],
+                            text ? H(from[9]) : (utf16 *)(uintptr_t)from[9], from[10], from[0] >= 48 ? from[11] : 0};
+}
+//= i32 GetMenuItemInfoW(i64, i32, i32, ptr)
+int x_GetMenuItemInfoW(uint64_t menu, uint32_t which, int place, uint32_t *to) {
+    struct item_of wide = take_item(to);
+    if (!(to[1] & 0x50)) wide.text = NULL;
+    if (!w_GetMenuItemInfoW(menu, which, place, &wide)) return 0;
+    uint32_t mask = to[1];
+    if (mask & 0x110) to[2] = wide.type;
+    if (mask & 1) to[3] = wide.state;
+    if (mask & 2) to[4] = wide.id;
+    if (mask & 4) to[5] = wide.menu;
+    if (mask & 8) to[6] = to[7] = 0;
+    if (mask & 0x20) to[8] = wide.data;
+    if (mask & 0x50) to[10] = wide.count;
+    if (mask & 0x80 && to[0] >= 48) to[11] = 0;
+    return 1;
+}
+//= i32 SetMenuItemInfoW(i64, i32, i32, ptr)
+int x_SetMenuItemInfoW(uint64_t menu, uint32_t which, int place, const uint32_t *from) {
+    struct item_of wide = take_item(from);
+    return w_SetMenuItemInfoW(menu, which, place, &wide);
+}
+//= i32 InsertMenuItemW(i64, i32, i32, ptr)
+int x_InsertMenuItemW(uint64_t menu, uint32_t before, int place, const uint32_t *from) {
+    struct item_of wide = take_item(from);
+    return w_InsertMenuItemW(menu, before, place, &wide);
+}
+struct track_of { uint32_t size, flags; uint64_t window; uint32_t time; };
+extern int w_TrackMouseEvent(const struct track_of *);
+//= i32 TrackMouseEvent(ptr)
+int x_TrackMouseEvent(const uint32_t *t) {
+    struct track_of wide = {t[0], t[1], t[2], t[3]};
+    return w_TrackMouseEvent(&wide);
+}
+
+// Dialogs.
+extern int64_t w_DefDlgProcW(uint64_t, uint32_t, uint64_t, int64_t);
+//= i32 DefDlgProcW(i64, i32, i32, i32)
+int x_DefDlgProcW(uint64_t h, uint32_t message, uint32_t wparam, uint32_t lparam) {
+    return w_DefDlgProcW(h, message, wparam, lparam >= 0x10000 ? (int64_t)(uintptr_t)H(lparam) : (int32_t)lparam);
+}
+//= i32 SendDlgItemMessageW(i64, i32, i32, i32, i32)
+int x_SendDlgItemMessageW(uint64_t dialog, int id, uint32_t message, uint32_t wparam, uint32_t lparam) {
+    uint64_t h = w_GetDlgItem(dialog, id);
+    return h ? x_SendMessageW(h, message, wparam, lparam) : 0;
+}
+//= i32 CommDlgExtendedError() => 0
+//= i32 ChooseFontW(ptr) => 0
+//= i32 PageSetupDlgW(ptr) => 0
+//= i32 PrintDlgW(ptr) => 0
+//= i64 FindTextW(ptr) => 0
+//= i64 ReplaceTextW(ptr) => 0
+//= i32 GetFileTitleW(ptr, ptr, i16) = w_GetFileTitleW
+
+struct filename_of {
+    uint32_t size;
+    uint64_t owner, instance;
+    const utf16 *filter;
+    utf16 *custom;
+    uint32_t custom_room, filter_index;
+    utf16 *file;
+    uint32_t file_room;
+    utf16 *title;
+    uint32_t title_room;
+    const utf16 *directory, *caption;
+    uint32_t flags;
+    uint16_t offset, extension;
+    const utf16 *default_extension;
+    int64_t data;
+    void *hook;
+    const utf16 *template_name;
+};
+extern int w_GetOpenFileNameW(struct filename_of *);
+extern int w_GetSaveFileNameW(struct filename_of *);
+// The structure of 32 bits is nineteen numbers, one of them two halves.
+static int choose_file(uint32_t *f, int (*how)(struct filename_of *)) {
+#define AT(n) (f[n] ? H(f[n]) : NULL)
+    struct filename_of wide = {sizeof wide, f[1], f[2], AT(3), AT(4), f[5], f[6], AT(7), f[8], AT(9), f[10], AT(11), AT(12),
+                               f[13], (uint16_t)f[14], (uint16_t)(f[14] >> 16), AT(15), (int32_t)f[16], NULL, NULL};
+#undef AT
+    int r = how(&wide);
+    f[6] = wide.filter_index, f[13] = wide.flags;
+    f[14] = wide.offset | (uint32_t)wide.extension << 16;
+    return r;
+}
+//= i32 GetOpenFileNameW(ptr)
+int x_GetOpenFileNameW(uint32_t *f) { return choose_file(f, w_GetOpenFileNameW); }
+//= i32 GetSaveFileNameW(ptr)
+int x_GetSaveFileNameW(uint32_t *f) { return choose_file(f, w_GetSaveFileNameW); }
+struct colour_of { uint32_t size; uint64_t owner, instance; uint32_t result; uint32_t *custom; uint32_t flags; };
+extern int w_ChooseColorW(struct colour_of *);
+//= i32 ChooseColorW(ptr)
+int x_ChooseColorW(uint32_t *c) {
+    struct colour_of wide = {sizeof wide, c[1], c[2], c[3], c[4] ? H(c[4]) : NULL, c[5]};
+    int r = w_ChooseColorW(&wide);
+    c[3] = wide.result;
+    return r;
+}
+extern int bl_format_wide(utf16 *, const utf16 *, const uint32_t *) __asm("_bl32.format_wide");
+//= i32 wsprintfW(ptr, ptr, va)
+int x_wsprintfW(utf16 *to, const utf16 *f, const uint32_t *slots) { return bl_format_wide(to, f, slots); }
+//= i32 wvsprintfW(ptr, ptr, ptr) = x_wsprintfW
+//= i32 WSAStartup#115(i16, ptr) => 0
+//= i32 WSACleanup#116() => 0
+//= i32 WSAGetLastError#111() = x_GetLastError

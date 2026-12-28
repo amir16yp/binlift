@@ -291,3 +291,19 @@ int x_EnumDisplaySettingsA(const char *device, uint32_t n, uint8_t *to) {
     memcpy(to + 120, &rate, 4);
     return 1;
 }
+extern uint16_t *bl_widen_text(const char *) __asm("_bl.widen");
+//= i32 FormatMessageW(i32, ptr, i32, i32, ptr, i32, ptr)
+int x_FormatMessageW(uint32_t flags, const void *source, uint32_t code, uint32_t language, uint16_t *to, uint32_t room, void *arguments) {
+    char text[32];
+    int n = snprintf(text, sizeof text, "Error %u.\r\n", code);
+    uint16_t *wide = bl_widen_text(text);
+    if (flags & 0x100) {
+        uint32_t made = bl_guest(wide);
+        memcpy(to, &made, 4);
+        return n;
+    }
+    if ((uint32_t)n < room) memcpy(to, wide, (n + 1) * 2);
+    else n = 0;
+    guest_free(wide);
+    return n;
+}

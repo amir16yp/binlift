@@ -489,6 +489,11 @@ impl Port {
             if !self.system.wide && !f.name.starts_with("win32-") {
                 text = if f.is_c() { format!("#define BL32 1\n{text}") } else { redirect(&text) };
             }
+            // And the other way round: DirectX and the sound are written for
+            // 32-bit programs and serve 64-bit ones too.
+            if self.system.wide && f.name.starts_with("win32-") {
+                text = format!("#define BL64 1\n{text}");
+            }
             (f.name.trim_start_matches("win-"), kind(f), text)
         });
         core.into_iter()
@@ -775,7 +780,7 @@ mod tests {
     fn families_are_consistent() {
         for s in SYSTEMS.iter().copied().flat_map(|s| [Some(s), s.narrow]).flatten() {
             let mut seen = BTreeSet::new();
-            let all: String = s.families.iter().map(|f| f.source).chain([s.core]).collect();
+            let all: String = s.families.iter().chain(s.support).map(|f| f.source).chain([s.core]).collect();
             for a in s.families.iter().flat_map(|f| f.apis()) {
                 assert!(seen.insert(a.name.clone()), "{} is declared twice", a.name);
                 let own = match &a.kind {

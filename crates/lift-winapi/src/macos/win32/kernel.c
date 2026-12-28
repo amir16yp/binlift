@@ -9,6 +9,8 @@
 #include <fnmatch.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
+#include <sys/ioctl.h>
+#include <termios.h>
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +36,7 @@ extern utf16 text_lower(utf16) __asm("_text.lower_unit");
 extern void bl_count_threads(int) __asm("_bl32.count_threads");
 extern uint64_t bl_callback(void *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) __asm("_bl.callback");
 extern const uint64_t bl_image[3] __asm("_bl.image");
+extern _Thread_local void *bl_cpu __asm("_bl.cpu");
 
 #define TEB32(at) (*(uint32_t *)(bl_teb + (at)))
 #define ONCE(...) do { static bool said; if (!said) said = true, fprintf(stderr, "binlift: " __VA_ARGS__); } while (0)
@@ -1520,3 +1523,578 @@ int x_GetNumberFormatA(uint32_t locale, uint32_t flags, const char *value, const
     if (minus) n += snprintf(out + n, sizeof out - n, "%s", negative == 0 ? ")" : negative == 3 ? "-" : negative == 4 ? " -" : "");
     return give_text(out, to, room);
 }
+
+// ---- Events, locks and threads ------------------------------------------------
+//
+// Guest code runs in one thread at a time, so what is done here to the program's
+// memory needs no other protection; waiting lets the others run.
+
+//= i64 CreateEventW(ptr, i32, i32, wstr) = x_CreateEventA
+//= i64 CreateMutexW(ptr, i32, wstr) = x_CreateMutexA
+//= i64 CreateSemaphoreW(ptr, i32, i32, wstr) = x_CreateSemaphoreA
+//= i64 CreateEventExA|CreateEventExW(ptr, ptr, i32, i32)
+int64_t x_CreateEventExA(void *security, const void *name, uint32_t flags, uint32_t access) {
+    return x_CreateEventA(security, flags & 1, flags >> 1 & 1, NULL);
+}
+int64_t x_CreateEventExW(void *security, const void *name, uint32_t flags, uint32_t access) {
+    return x_CreateEventExA(security, name, flags, access);
+}
+//= i32 WaitForSingleObjectEx(i64, i32, i32)
+int x_WaitForSingleObjectEx(int64_t h, uint32_t timeout, int alertable) { return x_WaitForSingleObject(h, timeout); }
+//= i32 SetThreadAffinityMask(i64, i32) => 1
+//= i32 SetThreadDescription(i64, ptr) => 0
+//= i32 SetThreadStackGuarantee(ptr) => 1
+//= i32 FlsAlloc(i32)
+int x_FlsAlloc(uint32_t destructor) { return x_TlsAlloc(); }
+//= i32 FlsFree(i32) = x_TlsFree
+//= i32 FlsGetValue(i32) = x_TlsGetValue
+//= i32 FlsSetValue(i32, i32) = x_TlsSetValue
+//= void RtlInitializeCriticalSection|RtlDeleteCriticalSection(ptr) = x_InitializeCriticalSection
+//= void RtlEnterCriticalSection(ptr) = x_EnterCriticalSection
+//= void RtlLeaveCriticalSection(ptr) = x_LeaveCriticalSection
+//= i32 InitializeCriticalSectionAndSpinCount(ptr, i32)
+int x_InitializeCriticalSectionAndSpinCount(struct section *s, uint32_t spin) {
+    x_InitializeCriticalSection(s);
+    return 1;
+}
+//= i32 InitializeCriticalSectionEx(ptr, i32, i32)
+int x_InitializeCriticalSectionEx(struct section *s, uint32_t spin, uint32_t flags) {
+    x_InitializeCriticalSection(s);
+    return 1;
+}
+//= i32 TryEnterCriticalSection(ptr)
+int x_TryEnterCriticalSection(struct section *s) {
+    if (s->owner && s->owner != TEB32(0x24)) return 0;
+    x_EnterCriticalSection(s);
+    return 1;
+}
+
+// A slim lock is a word: -1 while one thread has it, else how many share it.
+//= void InitializeSRWLock|InitializeConditionVariable(ptr) = x_clear_word
+void x_clear_word(int32_t *word) { *word = 0; }
+//= i8 TryAcquireSRWLockExclusive(ptr)
+int8_t x_TryAcquireSRWLockExclusive(int32_t *lock) {
+    if (*lock) return 0;
+    *lock = -1;
+    return 1;
+}
+//= i8 TryAcquireSRWLockShared(ptr)
+int8_t x_TryAcquireSRWLockShared(int32_t *lock) {
+    if (*lock < 0) return 0;
+    ++*lock;
+    return 1;
+}
+//= void AcquireSRWLockExclusive(ptr)
+void x_AcquireSRWLockExclusive(int32_t *lock) {
+    while (!x_TryAcquireSRWLockExclusive(lock)) bl_changed_wait(1);
+}
+//= void AcquireSRWLockShared(ptr)
+void x_AcquireSRWLockShared(int32_t *lock) {
+    while (!x_TryAcquireSRWLockShared(lock)) bl_changed_wait(1);
+}
+//= void ReleaseSRWLockExclusive(ptr)
+void x_ReleaseSRWLockExclusive(int32_t *lock) {
+    *lock = 0;
+    bl_changed_signal();
+}
+//= void ReleaseSRWLockShared(ptr)
+void x_ReleaseSRWLockShared(int32_t *lock) {
+    if (*lock > 0) --*lock;
+    bl_changed_signal();
+}
+
+// Waking changes a count that the sleepers watch. Waking one wakes all, which
+// programs have to allow for.
+//= void WakeConditionVariable|WakeAllConditionVariable(ptr) = x_wake_condition
+void x_wake_condition(int32_t *condition) {
+    ++*condition;
+    bl_changed_signal();
+}
+static int sleep_until_woken(const int32_t *condition, int32_t before, uint32_t timeout) {
+    uint64_t end = milliseconds() + timeout;
+    while (*condition == before) {
+        if (timeout != 0xffffffff && milliseconds() >= end) {
+            bl_error(1460);
+            return 0;
+        }
+        bl_changed_wait(1);
+    }
+    return 1;
+}
+//= i32 SleepConditionVariableCS(ptr, ptr, i32)
+int x_SleepConditionVariableCS(const int32_t *condition, struct section *s, uint32_t timeout) {
+    int32_t before = *condition, count = s->count;
+    s->count = 1;
+    x_LeaveCriticalSection(s);
+    int woken = sleep_until_woken(condition, before, timeout);
+    x_EnterCriticalSection(s);
+    s->count = count;
+    return woken;
+}
+//= i32 SleepConditionVariableSRW(ptr, ptr, i32, i32)
+int x_SleepConditionVariableSRW(const int32_t *condition, int32_t *lock, uint32_t timeout, uint32_t flags) {
+    int32_t before = *condition;
+    if (flags & 1) x_ReleaseSRWLockShared(lock);
+    else x_ReleaseSRWLockExclusive(lock);
+    int woken = sleep_until_woken(condition, before, timeout);
+    if (flags & 1) x_AcquireSRWLockShared(lock);
+    else x_AcquireSRWLockExclusive(lock);
+    return woken;
+}
+//= i32 WaitOnAddress(ptr, ptr, i32, i32)
+int x_WaitOnAddress(const volatile void *address, const void *compare, uint32_t size, uint32_t timeout) {
+    uint64_t end = milliseconds() + timeout;
+    while (!memcmp((const void *)address, compare, size)) {
+        if (timeout != 0xffffffff && milliseconds() >= end) {
+            bl_error(1460);
+            return 0;
+        }
+        bl_changed_wait(1);
+    }
+    return 1;
+}
+//= void WakeByAddressSingle|WakeByAddressAll(ptr) = x_wake_address
+void x_wake_address(void *address) { bl_changed_signal(); }
+
+// A list of entries that each start with the address of the next: the first of
+// them, then how many there are.
+struct list { uint32_t first; uint16_t depth, sequence; };
+//= void InitializeSListHead|RtlInitializeSListHead(ptr) = x_list_clear
+void x_list_clear(struct list *l) { *l = (struct list){0, 0, 0}; }
+//= ptr InterlockedPushEntrySList(ptr, ptr)
+void *x_InterlockedPushEntrySList(struct list *l, uint32_t *entry) {
+    uint32_t before = l->first;
+    *entry = before;
+    l->first = bl_guest(entry), l->depth++, l->sequence++;
+    return before ? H(before) : NULL;
+}
+//= ptr InterlockedPopEntrySList(ptr)
+void *x_InterlockedPopEntrySList(struct list *l) {
+    if (!l->first) return NULL;
+    uint32_t *entry = H(l->first);
+    l->first = *entry, l->depth--, l->sequence++;
+    return entry;
+}
+//= ptr InterlockedFlushSList(ptr)
+void *x_InterlockedFlushSList(struct list *l) {
+    uint32_t before = l->first;
+    l->first = 0, l->depth = 0, l->sequence++;
+    return before ? H(before) : NULL;
+}
+
+// 0 not begun, 1 under way, 2 done, with the program's context above.
+//= i32 InitOnceBeginInitialize(ptr, i32, ptr, ptr)
+int x_InitOnceBeginInitialize(uint32_t *once, uint32_t flags, uint32_t *pending, uint32_t *context) {
+    while (*once == 1) bl_changed_wait(1);
+    if (!*once) {
+        *pending = 1;
+        if (flags & 1) return 0;   // only asks
+        *once = 1;
+        return 1;
+    }
+    *pending = 0;
+    if (context) *context = *once & ~3u;
+    return 1;
+}
+//= i32 InitOnceComplete(ptr, i32, ptr)
+int x_InitOnceComplete(uint32_t *once, uint32_t flags, void *context) {
+    *once = flags & 4 ? 0 : 2 | (context ? bl_guest(context) & ~3u : 0);
+    bl_changed_signal();
+    return 1;
+}
+//= i32 InitOnceExecuteOnce(ptr, i32, i32, ptr)
+int x_InitOnceExecuteOnce(uint32_t *once, uint32_t function, uint32_t parameter, uint32_t *context) {
+    uint32_t pending = 0;
+    if (!x_InitOnceBeginInitialize(once, 0, &pending, context)) return 0;
+    if (!pending) return 1;
+    uint32_t *made = guest_calloc(1, 4);
+    int ok = (int)bl_callback(bl_cpu, function, bl_guest(once), parameter, bl_guest(made), 0);
+    x_InitOnceComplete(once, ok ? 0 : 4, *made ? H(*made) : NULL);
+    if (ok && context) *context = *made;
+    guest_free(made);
+    return ok;
+}
+
+// ---- Heaps --------------------------------------------------------------------
+
+//= ptr RtlAllocateHeap(i64, i32, i32) = x_HeapAlloc
+//= i32 RtlFreeHeap(i64, i32, ptr) = x_HeapFree
+//= ptr RtlReAllocateHeap(i64, i32, ptr, i32) = x_HeapReAlloc
+//= i32 RtlSizeHeap(i64, i32, ptr) = x_HeapSize
+//= i32 HeapValidate(i64, i32, ptr) => 1
+//= i32 HeapSetInformation(i64, i32, ptr, i32) => 1
+//= i32 HeapCompact(i64, i32) => 1048576
+//= i32 GlobalMemoryStatusEx(ptr)
+int x_GlobalMemoryStatusEx(uint32_t *to) {
+    uint64_t all = (uint64_t)sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE), *q = (uint64_t *)(to + 2);
+    to[1] = 50;
+    q[0] = all, q[1] = all / 2, q[2] = all, q[3] = all / 2;
+    q[4] = q[5] = 0x7ffe0000, q[6] = 0;
+    return 1;
+}
+
+// ---- Time ---------------------------------------------------------------------
+
+//= q64 GetTickCount64()
+uint64_t x_GetTickCount64(void) { return milliseconds(); }
+//= void GetSystemTimePreciseAsFileTime(ptr) = x_GetSystemTimeAsFileTime
+//= i32 SleepEx(i32, i32)
+int x_SleepEx(uint32_t ms, int alertable) {
+    x_Sleep(ms);
+    return 0;
+}
+
+// ---- What the process is ------------------------------------------------------
+
+//= i64 GetModuleHandleW(wstr) = x_GetModuleHandleA
+//= i64 LoadLibraryW(wstr) = x_LoadLibraryA
+//= i64 LoadLibraryExA(ptr, i64, i32)
+int64_t x_LoadLibraryExA(const char *name, int64_t file, uint32_t flags) { return x_LoadLibraryA(name); }
+//= i64 LoadLibraryExW(wstr, i64, i32)
+int64_t x_LoadLibraryExW(const char *name, int64_t file, uint32_t flags) { return x_LoadLibraryA(name); }
+//= i32 GetModuleHandleExA(i32, ptr, ptr)
+int x_GetModuleHandleExA(uint32_t flags, const char *name, uint32_t *to) {
+    // 4 asks for the module that an address is in.
+    *to = flags & 4 ? bl_guest((void *)bl_image[0]) : (uint32_t)x_GetModuleHandleA(name);
+    return *to != 0;
+}
+//= i32 GetModuleHandleExW(i32, ptr, ptr)
+int x_GetModuleHandleExW(uint32_t flags, const utf16 *name, uint32_t *to) {
+    char *s = flags & 4 || !name ? NULL : bl_narrow(name);
+    int r = x_GetModuleHandleExA(flags, s, to);
+    guest_free(s);
+    return r;
+}
+//= ptr GetCommandLineW()
+utf16 *x_GetCommandLineW(void) {
+    static utf16 *line;
+    if (!line) line = bl_widen(x_GetCommandLineA());
+    return line;
+}
+//= void GetStartupInfoW(ptr) = x_GetStartupInfoA
+//= i32 GetVersionExW|RtlGetVersion(ptr) = x_GetVersionExW
+int x_GetVersionExW(struct version *to) {
+    // The text is wide, and the rest as for bytes.
+    uint32_t size = to->size;
+    struct version one = {sizeof one};
+    x_GetVersionExA(&one);
+    to->major = one.major, to->minor = one.minor, to->build = one.build, to->platform = one.platform;
+    if (size > 20) memset(to->pack, 0, size - 20);
+    return 1;
+}
+//= void GetNativeSystemInfo(ptr) = x_GetSystemInfo
+//= i32 GetHandleInformation(i64, ptr) => 0
+//= i32 GetHostNameW(ptr, i32)
+int x_GetHostNameW(utf16 *to, int room) {
+    char name[256] = "";
+    gethostname(name, sizeof name - 1);
+    utf16 *w = bl_widen(name);
+    int fits = (int)bl_wcslen(w) < room;
+    if (fits) memcpy(to, w, (bl_wcslen(w) + 1) * 2);
+    guest_free(w);
+    return fits ? 0 : -1;
+}
+//= ptr EncodePointer|DecodePointer(ptr) = x_same_pointer
+void *x_same_pointer(void *p) { return p; }
+//= ptr AddVectoredExceptionHandler(i32, ptr) => 0
+//= void RtlCaptureContext(ptr) => 0
+//= i32 vDbgPrintExWithPrefix(ptr, i32, i32, ptr, ptr) => 0
+
+// ---- The console --------------------------------------------------------------
+
+//= i32 GetConsoleCP|GetConsoleOutputCP() => 65001
+//= i32 SetConsoleCP|SetConsoleOutputCP(i32) => 1
+//= ptr GetConsoleWindow() => 0
+static int put_all(int fd, const char *from, size_t size) {
+    for (size_t n = 0; n < size;) {
+        ssize_t w = write(fd, from + n, size - n);
+        if (w <= 0) {
+            bl_fail();
+            return 0;
+        }
+        n += w;
+    }
+    return 1;
+}
+//= i32 WriteConsoleA(i64, ptr, i32, ptr, ptr)
+int x_WriteConsoleA(int64_t h, const char *from, uint32_t n, uint32_t *count, void *reserved) {
+    int r = put_all(descriptor(h), from, n);
+    if (count) *count = n;
+    return r;
+}
+//= i32 WriteConsoleW(i64, ptr, i32, ptr, ptr)
+int x_WriteConsoleW(int64_t h, const utf16 *from, uint32_t n, uint32_t *count, void *reserved) {
+    size_t size = bl_to_utf8(from, n, NULL, 0);
+    char *s = malloc(size + 1);
+    bl_to_utf8(from, n, s, size);
+    int r = put_all(descriptor(h), s, size);
+    free(s);
+    if (count) *count = n;
+    return r;
+}
+//= i32 ReadConsoleA(i64, ptr, i32, ptr, ptr) = x_ReadConsoleA blocks
+int x_ReadConsoleA(int64_t h, char *to, uint32_t room, uint32_t *count, void *control) {
+    ssize_t n = read(descriptor(h), to, room);
+    if (n < 0) {
+        bl_fail();
+        return 0;
+    }
+    if (count) *count = n;
+    return 1;
+}
+//= i32 ReadConsoleW(i64, ptr, i32, ptr, ptr) = x_ReadConsoleW blocks
+int x_ReadConsoleW(int64_t h, utf16 *to, uint32_t room, uint32_t *count, void *control) {
+    // No byte becomes more than one unit.
+    char *s = malloc(room + 1);
+    ssize_t n = read(descriptor(h), s, room);
+    if (n < 0) {
+        bl_fail();
+        free(s);
+        return 0;
+    }
+    size_t units = bl_to_utf16(s, n, to, room);
+    free(s);
+    if (count) *count = units;
+    return 1;
+}
+// A key press for one byte of input.
+//= i32 ReadConsoleInputW(i64, ptr, i32, ptr) = x_ReadConsoleInputW blocks
+int x_ReadConsoleInputW(int64_t h, uint16_t *to, uint32_t room, uint32_t *count) {
+    char c;
+    if (read(0, &c, 1) != 1) {
+        *count = 0;
+        return 0;
+    }
+    memset(to, 0, 20);
+    to[0] = 1, to[2] = 1, to[4] = 1;
+    to[5] = to[7] = c == '\n' ? '\r' : (uint8_t)c;
+    *count = 1;
+    return 1;
+}
+// Fails for files and pipes, by which programs tell them from the console.
+//= i32 GetConsoleMode(i64, ptr)
+int x_GetConsoleMode(int64_t h, uint32_t *mode) {
+    if (!isatty(descriptor(h))) {
+        bl_error(6);
+        return 0;
+    }
+    *mode = 7;
+    return 1;
+}
+//= i32 SetConsoleMode(i64, i32)
+int x_SetConsoleMode(int64_t h, uint32_t mode) {
+    if (!isatty(descriptor(h))) {
+        bl_error(6);
+        return 0;
+    }
+    return 1;
+}
+//= i32 SetConsoleTitleA(ptr)
+int x_SetConsoleTitleA(const char *title) {
+    if (isatty(1)) dprintf(1, "\033]0;%s\007", title);
+    return 1;
+}
+//= i32 SetConsoleTitleW(wstr) = x_SetConsoleTitleA
+//= i32 GetConsoleScreenBufferInfo(i64, ptr)
+int x_GetConsoleScreenBufferInfo(int64_t h, uint16_t *to) {
+    struct winsize w;
+    if (ioctl(descriptor(h), TIOCGWINSZ, &w)) {
+        bl_error(6);
+        return 0;
+    }
+    memset(to, 0, 22);
+    to[0] = w.ws_col, to[1] = w.ws_row, to[4] = 7;
+    to[7] = w.ws_col - 1, to[8] = w.ws_row - 1, to[9] = w.ws_col, to[10] = w.ws_row;
+    return 1;
+}
+// Terminals have red and blue the other way round.
+static int colour(int c) { return (c & 1) << 2 | (c & 2) | (c >> 2 & 1); }
+//= i32 SetConsoleTextAttribute(i64, i32)
+int x_SetConsoleTextAttribute(int64_t h, uint32_t a) {
+    int fd = descriptor(h);
+    if (!isatty(fd)) return 1;
+    int fore = (a & 255) == 7 ? 39 : (a & 8 ? 90 : 30) + colour(a);
+    int back = (a >> 4 & 0x80 ? 100 : 40) + colour(a >> 4);
+    if (a >> 4 & 8) back = 100 + colour(a >> 4);
+    dprintf(fd, "\033[0;%d;%dm", fore, back == 40 ? 49 : back);
+    return 1;
+}
+//= i32 SetConsoleCursorPosition(i64, i32)
+int x_SetConsoleCursorPosition(int64_t h, uint32_t at) {
+    int fd = descriptor(h);
+    if (isatty(fd)) dprintf(fd, "\033[%u;%uH", (at >> 16) + 1, (at & 0xffff) + 1);
+    return 1;
+}
+//= i32 FlushConsoleInputBuffer(i64)
+int x_FlushConsoleInputBuffer(int64_t h) {
+    tcflush(descriptor(h), TCIFLUSH);
+    return 1;
+}
+//= void OutputDebugStringW(wstr) = x_OutputDebugStringW
+void x_OutputDebugStringW(const char *s) {
+    if (getenv("BINLIFT_DEBUG_STRINGS")) dprintf(2, "%s", s);
+}
+// The terminal keeps its own picture; there is nothing to fill.
+//= i32 FillConsoleOutputCharacterW(i64, i16, i32, i32, ptr)
+int x_FillConsoleOutputCharacterW(int64_t h, uint16_t c, uint32_t n, uint32_t at, uint32_t *written) {
+    *written = n;
+    return 1;
+}
+
+// ---- Still more of files ------------------------------------------------------
+
+//= i32 RemoveDirectoryW(wpath)
+int x_RemoveDirectoryW(const char *path) {
+    if (!rmdir(path)) return 1;
+    bl_fail();
+    return 0;
+}
+//= i32 SetCurrentDirectoryW(wpath)
+int x_SetCurrentDirectoryW(const char *path) {
+    if (!chdir(path)) return 1;
+    bl_fail();
+    return 0;
+}
+//= i32 MoveFileW(wpath, wpath) = x_MoveFileA
+//= i32 MoveFileExW(wpath, wpath, i32) = x_MoveFileExA
+extern int x_CopyFileA(const char *, const char *, int);
+//= i32 CopyFileW(wpath, wpath, i32) = x_CopyFileA
+// Text for a buffer of wide characters: its length, or the room it needs.
+static uint32_t give_wide(const char *s, utf16 *to, uint32_t room) {
+    utf16 *w = bl_widen(s);
+    uint32_t n = bl_wcslen(w);
+    if (n < room) memcpy(to, w, (n + 1) * 2);
+    else n++;
+    guest_free(w);
+    return n;
+}
+//= i32 GetCurrentDirectoryW(i32, ptr)
+int x_GetCurrentDirectoryW(uint32_t room, utf16 *to) {
+    char here[1024];
+    if (!getcwd(here, sizeof here)) return 0;
+    char *w = bl_windows_path(here);
+    int n = give_wide(w, to, room);
+    guest_free(w);
+    return n;
+}
+//= i32 GetTempPathW|GetTempPath2W(i32, ptr) = x_GetTempPathW
+int x_GetTempPathW(uint32_t room, utf16 *to) { return give_wide("C:\\tmp\\", to, room); }
+//= i32 GetFullPathNameW(wstr, i32, ptr, ptr)
+int x_GetFullPathNameW(const char *path, uint32_t room, utf16 *to, uint32_t *file) {
+    char *unixed = bl_path(path), whole[2048], here[1024] = "";
+    if (unixed[0] != '/') getcwd(here, sizeof here);
+    snprintf(whole, sizeof whole, "%s%s%s", here, *here ? "/" : "", unixed);
+    guest_free(unixed);
+    char *w = bl_windows_path(whole);
+    int n = give_wide(w, to, room);
+    guest_free(w);
+    if (file && (uint32_t)n < room) {
+        utf16 *name = to;
+        for (utf16 *s = to; *s; s++)
+            if (*s == '\\' && s[1]) name = s + 1;
+        *file = bl_guest(name);
+    }
+    return n;
+}
+//= i32 GetLongPathNameW(wstr, ptr, i32)
+int x_GetLongPathNameW(const char *path, utf16 *to, uint32_t room) {
+    char *unixed = bl_path(path);
+    int there = !access(unixed, F_OK);
+    guest_free(unixed);
+    if (!there) {
+        bl_error(2);
+        return 0;
+    }
+    return give_wide(path, to, room);
+}
+//= i32 GetFinalPathNameByHandleW(i64, ptr, i32, i32)
+int x_GetFinalPathNameByHandleW(int64_t h, utf16 *to, uint32_t room, uint32_t flags) {
+    char path[1024];
+    if (fcntl(descriptor(h), F_GETPATH, path)) {
+        bl_error(6);
+        return 0;
+    }
+    char *w = bl_windows_path(path);
+    int n = give_wide(w, to, room);
+    guest_free(w);
+    return n;
+}
+//= i32 CompareFileTime(ptr, ptr)
+int x_CompareFileTime(const void *a, const void *b) {
+    uint64_t x = read_time(a), y = read_time(b);
+    return x < y ? -1 : x > y;
+}
+static void put_time(void *to, struct timespec t) { write_time(to, (t.tv_sec + EPOCH) * 10000000 + t.tv_nsec / 100); }
+// Attributes, when it was made, used and written, and its size.
+static void describe(const struct stat *s, uint32_t *to) {
+    int a = S_ISDIR(s->st_mode) ? 0x10 : 0;
+    if (!(s->st_mode & S_IWUSR)) a |= 1;
+    to[0] = a ? a : 0x80;
+    put_time(to + 1, s->st_birthtimespec);
+    put_time(to + 3, s->st_atimespec);
+    put_time(to + 5, s->st_mtimespec);
+}
+//= i32 GetFileAttributesExA(path, i32, ptr)
+int x_GetFileAttributesExA(const char *path, int level, uint32_t *to) {
+    struct stat s;
+    if (stat(path, &s)) {
+        bl_fail();
+        return 0;
+    }
+    describe(&s, to);
+    to[7] = (uint64_t)s.st_size >> 32, to[8] = (uint32_t)s.st_size;
+    return 1;
+}
+//= i32 GetFileAttributesExW(wpath, i32, ptr) = x_GetFileAttributesExA
+//= i32 GetFileInformationByHandle(i64, ptr)
+int x_GetFileInformationByHandle(int64_t h, uint32_t *to) {
+    struct stat s;
+    if (fstat(descriptor(h), &s)) {
+        bl_fail();
+        return 0;
+    }
+    describe(&s, to);
+    to[7] = s.st_dev;
+    to[8] = (uint64_t)s.st_size >> 32, to[9] = (uint32_t)s.st_size;
+    to[10] = s.st_nlink;
+    to[11] = (uint64_t)s.st_ino >> 32, to[12] = (uint32_t)s.st_ino;
+    return 1;
+}
+//= i32 GetFileTime(i64, ptr, ptr, ptr)
+int x_GetFileTime(int64_t h, void *created, void *used, void *written) {
+    struct stat s;
+    if (fstat(descriptor(h), &s)) {
+        bl_fail();
+        return 0;
+    }
+    if (created) put_time(created, s.st_birthtimespec);
+    if (used) put_time(used, s.st_atimespec);
+    if (written) put_time(written, s.st_mtimespec);
+    return 1;
+}
+//= i32 GetFileSizeEx(i64, ptr)
+int x_GetFileSizeEx(int64_t h, void *to) {
+    struct stat s;
+    if (fstat(descriptor(h), &s)) {
+        bl_fail();
+        return 0;
+    }
+    int64_t size = s.st_size;
+    memcpy(to, &size, 8);
+    return 1;
+}
+//= i32 SetFilePointerEx(i64, q64, ptr, i32)
+int x_SetFilePointerEx(int64_t h, int64_t by, void *result, uint32_t from) {
+    int64_t at = lseek(descriptor(h), by, from);
+    if (at < 0) {
+        bl_fail();
+        return 0;
+    }
+    if (result) memcpy(result, &at, 8);
+    return 1;
+}
+//= i64 FindFirstFileExW(wpath, i32, ptr, i32, ptr, i32)
+int64_t x_FindFirstFileExW(const char *path, int level, struct find_data_wide *to, int search, void *filter, int flags) {
+    return x_FindFirstFileW(path, to);
+}
+//= i64 CreateFileMappingW(i64, ptr, i32, i32, i32, wstr) = x_CreateFileMappingA

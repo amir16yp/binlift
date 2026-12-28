@@ -403,8 +403,8 @@ static void put(struct text *t, const char *s, size_t n) {
 }
 // The arguments are in slots of 4 bytes. Returns the length that the whole text
 // has; only `room` bytes are written, without a nought unless it fits.
-int bl_format(char *to, size_t room, const char *f, const uint32_t *slot) __asm("_bl32.format");
-int bl_format(char *to, size_t room, const char *f, const uint32_t *slot) {
+// In a wide format, `%s` and `%c` are wide and `%S` is not.
+static int format_as(char *to, size_t room, const char *f, const uint32_t *slot, bool wide_format) {
     struct text t = {to, room, 0};
     while (*f) {
         if (*f != '%') {
@@ -445,13 +445,19 @@ int bl_format(char *to, size_t room, const char *f, const uint32_t *slot) {
         } else if (type == 'n') {
             *(int *)H(*slot++) = t.length;
             continue;
+        } else if ((type == 'c' || type == 'C') && !narrow && (wide || (type == 'C') != wide_format)) {
+            utf16 one[2] = {(utf16)*slot++, 0};
+            char *converted = bl_narrow(one);
+            snprintf(spec + used, sizeof spec - used, "s");
+            n = snprintf(small, sizeof small, spec, converted);
+            guest_free(converted);
         } else if (type == 'c' || type == 'C') {
             snprintf(spec + used, sizeof spec - used, "c");
             n = snprintf(small, sizeof small, spec, (int)(uint8_t)*slot++);
         } else if (type == 's' || type == 'S') {
             snprintf(spec + used, sizeof spec - used, "s");
             guest a = *slot++;
-            char *converted = (wide || type == 'S') && !narrow && a ? bl_narrow(H(a)) : NULL;
+            char *converted = !narrow && (wide || (type == 'S') != wide_format) && a ? bl_narrow(H(a)) : NULL;
             const char *s = converted ? converted : a ? (const char *)H(a) : "(null)";
             n = snprintf(NULL, 0, spec, s);
             if (n >= (int)sizeof small) piece = malloc(n + 1);
@@ -466,6 +472,25 @@ int bl_format(char *to, size_t room, const char *f, const uint32_t *slot) {
     }
     if (t.length < t.room) t.to[t.length] = 0;
     return t.length;
+}
+int bl_format(char *to, size_t room, const char *f, const uint32_t *slot) __asm("_bl32.format");
+int bl_format(char *to, size_t room, const char *f, const uint32_t *slot) { return format_as(to, room, f, slot, false); }
+// For wsprintfW and wvsprintfW, which write at most 1024 units.
+int bl_format_wide(utf16 *to, const utf16 *wide_format, const uint32_t *slots) __asm("_bl32.format_wide");
+int bl_format_wide(utf16 *to, const utf16 *wide_format, const uint32_t *slots) {
+    char *f = bl_narrow(wide_format);
+    int n = format_as(NULL, 0, f, slots, true);
+    char *s = malloc(n + 1);
+    format_as(s, n + 1, f, slots, true);
+    utf16 *w = bl_widen(s);
+    size_t length = bl_wcslen(w);
+    if (length > 1023) length = 1023;
+    memcpy(to, w, length * 2);
+    to[length] = 0;
+    guest_free(w);
+    free(s);
+    guest_free(f);
+    return length;
 }
 //= i32 sprintf(ptr, ptr, va) = crt_sprintf
 int crt_sprintf(char *to, const char *f, const uint32_t *slots) { return bl_format(to, 0x7fffffff, f, slots); }
@@ -863,4 +888,1146 @@ int x__except_handler3(void *record, void *frame, void *context, void *dispatche
     fprintf(stderr, "binlift: the program had an exception, which is not supported\n");
     crt_exit_now(70);
     return 1;
+}
+
+// ---- What 64-bit programs have ------------------------------------------------
+
+#include <wctype.h>
+#include <locale.h>
+
+// ---- Memory and allocation ----
+
+//= ptr _malloc_base(i32) = crt_malloc
+//= ptr _calloc_base(i32, i32) = crt_calloc
+//= ptr _realloc_base(ptr, i32) = crt_realloc
+//= void _free_base(ptr) = crt_free
+//= ptr _recalloc(ptr, i32, i32)
+void *x__recalloc(void *p, uint32_t n, uint32_t size) {
+    size_t all = (size_t)n * size, before = p ? guest_size(p) : 0;
+    uint8_t *r = crt_realloc(p, all);
+    if (r && all > before) memset(r + before, 0, all - before);
+    return r;
+}
+// The address that was allocated is kept before the aligned one.
+//= ptr _aligned_malloc(i32, i32)
+void *x__aligned_malloc(uint32_t size, uint32_t alignment) {
+    if (alignment < 4) alignment = 4;
+    uint8_t *p = guest_malloc((size_t)size + alignment + 4);
+    if (!p) return NULL;
+    uint8_t *r = (uint8_t *)(((uintptr_t)p + 4 + alignment - 1) & ~(uintptr_t)(alignment - 1));
+    ((uint32_t *)r)[-1] = bl_guest(p);
+    return r;
+}
+//= void _aligned_free(ptr)
+void x__aligned_free(void *p) {
+    if (p) guest_free(H(((uint32_t *)p)[-1]));
+}
+static int copy_safe(void *to, size_t room, const void *from, size_t n) {
+    if (!n) return 0;
+    if (!to) return EINVAL;
+    if (!from || n > room) {
+        memset(to, 0, room);
+        return from ? ERANGE : EINVAL;
+    }
+    memmove(to, from, n);
+    return 0;
+}
+//= i32 memcpy_s|memmove_s(ptr, i32, ptr, i32) = crt_copy_safe
+int crt_copy_safe(void *to, uint32_t room, const void *from, uint32_t n) { return copy_safe(to, room, from, n); }
+
+// ---- Strings with their room ----
+
+// Copy at most `n` of `from` to `to[at]`, of `room` units of `unit` bytes.
+static int append(void *to, size_t at, size_t room, const void *from, size_t n, int unit) {
+    bool cut = (uint32_t)n == 0xffffffff;
+    size_t length = 0;
+    while (length < n && (unit == 1 ? ((const char *)from)[length] : ((const utf16 *)from)[length])) length++;
+    if (at >= room) return EINVAL;
+    size_t fits = room - at - 1;
+    if (length > fits && !cut) {
+        memset(to, 0, unit);
+        return ERANGE;
+    }
+    if (length > fits) length = fits;
+    memmove((char *)to + at * unit, from, length * unit);
+    memset((char *)to + (at + length) * unit, 0, unit);
+    return 0;
+}
+//= i32 strcpy_s(ptr, i32, ptr) = crt_string_copy
+int crt_string_copy(char *to, uint32_t room, const char *from) { return append(to, 0, room, from, strlen(from), 1); }
+//= i32 strcat_s(ptr, i32, ptr) = crt_string_append
+int crt_string_append(char *to, uint32_t room, const char *from) { return append(to, strnlen(to, room), room, from, strlen(from), 1); }
+//= i32 strncpy_s(ptr, i32, ptr, i32) = crt_string_copy_some
+int crt_string_copy_some(char *to, uint32_t room, const char *from, uint32_t n) { return append(to, 0, room, from, n, 1); }
+//= i32 strncat_s(ptr, i32, ptr, i32) = crt_string_append_some
+int crt_string_append_some(char *to, uint32_t room, const char *from, uint32_t n) { return append(to, strnlen(to, room), room, from, n, 1); }
+static size_t wide_most(const utf16 *s, size_t most) {
+    size_t n = 0;
+    while (n < most && s[n]) n++;
+    return n;
+}
+//= i32 wcscpy_s(ptr, i32, ptr) = crt_wide_copy
+int crt_wide_copy(utf16 *to, uint32_t room, const utf16 *from) { return append(to, 0, room, from, bl_wcslen(from), 2); }
+//= i32 wcscat_s(ptr, i32, ptr) = crt_wide_append
+int crt_wide_append(utf16 *to, uint32_t room, const utf16 *from) { return append(to, wide_most(to, room), room, from, bl_wcslen(from), 2); }
+//= i32 wcsncpy_s(ptr, i32, ptr, i32) = crt_wide_copy_some
+int crt_wide_copy_some(utf16 *to, uint32_t room, const utf16 *from, uint32_t n) { return append(to, 0, room, from, n, 2); }
+//= i32 wcsncat_s(ptr, i32, ptr, i32) = crt_wide_append_some
+int crt_wide_append_some(utf16 *to, uint32_t room, const utf16 *from, uint32_t n) {
+    return append(to, wide_most(to, room), room, from, n, 2);
+}
+//= i32 strnlen(ptr, i32) = crt_strnlen
+int crt_strnlen(const char *s, uint32_t most) { return strnlen(s, most); }
+//= i32 wcsnlen(ptr, i32) = crt_wcsnlen
+int crt_wcsnlen(const utf16 *s, uint32_t most) { return wide_most(s, most); }
+//= ptr strtok_s(ptr, ptr, ptr) = crt_strtok_s
+char *crt_strtok_s(char *s, const char *between, uint32_t *rest) {
+    char *r = *rest ? H(*rest) : NULL, *found = s || r ? strtok_r(s, between, &r) : NULL;
+    *rest = r ? bl_guest(r) : 0;
+    return found;
+}
+
+// ---- Wide strings ----
+
+static bool among(utf16 c, const utf16 *set) {
+    for (; *set; set++)
+        if (*set == c) return true;
+    return false;
+}
+//= i32 wcsspn(ptr, ptr) = crt_wcsspn
+int crt_wcsspn(const utf16 *s, const utf16 *set) {
+    int n = 0;
+    while (s[n] && among(s[n], set)) n++;
+    return n;
+}
+//= i32 wcscspn(ptr, ptr) = crt_wcscspn
+int crt_wcscspn(const utf16 *s, const utf16 *set) {
+    int n = 0;
+    while (s[n] && !among(s[n], set)) n++;
+    return n;
+}
+//= ptr wcspbrk(ptr, ptr) = crt_wcspbrk
+utf16 *crt_wcspbrk(const utf16 *s, const utf16 *set) {
+    s += crt_wcscspn(s, set);
+    return *s ? (utf16 *)s : NULL;
+}
+//= ptr wcsncat(ptr, ptr, i32) = crt_wcsncat
+utf16 *crt_wcsncat(utf16 *to, const utf16 *from, uint32_t n) {
+    utf16 *p = to + bl_wcslen(to);
+    while (n-- && *from) *p++ = *from++;
+    *p = 0;
+    return to;
+}
+static utf16 *token(utf16 *s, const utf16 *between, utf16 **rest) {
+    if (!s) s = *rest;
+    if (!s) return NULL;
+    s += crt_wcsspn(s, between);
+    if (!*s) {
+        *rest = NULL;
+        return NULL;
+    }
+    utf16 *end = s + crt_wcscspn(s, between);
+    if (*end) *end++ = 0, *rest = end;
+    else *rest = NULL;
+    return s;
+}
+//= ptr wcstok(ptr, ptr) = crt_wcstok
+utf16 *crt_wcstok(utf16 *s, const utf16 *between) {
+    static _Thread_local utf16 *rest;
+    return token(s, between, &rest);
+}
+//= ptr wcstok_s(ptr, ptr, ptr) = crt_wcstok_s
+utf16 *crt_wcstok_s(utf16 *s, const utf16 *between, uint32_t *rest) {
+    utf16 *r = *rest ? H(*rest) : NULL, *found = token(s, between, &r);
+    *rest = r ? bl_guest(r) : 0;
+    return found;
+}
+//= ptr _wcsdup(ptr)
+utf16 *x__wcsdup(const utf16 *s) {
+    if (!s) return NULL;
+    size_t n = (bl_wcslen(s) + 1) * 2;
+    utf16 *r = guest_malloc(n);
+    return memcpy(r, s, n);
+}
+//= i32 _wcsicoll(ptr, ptr) = x__wcsicmp
+//= i32 _stricoll(ptr, ptr) = crt_stricmp
+//= ptr _wcslwr(ptr)
+utf16 *x__wcslwr(utf16 *s) {
+    for (utf16 *p = s; *p; p++) *p = text_lower(*p);
+    return s;
+}
+//= ptr _wcsupr(ptr)
+utf16 *x__wcsupr(utf16 *s) {
+    for (utf16 *p = s; *p; p++) *p = text_upper(*p);
+    return s;
+}
+//= ptr _wcsrev(ptr)
+utf16 *x__wcsrev(utf16 *s) {
+    for (size_t i = 0, j = bl_wcslen(s); j > i + 1; i++, j--) {
+        utf16 c = s[i];
+        s[i] = s[j - 1], s[j - 1] = c;
+    }
+    return s;
+}
+
+#define WIDE_CLASS(name) int crt_##name(uint16_t c) { return name(c) != 0; }
+//= i32 iswalpha(i16) = crt_iswalpha
+WIDE_CLASS(iswalpha)
+//= i32 iswdigit(i16) = crt_iswdigit
+WIDE_CLASS(iswdigit)
+//= i32 iswalnum(i16) = crt_iswalnum
+WIDE_CLASS(iswalnum)
+//= i32 iswspace(i16) = crt_iswspace
+WIDE_CLASS(iswspace)
+//= i32 iswupper(i16) = crt_iswupper
+WIDE_CLASS(iswupper)
+//= i32 iswlower(i16) = crt_iswlower
+WIDE_CLASS(iswlower)
+//= i32 iswpunct(i16) = crt_iswpunct
+WIDE_CLASS(iswpunct)
+//= i32 iswprint(i16) = crt_iswprint
+WIDE_CLASS(iswprint)
+//= i32 iswcntrl(i16) = crt_iswcntrl
+WIDE_CLASS(iswcntrl)
+//= i32 iswxdigit(i16) = crt_iswxdigit
+WIDE_CLASS(iswxdigit)
+// The bits of the classes of Windows.
+//= i32 iswctype(i16, i16) = crt_iswctype
+int crt_iswctype(uint16_t c, uint16_t what) {
+    int t = 0;
+    if (iswupper(c)) t |= 1;
+    if (iswlower(c)) t |= 2;
+    if (iswdigit(c)) t |= 4;
+    if (iswspace(c)) t |= 8;
+    if (iswpunct(c)) t |= 0x10;
+    if (iswcntrl(c)) t |= 0x20;
+    if (c == ' ' || c == '\t') t |= 0x40;
+    if (iswxdigit(c)) t |= 0x80;
+    if (iswalpha(c)) t |= 0x100;
+    return (t & what) != 0;
+}
+
+// ---- Numbers ----
+
+//= q64 llabs|_abs64(q64) = crt_llabs
+int64_t crt_llabs(int64_t v) { return v < 0 ? -(uint64_t)v : (uint64_t)v; }
+//= q64 atoll|_atoi64(ptr) = crt_atoll
+int64_t crt_atoll(const char *s) { return strtoll(s, NULL, 10); }
+//= q64 strtoll|_strtoi64(ptr, ptr, i32) = crt_strtoll
+int64_t crt_strtoll(const char *s, uint32_t *end, int base) {
+    char *e;
+    int64_t v = strtoll(s, &e, base);
+    if (end) *end = bl_guest(e);
+    return v;
+}
+//= q64 strtoull|_strtoui64(ptr, ptr, i32) = crt_strtoull
+uint64_t crt_strtoull(const char *s, uint32_t *end, int base) {
+    char *e;
+    uint64_t v = strtoull(s, &e, base);
+    if (end) *end = bl_guest(e);
+    return v;
+}
+//= float strtof(ptr, ptr) = crt_strtof
+float crt_strtof(const char *s, uint32_t *end) {
+    char *e;
+    float v = strtof(s, &e);
+    if (end) *end = bl_guest(e);
+    return v;
+}
+// Numbers are written in ASCII, one byte for one unit, so how far a conversion
+// of the narrow copy went is how far into the wide text.
+#define FROM_WIDE(type, expression)                                                  \
+    char *n = bl_narrow(s), *e = n;                                                  \
+    type v = expression;                                                             \
+    if (end) *end = bl_guest(s + (e - n));                                           \
+    guest_free(n);                                                                   \
+    return v;
+//= double wcstod(ptr, ptr) = crt_wcstod
+double crt_wcstod(const utf16 *s, uint32_t *end) { FROM_WIDE(double, strtod(n, &e)) }
+//= i32 wcstol(ptr, ptr, i32) = crt_wcstol
+int crt_wcstol(const utf16 *s, uint32_t *end, int base) {
+    FROM_WIDE(int, ({ long long l = strtoll(n, &e, base); l > INT32_MAX ? INT32_MAX : l < INT32_MIN ? INT32_MIN : (int)l; }))
+}
+//= i32 wcstoul(ptr, ptr, i32) = crt_wcstoul
+int crt_wcstoul(const utf16 *s, uint32_t *end, int base) { FROM_WIDE(int, (int)strtoull(n, &e, base)) }
+//= q64 wcstoll|_wcstoi64(ptr, ptr, i32) = crt_wcstoll
+int64_t crt_wcstoll(const utf16 *s, uint32_t *end, int base) { FROM_WIDE(int64_t, strtoll(n, &e, base)) }
+//= q64 wcstoull|_wcstoui64(ptr, ptr, i32) = crt_wcstoull
+uint64_t crt_wcstoull(const utf16 *s, uint32_t *end, int base) { FROM_WIDE(uint64_t, strtoull(n, &e, base)) }
+//= double _wtof(wstr) = crt_atof
+//= i32 _wtoi|_wtol(wstr) = crt_atoi
+//= q64 _wtoi64|_wtoll(wstr) = crt_atoll
+
+static void digits64(uint64_t v, bool minus, char *to, int base) {
+    char s[66];
+    int n = 0;
+    if (base < 2 || base > 36) base = 10;
+    do s[n++] = "0123456789abcdefghijklmnopqrstuvwxyz"[v % base];
+    while (v /= base);
+    if (minus) *to++ = '-';
+    while (n) *to++ = s[--n];
+    *to = 0;
+}
+static utf16 *widen_to(const char *s, utf16 *to) {
+    size_t i = 0;
+    do to[i] = (uint8_t)s[i];
+    while (s[i++]);
+    return to;
+}
+static void signed64(int64_t v, char *to, int base) {
+    digits64(base == 10 && v < 0 ? -(uint64_t)v : (uint64_t)v, base == 10 && v < 0, to, base);
+}
+//= ptr _i64toa(q64, ptr, i32) = crt_i64toa
+char *crt_i64toa(int64_t v, char *to, int base) { return signed64(v, to, base), to; }
+//= ptr _ui64toa(q64, ptr, i32) = crt_ui64toa
+char *crt_ui64toa(uint64_t v, char *to, int base) { return digits64(v, false, to, base), to; }
+//= ptr _i64tow(q64, ptr, i32) = crt_i64tow
+utf16 *crt_i64tow(int64_t v, utf16 *to, int base) {
+    char s[68];
+    signed64(v, s, base);
+    return widen_to(s, to);
+}
+//= ptr _ui64tow(q64, ptr, i32) = crt_ui64tow
+utf16 *crt_ui64tow(uint64_t v, utf16 *to, int base) {
+    char s[68];
+    digits64(v, false, s, base);
+    return widen_to(s, to);
+}
+//= ptr _itow|_ltow(i32, ptr, i32) = crt_itow
+utf16 *crt_itow(int v, utf16 *to, int base) {
+    char s[36];
+    crt_itoa(v, s, base);
+    return widen_to(s, to);
+}
+//= ptr _ultow(i32, ptr, i32) = crt_ultow
+utf16 *crt_ultow(uint32_t v, utf16 *to, int base) {
+    char s[36];
+    x__ultoa(v, s, base);
+    return widen_to(s, to);
+}
+//= i32 mbstowcs(ptr, ptr, i32) = crt_mbstowcs
+int crt_mbstowcs(utf16 *to, const char *from, uint32_t room) {
+    utf16 *w = bl_widen(from);
+    size_t n = bl_wcslen(w);
+    if (to) {
+        if (n > room) n = room;
+        memcpy(to, w, (n < room ? n + 1 : n) * 2);
+    }
+    guest_free(w);
+    return n;
+}
+//= i32 wcstombs(ptr, ptr, i32) = crt_wcstombs
+int crt_wcstombs(char *to, const utf16 *from, uint32_t room) {
+    char *s = bl_narrow(from);
+    size_t n = strlen(s);
+    if (to) {
+        if (n > room) n = room;
+        memcpy(to, s, n < room ? n + 1 : n);
+    }
+    guest_free(s);
+    return n;
+}
+
+// ---- Mathematics ----
+
+#define FLOAT_ONE(name) float crt_##name(float x) { return name(x); }
+#define DOUBLE_ONE(name) double crt_##name(double x) { return name(x); }
+//= float acosf(float) = crt_acosf
+FLOAT_ONE(acosf)
+//= float asinf(float) = crt_asinf
+FLOAT_ONE(asinf)
+//= float atanf(float) = crt_atanf
+FLOAT_ONE(atanf)
+//= float cosf(float) = crt_cosf
+FLOAT_ONE(cosf)
+//= float sinf(float) = crt_sinf
+FLOAT_ONE(sinf)
+//= float tanf(float) = crt_tanf
+FLOAT_ONE(tanf)
+//= float coshf(float) = crt_coshf
+FLOAT_ONE(coshf)
+//= float sinhf(float) = crt_sinhf
+FLOAT_ONE(sinhf)
+//= float tanhf(float) = crt_tanhf
+FLOAT_ONE(tanhf)
+//= float acoshf(float) = crt_acoshf
+FLOAT_ONE(acoshf)
+//= float asinhf(float) = crt_asinhf
+FLOAT_ONE(asinhf)
+//= float atanhf(float) = crt_atanhf
+FLOAT_ONE(atanhf)
+//= float sqrtf(float) = crt_sqrtf
+FLOAT_ONE(sqrtf)
+//= float cbrtf(float) = crt_cbrtf
+FLOAT_ONE(cbrtf)
+//= float expf(float) = crt_expf
+FLOAT_ONE(expf)
+//= float exp2f(float) = crt_exp2f
+FLOAT_ONE(exp2f)
+//= float expm1f(float) = crt_expm1f
+FLOAT_ONE(expm1f)
+//= float logf(float) = crt_logf
+FLOAT_ONE(logf)
+//= float log2f(float) = crt_log2f
+FLOAT_ONE(log2f)
+//= float log10f(float) = crt_log10f
+FLOAT_ONE(log10f)
+//= float log1pf(float) = crt_log1pf
+FLOAT_ONE(log1pf)
+//= float floorf(float) = crt_floorf
+FLOAT_ONE(floorf)
+//= float ceilf(float) = crt_ceilf
+FLOAT_ONE(ceilf)
+//= float fabsf(float) = crt_fabsf
+FLOAT_ONE(fabsf)
+//= float roundf(float) = crt_roundf
+FLOAT_ONE(roundf)
+//= float truncf(float) = crt_truncf
+FLOAT_ONE(truncf)
+//= float rintf(float) = crt_rintf
+FLOAT_ONE(rintf)
+//= float nearbyintf(float) = crt_nearbyintf
+FLOAT_ONE(nearbyintf)
+//= float erff(float) = crt_erff
+FLOAT_ONE(erff)
+//= float erfcf(float) = crt_erfcf
+FLOAT_ONE(erfcf)
+//= float lgammaf(float) = crt_lgammaf
+FLOAT_ONE(lgammaf)
+//= float tgammaf(float) = crt_tgammaf
+FLOAT_ONE(tgammaf)
+#define FLOAT_TWO(name) float crt_##name(float x, float y) { return name(x, y); }
+#define DOUBLE_TWO(name) double crt_##name(double x, double y) { return name(x, y); }
+//= float atan2f(float, float) = crt_atan2f
+FLOAT_TWO(atan2f)
+//= float powf(float, float) = crt_powf
+FLOAT_TWO(powf)
+//= float fmodf(float, float) = crt_fmodf
+FLOAT_TWO(fmodf)
+//= float hypotf(float, float) = crt_hypotf
+FLOAT_TWO(hypotf)
+//= float copysignf(float, float) = crt_copysignf
+FLOAT_TWO(copysignf)
+//= float fmaxf(float, float) = crt_fmaxf
+FLOAT_TWO(fmaxf)
+//= float fminf(float, float) = crt_fminf
+FLOAT_TWO(fminf)
+//= float fdimf(float, float) = crt_fdimf
+FLOAT_TWO(fdimf)
+//= float remainderf(float, float) = crt_remainderf
+FLOAT_TWO(remainderf)
+//= double acosh(double) = crt_acosh
+DOUBLE_ONE(acosh)
+//= double asinh(double) = crt_asinh
+DOUBLE_ONE(asinh)
+//= double atanh(double) = crt_atanh
+DOUBLE_ONE(atanh)
+//= double cbrt(double) = crt_cbrt
+DOUBLE_ONE(cbrt)
+//= double erf(double) = crt_erf
+DOUBLE_ONE(erf)
+//= double erfc(double) = crt_erfc
+DOUBLE_ONE(erfc)
+//= double exp2(double) = crt_exp2
+DOUBLE_ONE(exp2)
+//= double expm1(double) = crt_expm1
+DOUBLE_ONE(expm1)
+//= double log2(double) = crt_log2
+DOUBLE_ONE(log2)
+//= double log1p(double) = crt_log1p
+DOUBLE_ONE(log1p)
+//= double round(double) = crt_round
+DOUBLE_ONE(round)
+//= double trunc(double) = crt_trunc
+DOUBLE_ONE(trunc)
+//= double rint(double) = crt_rint
+DOUBLE_ONE(rint)
+//= double nearbyint(double) = crt_nearbyint
+DOUBLE_ONE(nearbyint)
+//= double lgamma(double) = crt_lgamma
+DOUBLE_ONE(lgamma)
+//= double tgamma(double) = crt_tgamma
+DOUBLE_ONE(tgamma)
+//= double copysign|_copysign(double, double) = crt_copysign
+DOUBLE_TWO(copysign)
+//= double hypot|_hypot(double, double) = crt_hypot
+DOUBLE_TWO(hypot)
+//= double fmax(double, double) = crt_fmax
+DOUBLE_TWO(fmax)
+//= double fmin(double, double) = crt_fmin
+DOUBLE_TWO(fmin)
+//= double fdim(double, double) = crt_fdim
+DOUBLE_TWO(fdim)
+//= double remainder(double, double) = crt_remainder
+DOUBLE_TWO(remainder)
+//= double scalbn(double, i32) = crt_scalbn
+double crt_scalbn(double x, int n) { return scalbn(x, n); }
+//= i32 lrint(double) = crt_lrint
+int crt_lrint(double x) { return (int)llrint(x); }
+//= i32 lround(double) = crt_lround
+int crt_lround(double x) { return (int)llround(x); }
+//= q64 llrint(double) = crt_llrint
+int64_t crt_llrint(double x) { return llrint(x); }
+//= q64 llround(double) = crt_llround
+int64_t crt_llround(double x) { return llround(x); }
+//= i32 _finite(double) = crt_finite
+int crt_finite(double x) { return isfinite(x); }
+//= i32 _isnan(double) = crt_isnan
+int crt_isnan(double x) { return isnan(x); }
+// The classes of Windows: infinite, a number that is none, normal, smaller, zero.
+//= i16 _dclass(double) = crt_dclass
+int16_t crt_dclass(double x) {
+    int c = fpclassify(x);
+    return c == FP_INFINITE ? 1 : c == FP_NAN ? 2 : c == FP_NORMAL ? -1 : c == FP_SUBNORMAL ? -2 : 0;
+}
+//= i32 _control87|_clearfp|_statusfp(i32, i32) = x__controlfp
+//= i32 _controlfp_s(ptr, i32, i32)
+int x__controlfp_s(uint32_t *now, uint32_t value, uint32_t mask) {
+    if (now) *now = 0x9001f;
+    return 0;
+}
+//= void _fpreset() => 0
+
+// ---- The locale: there is only one ----
+
+//= i32 ___lc_codepage_func() => 65001
+//= i32 ___mb_cur_max_func() => 4
+//= i32 __lconv_init() => 0
+//= i32 _configthreadlocale(i32) => 2
+//= ptr setlocale(i32, ptr) = crt_setlocale
+char *crt_setlocale(int category, const char *name) {
+    static char *c;
+    if (!c) c = guest_strdup("C");
+    return c;
+}
+//= ptr _wsetlocale(i32, ptr) = crt_wsetlocale
+utf16 *crt_wsetlocale(int category, const utf16 *name) {
+    static utf16 *c;
+    if (!c) c = bl_widen("C");
+    return c;
+}
+// `struct lconv`: ten pointers to text, then eight bytes that say "unknown".
+//= ptr localeconv() = crt_localeconv
+void *crt_localeconv(void) {
+    static uint32_t *l;
+    if (!l) {
+        l = guest_calloc(1, 10 * 4 + 8 + 8 * 4);
+        uint32_t empty = bl_guest(guest_strdup(""));
+        for (int i = 0; i < 10; i++) l[i] = empty;
+        l[0] = bl_guest(guest_strdup("."));
+        memset(l + 10, 0x7f, 8);
+        uint32_t wide = bl_guest(bl_widen(""));
+        for (int i = 0; i < 8; i++) l[12 + i] = wide;
+        l[12] = bl_guest(bl_widen("."));
+    }
+    return l;
+}
+//= data __mb_cur_max = crt_max_bytes
+struct variable crt_max_bytes __asm("_crt_max_bytes") = {4, 0};
+
+// ---- The arguments, wide ----
+
+struct variable crt_wargv __asm("_crt_wargv") = {4, 0}, crt_wenviron = {4, 0}, crt_wcmdln = {4, 0}, crt_initenv = {4, 0},
+    crt_winitenv = {4, 0};
+//= data __wargv = crt_wargv
+//= data _wenviron = crt_wenviron
+//= data _wcmdln = crt_wcmdln
+//= data __initenv = crt_initenv
+//= data __winitenv = crt_winitenv
+static void wide_arguments(void) {
+    static bool done;
+    if (done) return;
+    done = true;
+    arguments();
+    uint32_t *argv = guest_calloc(bl_argc + 1, 4);
+    for (int i = 0; i < bl_argc; i++) argv[i] = bl_guest(bl_widen(bl_argv[i]));
+    *word(&crt_wargv) = bl_guest(argv);
+    *word(&crt_wcmdln) = bl_guest(bl_widen(H(*word(&crt_acmdln))));
+    *word(&crt_wenviron) = bl_guest(guest_calloc(1, 4));
+    *word(&crt_initenv) = *word(&crt_environ);
+    *word(&crt_winitenv) = *word(&crt_wenviron);
+}
+//= ptr __p___argc()
+uint32_t *x___p___argc(void) { return arguments(), word(&crt_argc); }
+//= ptr __p___argv()
+uint32_t *x___p___argv(void) { return arguments(), word(&crt_argv); }
+//= ptr __p__environ|__p___initenv() = x___p__environ
+uint32_t *x___p__environ(void) { return arguments(), word(&crt_environ); }
+//= ptr __p___wargv()
+uint32_t *x___p___wargv(void) { return wide_arguments(), word(&crt_wargv); }
+//= ptr __p__wenviron|__p___winitenv() = x___p__wenviron
+uint32_t *x___p__wenviron(void) { return wide_arguments(), word(&crt_wenviron); }
+//= ptr __p__wcmdln()
+uint32_t *x___p__wcmdln(void) { return wide_arguments(), word(&crt_wcmdln); }
+//= i32 __wgetmainargs(ptr, ptr, ptr, i32, ptr)
+int x___wgetmainargs(uint32_t *argc, uint32_t *argv, uint32_t *environment, int wildcards, void *how) {
+    wide_arguments();
+    *argc = *word(&crt_argc), *argv = *word(&crt_wargv), *environment = *word(&crt_wenviron);
+    return 0;
+}
+//= ptr _get_initial_narrow_environment()
+void *x__get_initial_narrow_environment(void) { return arguments(), H(*word(&crt_environ)); }
+//= ptr _get_initial_wide_environment()
+void *x__get_initial_wide_environment(void) { return wide_arguments(), H(*word(&crt_wenviron)); }
+// What follows the program's own name.
+static size_t after_name(const char *line) {
+    const char *p = line;
+    if (*p == '"') {
+        for (p++; *p && *p != '"'; p++) {}
+        if (*p) p++;
+    } else {
+        while (*p && *p != ' ') p++;
+    }
+    while (*p == ' ') p++;
+    return p - line;
+}
+//= ptr _get_narrow_winmain_command_line()
+char *x__get_narrow_winmain_command_line(void) {
+    arguments();
+    char *line = H(*word(&crt_acmdln));
+    return line + after_name(line);
+}
+//= ptr _get_wide_winmain_command_line()
+utf16 *x__get_wide_winmain_command_line(void) { return bl_widen(x__get_narrow_winmain_command_line()); }
+//= i32 _configure_narrow_argv|_configure_wide_argv(i32) => 0
+//= i32 _initialize_narrow_environment|_initialize_wide_environment() => 0
+//= void _set_app_type(i32) = x___set_app_type
+//= i32 _set_fmode(i32) => 0
+//= i32 _set_new_mode(i32) => 0
+//= i32 _callnewh(i32) => 0
+//= i32 _set_abort_behavior(i32, i32) => 0
+//= i32 _set_invalid_parameter_handler|_set_purecall_handler(ptr) => 0
+//= void _invalid_parameter_noinfo() => 0
+//= void _invalid_parameter_noinfo_noreturn|_invoke_watson|terminate() = crt_abort
+//= i32 _seh_filter_exe|_seh_filter_dll(i32, ptr) => 0
+
+// ---- The environment ----
+
+//= ptr _wgetenv(ptr) = crt_wgetenv
+utf16 *crt_wgetenv(const utf16 *name) { return NULL; }
+//= i32 _putenv(ptr) = crt_putenv
+int crt_putenv(const char *line) {
+    char *s = strdup(line), *equals = strchr(s, '=');
+    int r = -1;
+    if (equals) {
+        *equals = 0;
+        r = equals[1] ? setenv(s, equals + 1, 1) : unsetenv(s);
+    }
+    free(s);
+    return r;
+}
+//= i32 _wputenv(wstr) = crt_putenv
+
+// ---- Ending, and functions that are called later ----
+
+//= void _Exit|quick_exit(i32) = crt_exit_now
+//= i32 _crt_atexit(i32) = crt_atexit
+//= i32 _crt_at_quick_exit(i32) => 0
+//= void _register_thread_local_exe_atexit_callback(i32) => 0
+//= void _lock|_unlock(i32) => 0
+//= void __std_type_info_destroy_list(ptr) => 0
+// A table of functions is its first, its end and the end of its room.
+//= i32 _initialize_onexit_table(ptr)
+int x__initialize_onexit_table(uint32_t *table) {
+    if (!table) return -1;
+    if (table[0] == table[2]) table[0] = table[1] = table[2] = 0;
+    return 0;
+}
+//= i32 _register_onexit_function(ptr, i32)
+int x__register_onexit_function(uint32_t *table, uint32_t f) {
+    if (!table) return -1;
+    if (table[1] == table[2]) {
+        uint32_t used = (table[1] - table[0]) / 4, room = used ? used * 2 : 32;
+        uint32_t *bigger = guest_realloc(table[0] ? H(table[0]) : NULL, room * 4);
+        table[0] = bl_guest(bigger), table[1] = table[0] + used * 4, table[2] = table[0] + room * 4;
+    }
+    *(uint32_t *)H(table[1]) = f;
+    table[1] += 4;
+    return 0;
+}
+//= i32 _execute_onexit_table(ptr)
+int x__execute_onexit_table(uint32_t *table) {
+    if (!table) return -1;
+    while (table[1] > table[0]) {
+        table[1] -= 4;
+        uint32_t f = *(uint32_t *)H(table[1]);
+        if (f) bl_callback(bl_cpu, f, 0, 0, 0, 0);
+    }
+    return 0;
+}
+//= i32 _initterm_e(ptr, ptr)
+int x__initterm_e(const uint32_t *from, const uint32_t *end) {
+    for (; from < end; from++) {
+        int r = *from ? (int)bl_callback(bl_cpu, *from, 0, 0, 0, 0) : 0;
+        if (r) return r;
+    }
+    return 0;
+}
+
+// ---- Exceptions: what would be caught ends the program ----
+
+//= i32 _setjmp|_setjmp3|_setjmpex(ptr, i32) => 0
+//= i32 __CxxFrameHandler3(ptr, ptr, ptr, ptr) => 1
+//= void _CxxThrowException(ptr, ptr)
+void x__CxxThrowException(void *object, void *what) {
+    fprintf(stderr, "binlift: the program threw an exception, which is not supported\n");
+    crt_exit_now(70);
+}
+//= void __std_exception_copy(ptr, ptr)
+void x___std_exception_copy(const uint32_t *from, uint32_t *to) {
+    to[0] = from[0] && (uint8_t)from[1] ? bl_guest(guest_strdup(H(from[0]))) : from[0];
+    to[1] = from[1];
+}
+//= void __std_exception_destroy(ptr)
+void x___std_exception_destroy(uint32_t *e) {
+    if ((uint8_t)e[1] && e[0]) guest_free(H(e[0]));
+    e[0] = 0, e[1] = 0;
+}
+//= void _wassert(wstr, wstr, i32) = x__assert
+//= i32 rand_s(ptr)
+int x_rand_s(uint32_t *to) {
+    arc4random_buf(to, 4);
+    return 0;
+}
+// Nobody listens.
+//= i32 DbgPrint(ptr, va) => 0
+//= void _wperror(wstr)
+void x__wperror(const char *what) { fprintf(stderr, "%s%s%s\n", what ? what : "", what && *what ? ": " : "", strerror(errno)); }
+
+// ---- Threads of the C library ----
+
+extern int64_t x_CreateThread(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t *);
+extern void x_ExitThread(uint32_t);
+//= i32 _beginthreadex(ptr, i32, i32, i32, i32, ptr)
+int x__beginthreadex(void *security, uint32_t stack, uint32_t start, uint32_t argument, uint32_t flags, uint32_t *id) {
+    return x_CreateThread(security, stack, start, argument, flags, id);
+}
+//= void _endthreadex(i32) = x_ExitThread
+
+// ---- Time ----
+
+//= q64 _time64(ptr) = crt_time64
+int64_t crt_time64(void *to) {
+    int64_t t = time(NULL);
+    if (to) memcpy(to, &t, 8);
+    return t;
+}
+//= i32 _time32(ptr) = crt_time
+//= void _tzset() = crt_tzset
+void crt_tzset(void) { tzset(); }
+// `struct tm` of Windows is nine numbers.
+static int *give_tm(const struct tm *m, int *to) {
+    static _Thread_local int *own;
+    if (!to) {
+        if (!own) own = guest_calloc(9, 4);
+        to = own;
+    }
+    memcpy(to, m, 9 * 4);
+    return to;
+}
+static int broken_down(const void *time, int *to, bool local) {
+    int64_t t;
+    memcpy(&t, time, 8);
+    time_t seconds = t;
+    struct tm m;
+    if (!(local ? localtime_r(&seconds, &m) : gmtime_r(&seconds, &m))) return EINVAL;
+    give_tm(&m, to);
+    return 0;
+}
+//= ptr _gmtime64(ptr) = crt_gmtime64
+int *crt_gmtime64(const void *t) {
+    int *to = give_tm(&(struct tm){0}, NULL);
+    return broken_down(t, to, false) ? NULL : to;
+}
+//= ptr _localtime64(ptr) = crt_localtime64
+int *crt_localtime64(const void *t) {
+    int *to = give_tm(&(struct tm){0}, NULL);
+    return broken_down(t, to, true) ? NULL : to;
+}
+//= i32 _gmtime64_s(ptr, ptr) = crt_gmtime64_s
+int crt_gmtime64_s(int *to, const void *t) { return broken_down(t, to, false); }
+//= i32 _localtime64_s(ptr, ptr) = crt_localtime64_s
+int crt_localtime64_s(int *to, const void *t) { return broken_down(t, to, true); }
+static struct tm take_tm(const int *from) {
+    struct tm m = {0};
+    memcpy(&m, from, 9 * 4);
+    return m;
+}
+//= q64 _mktime64(ptr) = crt_mktime64
+int64_t crt_mktime64(int *from) {
+    struct tm m = take_tm(from);
+    int64_t t = mktime(&m);
+    give_tm(&m, from);
+    return t;
+}
+//= q64 _mkgmtime64(ptr) = crt_mkgmtime64
+int64_t crt_mkgmtime64(int *from) {
+    struct tm m = take_tm(from);
+    int64_t t = timegm(&m);
+    give_tm(&m, from);
+    return t;
+}
+//= double _difftime64(q64, q64) = crt_difftime64
+double crt_difftime64(int64_t a, int64_t b) { return difftime(a, b); }
+static char *time_text(const struct tm *m) {
+    static _Thread_local char *to;
+    if (!to) to = guest_calloc(1, 26);
+    return asctime_r(m, to);
+}
+//= ptr asctime(ptr) = crt_asctime
+char *crt_asctime(const int *from) {
+    struct tm m = take_tm(from);
+    return time_text(&m);
+}
+//= ptr _ctime64(ptr) = crt_ctime64
+char *crt_ctime64(const void *from) {
+    int64_t t;
+    memcpy(&t, from, 8);
+    time_t seconds = t;
+    struct tm m;
+    return localtime_r(&seconds, &m) ? time_text(&m) : NULL;
+}
+//= i32 strftime(ptr, i32, ptr, ptr) = crt_strftime
+int crt_strftime(char *to, uint32_t room, const char *how, const int *from) {
+    struct tm m = take_tm(from);
+    return strftime(to, room, how, &m);
+}
+
+// ---- Paths ----
+
+// Copy the units from `from` to `end` of a path of `unit` bytes a character.
+static void part(void *to, const void *from, size_t at, size_t end, int unit) {
+    if (!to) return;
+    memcpy(to, (const char *)from + at * unit, (end - at) * unit);
+    memset((char *)to + (end - at) * unit, 0, unit);
+}
+static void split(const void *path, void *drive, void *directory, void *name, void *extension, int unit) {
+#define AT(i) (unit == 1 ? ((const uint8_t *)path)[i] : ((const utf16 *)path)[i])
+    size_t n = 0, start = 0, file, dot;
+    while (AT(n)) n++;
+    if (n >= 2 && AT(1) == ':') start = 2;
+    for (file = n; file > start && AT(file - 1) != '\\' && AT(file - 1) != '/';) file--;
+    for (dot = n; dot > file && AT(dot - 1) != '.';) dot--;
+    dot = dot > file ? dot - 1 : n;
+#undef AT
+    part(drive, path, 0, start, unit);
+    part(directory, path, start, file, unit);
+    part(name, path, file, dot, unit);
+    part(extension, path, dot, n, unit);
+}
+//= void _splitpath(ptr, ptr, ptr, ptr, ptr) = crt_splitpath
+void crt_splitpath(const char *path, char *drive, char *directory, char *name, char *extension) {
+    split(path, drive, directory, name, extension, 1);
+}
+//= void _wsplitpath(ptr, ptr, ptr, ptr, ptr) = crt_wsplitpath
+void crt_wsplitpath(const utf16 *path, utf16 *drive, utf16 *directory, utf16 *name, utf16 *extension) {
+    split(path, drive, directory, name, extension, 2);
+}
+
+// ---- Files by number ----
+
+//= i32 _close(i32) = crt_close
+int crt_close(int fd) { return close(fd); }
+//= i32 _read(i32, ptr, i32) = crt_read blocks
+int crt_read(int fd, void *to, uint32_t n) { return read(fd, to, n); }
+//= i32 _write(i32, ptr, i32) = crt_write
+int crt_write(int fd, const void *from, uint32_t n) { return write(fd, from, n); }
+//= i32 _isatty(i32) = crt_isatty
+int crt_isatty(int fd) { return isatty(fd); }
+//= i32 _setmode(i32, i32) => 16384
+//= i32 _get_osfhandle(i32) = crt_osfhandle
+int crt_osfhandle(int fd) { return fd >= 0 && fd < 3 ? fd + 1 : -1; }
+//= i32 _waccess(wpath, i32) = x__access
+//= i32 _wchdir(wpath) = x__chdir
+//= i32 _wmkdir(wpath) = x__mkdir
+//= i32 _wrmdir(wpath) = x__rmdir
+//= i32 _wunlink|_wremove(wpath) = crt_remove
+//= i32 _wrename(wpath, wpath) = crt_rename
+
+// ---- More of streams ----
+
+static struct guest_file *adopt(FILE *f, bool text) {
+    if (!f) return NULL;
+    int i = 3;
+    while (i < STREAMS && streams[i].file) i++;
+    if (i == STREAMS) {
+        fclose(f);
+        return NULL;
+    }
+    struct guest_file *g = guest_calloc(1, sizeof *g);
+    g->number = i;
+    streams[i].file = f, streams[i].text = text, streams[i].at = bl_guest(g);
+    return g;
+}
+//= ptr _wfopen(wpath, wstr) = crt_fopen
+//= i32 fopen_s(ptr, path, ptr) = crt_fopen_s
+int crt_fopen_s(uint32_t *to, const char *path, const char *mode) {
+    struct guest_file *g = crt_fopen(path, mode);
+    *to = g ? bl_guest(g) : 0;
+    return g ? 0 : errno ?: EINVAL;
+}
+//= i32 _wfopen_s(ptr, wpath, wstr) = crt_fopen_s
+//= ptr freopen(path, ptr, ptr) = crt_freopen
+struct guest_file *crt_freopen(const char *path, const char *mode, struct guest_file *g) {
+    int n = number_of(g);
+    if (n < 0) return NULL;
+    char m[8] = {0};
+    bool text = !strchr(mode, 'b');
+    size_t used = 0;
+    for (const char *p = mode; *p && *p != ','; p++)
+        if (strchr("rwa+", *p) && used < 4) m[used++] = *p;
+    if (n < 3) return freopen(path, m, stream(g)) ? g : NULL;
+    if (!streams[n].file || !(streams[n].file = freopen(path, m, streams[n].file))) return NULL;
+    streams[n].text = text;
+    return g;
+}
+//= ptr _wfreopen(wpath, wstr, ptr) = crt_freopen
+//= ptr _fdopen(i32, ptr) = crt_fdopen
+struct guest_file *crt_fdopen(int fd, const char *mode) {
+    char m[8] = {0};
+    size_t used = 0;
+    for (const char *p = mode; *p && *p != ','; p++)
+        if (strchr("rwa+", *p) && used < 4) m[used++] = *p;
+    return adopt(fdopen(fd, m), !strchr(mode, 'b'));
+}
+//= ptr tmpfile() = crt_tmpfile
+struct guest_file *crt_tmpfile(void) { return adopt(tmpfile(), false); }
+//= ptr _popen(ptr, ptr) = crt_popen
+struct guest_file *crt_popen(const char *command, const char *mode) { return adopt(popen(command, *mode == 'w' ? "w" : "r"), false); }
+//= ptr _wpopen(wstr, wstr) = crt_popen
+//= i32 _pclose(ptr) = crt_pclose blocks
+int crt_pclose(struct guest_file *g) {
+    int n = number_of(g);
+    if (n < 3 || !streams[n].file) return -1;
+    int r = pclose(streams[n].file);
+    streams[n].file = NULL;
+    guest_free(g);
+    return r;
+}
+//= ptr __iob_func() = crt_iob_func
+void *crt_iob_func(void) { return word(&crt_iob); }
+//= ptr __acrt_iob_func(i32) = crt_acrt_iob_func
+void *crt_acrt_iob_func(uint32_t n) { return (struct guest_file *)word(&crt_iob) + n; }
+//= i32 _fileno(ptr) = crt_fileno
+int crt_fileno(struct guest_file *g) { return stream(g) ? fileno(stream(g)) : -1; }
+//= i32 _getc_nolock|_fgetc_nolock(ptr) = crt_fgetc
+//= i32 _putc_nolock|_fputc_nolock(i32, ptr) = crt_fputc
+//= i32 _fread_nolock(ptr, i32, i32, ptr) = crt_fread
+//= i32 _fwrite_nolock(ptr, i32, i32, ptr) = crt_fwrite
+//= void _lock_file|_unlock_file(ptr) => 0
+//= i32 _fseeki64(ptr, q64, i32) = crt_fseeki64
+int crt_fseeki64(struct guest_file *g, int64_t to, int how) { return stream(g) ? fseeko(stream(g), to, how) : -1; }
+//= q64 _ftelli64(ptr) = crt_ftelli64
+int64_t crt_ftelli64(struct guest_file *g) { return stream(g) ? ftello(stream(g)) : -1; }
+//= i32 fgetpos(ptr, ptr) = crt_fgetpos
+int crt_fgetpos(struct guest_file *g, void *to) {
+    int64_t at = crt_ftelli64(g);
+    if (at < 0) return -1;
+    memcpy(to, &at, 8);
+    return 0;
+}
+//= i32 fsetpos(ptr, ptr) = crt_fsetpos
+int crt_fsetpos(struct guest_file *g, const void *from) {
+    int64_t at;
+    memcpy(&at, from, 8);
+    return crt_fseeki64(g, at, SEEK_SET);
+}
+//= i32 setvbuf(ptr, ptr, i32, i32) = crt_setvbuf
+int crt_setvbuf(struct guest_file *g, void *buffer, int mode, uint32_t size) {
+    if (!stream(g)) return -1;
+    return mode == 4 ? setvbuf(stream(g), NULL, _IONBF, 0) : 0;
+}
+//= void setbuf(ptr, ptr) = crt_setbuf
+void crt_setbuf(struct guest_file *g, void *buffer) {
+    if (stream(g) && !buffer) setvbuf(stream(g), NULL, _IONBF, 0);
+}
+//= void perror(ptr) = crt_perror
+void crt_perror(const char *what) { x__wperror(what); }
+//= i32 _putws(wstr) = crt_puts
+//= i32 fputws(wstr, ptr) = crt_fputs
+// A wide character of a stream is a UTF-8 sequence of the file.
+static int get_wide(struct guest_file *g) {
+    FILE *f = stream(g);
+    if (!f) return 0xffff;
+    int c = get(f, is_text(g));
+    if (c == EOF) return 0xffff;
+    int more = c >= 0xe0 ? 2 : c >= 0xc0 ? 1 : 0;
+    if (more) c &= 0x3f >> more;
+    while (more--) c = c << 6 | (getc(f) & 0x3f);
+    return c;
+}
+//= i16 fgetwc|getwc(ptr) = crt_fgetwc blocks
+uint16_t crt_fgetwc(struct guest_file *g) { return get_wide(g); }
+//= ptr fgetws(ptr, i32, ptr) = crt_fgetws blocks
+utf16 *crt_fgetws(utf16 *to, int room, struct guest_file *g) {
+    int n = 0, c = 0;
+    if (room < 1) return NULL;
+    while (n < room - 1 && c != '\n' && (c = get_wide(g)) != 0xffff) to[n++] = c;
+    to[n] = 0;
+    return n ? to : NULL;
+}
+static int put_wide(uint16_t c, FILE *f) {
+    utf16 one[2] = {c, 0};
+    char *s = bl_narrow(one);
+    int r = f && fputs(s, f) >= 0 ? c : 0xffff;
+    guest_free(s);
+    return r;
+}
+//= i16 fputwc|putwc(i16, ptr) = crt_fputwc
+uint16_t crt_fputwc(uint16_t c, struct guest_file *g) { return put_wide(c, stream(g)); }
+//= i16 putwchar(i16) = crt_putwchar
+uint16_t crt_putwchar(uint16_t c) { return put_wide(c, stdout); }
+
+// ---- More formatted text ----
+
+// The whole text, in memory of the program's.
+static char *formatted(const char *f, const uint32_t *slots, bool wide, int *length) {
+    int n = format_as(NULL, 0, f, slots, wide);
+    char *s = malloc(n + 1);
+    format_as(s, n + 1, f, slots, wide);
+    *length = n;
+    return s;
+}
+// To a buffer of `room` characters. `cut` characters at most are asked for;
+// what does not fit is an error for the safe functions.
+enum { OLD, NEW, SAFE, MOST };
+static int into(char *to, uint32_t room, const char *f, const uint32_t *slots, int how, uint32_t cut) {
+    int n;
+    char *s = formatted(f, slots, false, &n);
+    int r = n;
+    if (how == OLD) {
+        memcpy(to, s, (uint32_t)n < room ? (size_t)n + 1 : room);
+        if ((uint32_t)n > room) r = -1;
+    } else if (to && room) {
+        uint32_t keep = (uint32_t)n < room ? (uint32_t)n : room - 1;
+        if (how == MOST && cut != 0xffffffff && keep > cut) keep = cut, r = -1;
+        else if ((how == SAFE && (uint32_t)n >= room) || (how == MOST && (uint32_t)n >= room)) r = -1;
+        if (how == SAFE && r < 0) keep = 0;
+        memcpy(to, s, keep);
+        to[keep] = 0;
+    }
+    free(s);
+    return r;
+}
+static int into_wide(utf16 *to, uint32_t room, const utf16 *wide_format, const uint32_t *slots, int how, uint32_t cut) {
+    char *f = bl_narrow(wide_format);
+    int n;
+    char *s = formatted(f, slots, true, &n);
+    utf16 *w = bl_widen(s);
+    uint32_t length = bl_wcslen(w);
+    int r = length;
+    if (how == OLD) {
+        if (to) memcpy(to, w, (length < room ? (size_t)length + 1 : room) * 2);
+        if (to && length > room) r = -1;
+    } else if (to && room) {
+        uint32_t keep = length < room ? length : room - 1;
+        if (how == MOST && cut != 0xffffffff && keep > cut) keep = cut, r = -1;
+        else if (how != NEW && length >= room) r = -1;
+        else if (how == NEW && length >= room) r = -1;
+        if (how == SAFE && r < 0) keep = 0;
+        memcpy(to, w, keep * 2);
+        to[keep] = 0;
+    }
+    guest_free(w);
+    free(s);
+    guest_free(f);
+    return r;
+}
+//= i32 snprintf(ptr, i32, ptr, va) = crt_snprintf_new
+int crt_snprintf_new(char *to, uint32_t room, const char *f, const uint32_t *slots) { return into(to, room, f, slots, NEW, 0); }
+//= i32 vsnprintf(ptr, i32, ptr, ptr) = crt_snprintf_new
+//= i32 sprintf_s(ptr, i32, ptr, va) = crt_sprintf_s
+int crt_sprintf_s(char *to, uint32_t room, const char *f, const uint32_t *slots) { return into(to, room, f, slots, SAFE, 0); }
+//= i32 vsprintf_s(ptr, i32, ptr, ptr) = crt_sprintf_s
+//= i32 _snprintf_s(ptr, i32, i32, ptr, va) = crt_snprintf_s
+int crt_snprintf_s(char *to, uint32_t room, uint32_t most, const char *f, const uint32_t *slots) {
+    return into(to, room, f, slots, MOST, most);
+}
+//= i32 _vsnprintf_s(ptr, i32, i32, ptr, ptr) = crt_snprintf_s
+//= i32 _scprintf(ptr, va) = crt_scprintf
+int crt_scprintf(const char *f, const uint32_t *slots) { return format_as(NULL, 0, f, slots, false); }
+//= i32 _vscprintf(ptr, ptr) = crt_scprintf
+//= i32 _scwprintf(ptr, va) = crt_scwprintf
+int crt_scwprintf(const utf16 *f, const uint32_t *slots) { return into_wide(NULL, 0, f, slots, NEW, 0); }
+//= i32 _vscwprintf(ptr, ptr) = crt_scwprintf
+//= i32 swprintf|_swprintf(ptr, ptr, va) = crt_swprintf
+int crt_swprintf(utf16 *to, const utf16 *f, const uint32_t *slots) { return into_wide(to, 0x7fffffff, f, slots, NEW, 0); }
+//= i32 vswprintf|_vswprintf(ptr, ptr, ptr) = crt_swprintf
+//= i32 _snwprintf(ptr, i32, ptr, va) = crt_snwprintf
+int crt_snwprintf(utf16 *to, uint32_t room, const utf16 *f, const uint32_t *slots) { return into_wide(to, room, f, slots, OLD, 0); }
+//= i32 _vsnwprintf(ptr, i32, ptr, ptr) = crt_snwprintf
+//= i32 swprintf_s(ptr, i32, ptr, va) = crt_swprintf_s
+int crt_swprintf_s(utf16 *to, uint32_t room, const utf16 *f, const uint32_t *slots) { return into_wide(to, room, f, slots, SAFE, 0); }
+//= i32 vswprintf_s(ptr, i32, ptr, ptr) = crt_swprintf_s
+//= i32 _snwprintf_s(ptr, i32, i32, ptr, va) = crt_snwprintf_s
+int crt_snwprintf_s(utf16 *to, uint32_t room, uint32_t most, const utf16 *f, const uint32_t *slots) {
+    return into_wide(to, room, f, slots, MOST, most);
+}
+//= i32 _vsnwprintf_s(ptr, i32, i32, ptr, ptr) = crt_snwprintf_s
+//= i32 printf_s(ptr, va) = crt_printf
+//= i32 vprintf_s(ptr, ptr) = crt_printf
+//= i32 fprintf_s(ptr, ptr, va) = crt_fprintf
+//= i32 vfprintf_s(ptr, ptr, ptr) = crt_fprintf
+static int print_wide(FILE *file, const utf16 *wide_format, const uint32_t *slots) {
+    if (!file) return -1;
+    char *f = bl_narrow(wide_format);
+    int n;
+    char *s = formatted(f, slots, true, &n);
+    fwrite(s, 1, n, file);
+    free(s);
+    guest_free(f);
+    return n;
+}
+//= i32 wprintf|wprintf_s(ptr, va) = crt_wprintf
+int crt_wprintf(const utf16 *f, const uint32_t *slots) { return print_wide(stdout, f, slots); }
+//= i32 vwprintf|vwprintf_s(ptr, ptr) = crt_wprintf
+//= i32 fwprintf|fwprintf_s(ptr, ptr, va) = crt_fwprintf
+int crt_fwprintf(struct guest_file *g, const utf16 *f, const uint32_t *slots) { return print_wide(stream(g), f, slots); }
+//= i32 vfwprintf|vfwprintf_s(ptr, ptr, ptr) = crt_fwprintf
+//= i32 scanf(ptr, va) = crt_scanf blocks
+int crt_scanf(const char *f, const uint32_t *slots) { return scan(NULL, stdin, f, slots); }
+
+// What the functions of the universal C library are: options, then the others.
+// The arguments are behind a pointer.
+//= i32 __stdio_common_vfprintf|__stdio_common_vfprintf_s(q64, ptr, ptr, ptr, ptr) = crt_common_file
+int crt_common_file(uint64_t options, struct guest_file *g, const char *f, void *locale, const uint32_t *slots) {
+    return print(stream(g), f, slots);
+}
+//= i32 __stdio_common_vfwprintf|__stdio_common_vfwprintf_s(q64, ptr, ptr, ptr, ptr) = crt_common_file_w
+int crt_common_file_w(uint64_t options, struct guest_file *g, const utf16 *f, void *locale, const uint32_t *slots) {
+    return print_wide(stream(g), f, slots);
+}
+//= i32 __stdio_common_vsprintf(q64, ptr, i32, ptr, ptr, ptr) = crt_common
+int crt_common(uint64_t options, char *to, uint32_t room, const char *f, void *locale, const uint32_t *slots) {
+    // 2 asks for what `snprintf` does, 1 for what `_snprintf` does.
+    if (!to) return format_as(NULL, 0, f, slots, false);
+    return into(to, room, f, slots, options & 2 ? NEW : OLD, 0);
+}
+//= i32 __stdio_common_vsprintf_s(q64, ptr, i32, ptr, ptr, ptr) = crt_common_safe
+int crt_common_safe(uint64_t options, char *to, uint32_t room, const char *f, void *locale, const uint32_t *slots) {
+    return into(to, room, f, slots, SAFE, 0);
+}
+//= i32 __stdio_common_vsnprintf_s(q64, ptr, i32, i32, ptr, ptr, ptr) = crt_common_most
+int crt_common_most(uint64_t options, char *to, uint32_t room, uint32_t most, const char *f, void *locale, const uint32_t *slots) {
+    return into(to, room, f, slots, MOST, most);
+}
+//= i32 __stdio_common_vswprintf(q64, ptr, i32, ptr, ptr, ptr) = crt_common_w
+int crt_common_w(uint64_t options, utf16 *to, uint32_t room, const utf16 *f, void *locale, const uint32_t *slots) {
+    return into_wide(to, room, f, slots, !to || options & 2 ? NEW : OLD, 0);
+}
+//= i32 __stdio_common_vswprintf_s(q64, ptr, i32, ptr, ptr, ptr) = crt_common_safe_w
+int crt_common_safe_w(uint64_t options, utf16 *to, uint32_t room, const utf16 *f, void *locale, const uint32_t *slots) {
+    return into_wide(to, room, f, slots, SAFE, 0);
+}
+//= i32 __stdio_common_vsnwprintf_s(q64, ptr, i32, i32, ptr, ptr, ptr) = crt_common_most_w
+int crt_common_most_w(uint64_t options, utf16 *to, uint32_t room, uint32_t most, const utf16 *f, void *locale, const uint32_t *slots) {
+    return into_wide(to, room, f, slots, MOST, most);
+}
+//= i32 __stdio_common_vsscanf(q64, ptr, i32, ptr, ptr, ptr) = crt_common_scan
+int crt_common_scan(uint64_t options, const char *s, uint32_t length, const char *f, void *locale, const uint32_t *slots) {
+    return scan(s, NULL, f, slots);
+}
+//= i32 __stdio_common_vfscanf(q64, ptr, ptr, ptr, ptr) = crt_common_scan_file blocks
+int crt_common_scan_file(uint64_t options, struct guest_file *g, const char *f, void *locale, const uint32_t *slots) {
+    return stream(g) ? scan(NULL, stream(g), f, slots) : -1;
 }

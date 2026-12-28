@@ -1,4 +1,4 @@
-// winmm for 32-bit programs: sound output to AudioToolbox, MIDI and whole
+// winmm: sound output to AudioToolbox, MIDI and whole
 // files to AVFoundation, and the functions that read RIFF files.
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
@@ -24,14 +24,14 @@ extern int x_SetEvent(int64_t);
 static bool muted(void) { return getenv("BINLIFT_MUTE") != NULL; }
 
 // The queue of messages belongs to the main thread.
-static void post(uint32_t window, uint32_t message, uint32_t wparam, uint32_t lparam) {
+static void post(guest window, uint32_t message, guest wparam, guest lparam) {
     if (!window) return;
     dispatch_async(dispatch_get_main_queue(), ^{ w_PostMessageW(window, message, wparam, lparam); });
 }
 
 // Calls of the program's functions that come from the sound's side are made by
 // one thread of the program's own.
-struct notice { uint32_t function, a, message, instance, b, c; };
+struct notice { guest function, a, message, instance, b, c; };
 static struct notice notices[256];
 static unsigned first_notice, last_notice;
 static pthread_mutex_t notice_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -69,7 +69,7 @@ static void call_later(struct notice n) {
 
 // How a device tells the program what became of it: a window's message, a
 // function of five arguments, or an event.
-void bl_sound_tell(uint32_t how, uint32_t callback, uint32_t handle, uint32_t instance, uint32_t message, uint32_t one, uint32_t two) {
+void bl_sound_tell(uint32_t how, guest callback, uint32_t handle, guest instance, uint32_t message, guest one, guest two) {
     if (how == 0x10000) post(callback, message, handle, one);
     else if (how == 0x30000 && callback) call_later((struct notice){callback, handle, message, instance, one, two});
     else if (how == 0x50000) x_SetEvent(callback);
@@ -77,13 +77,14 @@ void bl_sound_tell(uint32_t how, uint32_t callback, uint32_t handle, uint32_t in
 
 // ---- Wave output --------------------------------------------------------------
 
-struct header { uint32_t data, length, recorded, user, flags, loops, next, reserved; };
+struct header { guest data; uint32_t length, recorded; guest user; uint32_t flags, loops; guest next, reserved; };
 enum { DONE = 1, PREPARED = 2, BEGIN_LOOP = 4, END_LOOP = 8, QUEUED = 16 };
 struct format { uint16_t tag, channels; uint32_t rate, bytes; uint16_t align, bits; };
 #define PENDING 128
 struct wave {
     AudioQueueRef queue;
-    uint32_t callback, instance, how, handle;
+    guest callback, instance;
+    uint32_t how, handle;
     struct format format;
     bool paused, started;
     float volume;
@@ -107,7 +108,7 @@ void bl_wave_gain(float to) {
 
 static struct wave *wave(uint32_t h) { return h - WAVE < WAVES ? waves[h - WAVE] : NULL; }
 
-static void tell(struct wave *w, uint32_t message, uint32_t parameter) {
+static void tell(struct wave *w, uint32_t message, guest parameter) {
     if (w->how == 0x10000) post(w->callback, message, w->handle, parameter);
     else if (w->how == 0x30000 && w->callback) call_later((struct notice){w->callback, w->handle, message, w->instance, parameter, 0});
     else if (w->how == 0x50000) x_SetEvent(w->callback);
@@ -139,8 +140,8 @@ int x_waveOutGetDevCapsA(uint32_t device, void *to, uint32_t size) {
     memcpy(to, &c, size < sizeof c ? size : sizeof c);
     return 0;
 }
-//= i32 waveOutOpen(ptr, i32, ptr, i32, i32, i32)
-int x_waveOutOpen(uint32_t *to, uint32_t device, const struct format *f, uint32_t callback, uint32_t instance, uint32_t flags) {
+//= i32 waveOutOpen(ptr, i32, ptr, i64, i64, i32)
+int x_waveOutOpen(guest *to, uint32_t device, const struct format *f, guest callback, guest instance, uint32_t flags) {
     if (!f || f->tag != 1 || !f->rate || f->channels < 1 || f->channels > 2 || (f->bits != 8 && f->bits != 16)) return 32;
     if (flags & 1) return 0;
     int i = 0;
@@ -302,6 +303,8 @@ static int play(const char *name, uint32_t flags) {
         [whole release];
         whole = nil;
         if (!name) return 1;
+        // Sounds in resources and by the numbers of events are not there.
+        if ((uintptr_t)name < 0x10000 || (flags & 0x40004) == 0x40004) return 1;
         NSData *data = nil;
         if (flags & 4) {
             uint32_t length;
@@ -332,7 +335,7 @@ int x_sndPlaySoundA(const char *name, uint32_t flags) { return play(name, flags)
 int x_PlaySoundA(const char *name, int64_t module, uint32_t flags) { return play(name, flags); }
 //= i32 PlaySoundW(ptr, i64, i32)
 int x_PlaySoundW(const utf16 *name, int64_t module, uint32_t flags) {
-    char *s = name && !(flags & 4) ? bl_narrow(name) : NULL;
+    char *s = (uintptr_t)name >= 0x10000 && !(flags & 4) ? bl_narrow(name) : NULL;
     int r = play(s ? s : (const char *)name, flags);
     guest_free(s);
     return r;
@@ -345,8 +348,8 @@ int x_PlaySoundW(const utf16 *name, int64_t module, uint32_t flags) {
 #define DEVICES 16
 static struct device { AVMIDIPlayer *midi; AVAudioPlayer *wave; bool used; unsigned play; char alias[64]; } devices[DEVICES];
 
-static void notify(uint32_t window, uint32_t id) { post(window, 0x3b9, 1, id); }
-static void start(uint32_t id, uint32_t window) {
+static void notify(guest window, uint32_t id) { post(window, 0x3b9, 1, id); }
+static void start(uint32_t id, guest window) {
     struct device *d = &devices[id - 1];
     unsigned play = ++d->play;
     void (^ended)(void) = ^{
@@ -363,7 +366,9 @@ static void start(uint32_t id, uint32_t window) {
         if (window) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (d->wave.duration - d->wave.currentTime) * NSEC_PER_SEC), dispatch_get_main_queue(), ended);
     }
 }
-static uint32_t command(uint32_t id, uint32_t message, uint32_t flags, uint32_t *p) {
+// The parameters are a structure whose members are as far apart as pointers
+// are long, but for the numbers of 32 bits, which are in the low halves.
+static uint32_t command(uint32_t id, uint32_t message, uint32_t flags, guest *p) {
     if (message == 0x803) {   // open
         if (!(flags & 0x200) || !p || !p[3]) return 0x114;
         uint32_t n = 1;
@@ -402,12 +407,12 @@ static uint32_t command(uint32_t id, uint32_t message, uint32_t flags, uint32_t 
         *d = (struct device){.play = d->play};
         break;
     case 0x806:   // play, from a time in milliseconds
-        if (flags & 4 && p) d->midi.currentPosition = d->wave.currentTime = p[1] / 1000.0;
+        if (flags & 4 && p) d->midi.currentPosition = d->wave.currentTime = (uint32_t)p[1] / 1000.0;
         start(id, flags & 1 && p ? p[0] : 0);
         return 0;
     case 0x807:   // seek
         if (flags & 0x100) d->midi.currentPosition = d->wave.currentTime = 0;
-        else if (flags & 8 && p) d->midi.currentPosition = d->wave.currentTime = p[1] / 1000.0;
+        else if (flags & 8 && p) d->midi.currentPosition = d->wave.currentTime = (uint32_t)p[1] / 1000.0;
         break;
     case 0x808:   // stop
     case 0x809:   // pause
@@ -420,9 +425,9 @@ static uint32_t command(uint32_t id, uint32_t message, uint32_t flags, uint32_t 
         break;
     case 0x814:   // status: length, mode or position
         if (!p) return 0x111;
-        if (p[2] == 1) p[1] = (d->midi ? d->midi.duration : d->wave.duration) * 1000;
-        else if (p[2] == 2) p[1] = (d->midi ? d->midi.currentPosition : d->wave.currentTime) * 1000;
-        else if (p[2] == 4) p[1] = d->midi.playing || d->wave.playing ? 526 : 525;
+        if ((uint32_t)p[2] == 1) p[1] = (d->midi ? d->midi.duration : d->wave.duration) * 1000;
+        else if ((uint32_t)p[2] == 2) p[1] = (d->midi ? d->midi.currentPosition : d->wave.currentTime) * 1000;
+        else if ((uint32_t)p[2] == 4) p[1] = d->midi.playing || d->wave.playing ? 526 : 525;
         else p[1] = 0;
         break;
     case 0x80d:   // set
@@ -434,7 +439,7 @@ static uint32_t command(uint32_t id, uint32_t message, uint32_t flags, uint32_t 
     return 0;
 }
 //= i32 mciSendCommandA(i32, i32, i32, ptr)
-int x_mciSendCommandA(uint32_t id, uint32_t message, uint32_t flags, uint32_t *parameters) {
+int x_mciSendCommandA(uint32_t id, uint32_t message, uint32_t flags, guest *parameters) {
     @autoreleasepool {
         return command(id, message, flags, parameters);
     }
@@ -453,7 +458,7 @@ int x_mciGetErrorStringA(uint32_t error, char *to, uint32_t room) { return snpri
 static FILE *files[FILES];
 #define MMIO 0x4d000000
 static FILE *file(uint32_t h) { return h - MMIO < FILES ? files[h - MMIO] : NULL; }
-struct open_information { uint32_t flags, procedure_type, procedure; uint16_t error; };
+struct open_information { uint32_t flags, procedure_type; guest procedure; uint16_t error; };
 // As on Windows, a file to be read whose name is not a full path is looked for
 // in the program's folder first, and only then in the current one.
 static FILE *beside_program(const char *name) {
@@ -554,8 +559,8 @@ static dispatch_source_t timers[16];
 struct time_capabilities { uint32_t lowest, highest; };
 //= i32 timeGetDevCaps(ptr, i32)
 int x_timeGetDevCaps(struct time_capabilities *to, uint32_t size) { return *to = (struct time_capabilities){1, 1000000}, 0; }
-//= i32 timeSetEvent(i32, i32, i32, i32, i32)
-int x_timeSetEvent(uint32_t delay, uint32_t resolution, uint32_t function, uint32_t user, uint32_t how) {
+//= i32 timeSetEvent(i32, i32, i64, i64, i32)
+int x_timeSetEvent(uint32_t delay, uint32_t resolution, guest function, guest user, uint32_t how) {
     int i = 0;
     while (i < 16 && timers[i]) i++;
     if (i == 16) return 0;

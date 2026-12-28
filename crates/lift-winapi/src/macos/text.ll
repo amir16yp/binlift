@@ -10,7 +10,7 @@
 ;= i32 IsDBCSLeadByte|IsDBCSLeadByteEx(i32) => 0
 ;= i32 lstrlenA(ptr) = text.length
 ;= i32 lstrlenW(ptr) = text.length_w
-;= ptr lstrcpyA(ptr, ptr) = strcpy
+;= ptr lstrcpyA|lstrcpy(ptr, ptr) = strcpy
 ;= ptr lstrcatA(ptr, ptr) = strcat
 ;= ptr lstrcpyW(ptr, ptr) = text.copy_w
 ;= ptr lstrcatW(ptr, ptr) = text.append_w

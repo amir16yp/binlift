@@ -1,4 +1,4 @@
-// DirectInput 8 for 32-bit programs: the keyboard and the mouse. There are no
+// DirectInput 8: the keyboard and the mouse. There are no
 // game controllers.
 //
 // An interface is a table of functions in the program's memory, each entry one
@@ -9,7 +9,7 @@
 #include <string.h>
 #include "guest.h"
 
-extern void *bl_cpu __asm("_bl.cpu");
+extern _Thread_local void *bl_cpu __asm("_bl.cpu");
 extern uint64_t bl_callback(void *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) __asm("_bl.callback");
 extern int16_t w_GetKeyState(int);
 extern void w_mouse_motion(int32_t *), w_mouse_exclusive(int);
@@ -19,7 +19,7 @@ extern uint32_t x_GetTickCount(void);
 extern uint64_t bl_callback6(void *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 
 // The first member is the table, as the program sees it.
-struct input { uint32_t table, refs; int kind; int32_t last[3]; uint8_t keys[256], buttons[8]; uint32_t sequence, buffered; bool exclusive, mapped; uint32_t event, app[256]; };
+struct input { guest table; uint32_t refs; int kind; int32_t last[3]; uint8_t keys[256], buttons[8]; uint32_t sequence, buffered; bool exclusive, mapped; guest event, app[256]; };
 // The events to signal when something happens.
 static struct input *watched[16];
 static void happened(void) {
@@ -27,8 +27,8 @@ static void happened(void) {
         if (watched[i] && watched[i]->event) x_SetEvent(watched[i]->event);
 }
 
-static uint32_t table_of(const char *interface, const char *const *names, int count) {
-    uint32_t *t = guest_calloc(count, 4);
+static guest table_of(const char *interface, const char *const *names, int count) {
+    guest *t = guest_calloc(count, sizeof *t);
     for (int i = 0; i < count; i++) {
         char name[128];
         snprintf(name, sizeof name, "%s_%s", interface, names[i]);
@@ -37,7 +37,7 @@ static uint32_t table_of(const char *interface, const char *const *names, int co
     }
     return bl_guest(t);
 }
-static struct input *input_new(uint32_t table, int kind) {
+static struct input *input_new(guest table, int kind) {
     struct input *i = guest_calloc(1, sizeof *i);
     i->table = table, i->refs = 1, i->kind = kind;
     return i;
@@ -45,21 +45,21 @@ static struct input *input_new(uint32_t table, int kind) {
 enum { FACTORY, KEYBOARD, MOUSE };
 
 //= i32 DirectInput8Create(i32, i32, ptr, ptr, ptr)
-int x_DirectInput8Create(uint32_t instance, uint32_t version, const void *iid, uint32_t *to, void *outer) {
+int x_DirectInput8Create(uint32_t instance, uint32_t version, const void *iid, guest *to, void *outer) {
     static const char *const names[] = {"QueryInterface", "AddRef", "Release", "CreateDevice", "EnumDevices", "GetDeviceStatus",
         "RunControlPanel", "Initialize", "FindDevice", "EnumDevicesBySemantics", "ConfigureDevices"};
-    static uint32_t table;
+    static guest table;
     if (!table) table = table_of("IDirectInput8", names, 11);
     *to = bl_guest(input_new(table, FACTORY));
     return 0;
 }
 //= i32 IDirectInput8_QueryInterface|IDirectInputDevice8_QueryInterface(ptr, ptr, ptr)
-int x_IDirectInput8_QueryInterface(struct input *o, const void *iid, uint32_t *to) {
+int x_IDirectInput8_QueryInterface(struct input *o, const void *iid, guest *to) {
     o->refs++;
     *to = bl_guest(o);
     return 0;
 }
-int x_IDirectInputDevice8_QueryInterface(struct input *o, const void *iid, uint32_t *to) { return x_IDirectInput8_QueryInterface(o, iid, to); }
+int x_IDirectInputDevice8_QueryInterface(struct input *o, const void *iid, guest *to) { return x_IDirectInput8_QueryInterface(o, iid, to); }
 //= i32 IDirectInput8_AddRef|IDirectInputDevice8_AddRef(ptr)
 int x_IDirectInput8_AddRef(struct input *o) { return ++o->refs; }
 int x_IDirectInputDevice8_AddRef(struct input *o) { return ++o->refs; }
@@ -78,13 +78,13 @@ int x_IDirectInputDevice8_Release(struct input *o) { return x_IDirectInput8_Rele
 
 // GUID_SysMouse and GUID_SysKeyboard differ in their first word.
 //= i32 IDirectInput8_CreateDevice(ptr, ptr, ptr, ptr)
-int x_IDirectInput8_CreateDevice(struct input *o, const uint32_t *guid, uint32_t *to, void *outer) {
+int x_IDirectInput8_CreateDevice(struct input *o, const uint32_t *guid, guest *to, void *outer) {
     static const char *const names[] = {"QueryInterface", "AddRef", "Release", "GetCapabilities", "EnumObjects", "GetProperty",
         "SetProperty", "Acquire", "Unacquire", "GetDeviceState", "GetDeviceData", "SetDataFormat", "SetEventNotification",
         "SetCooperativeLevel", "GetObjectInfo", "GetDeviceInfo", "RunControlPanel", "Initialize", "CreateEffect", "EnumEffects",
         "GetEffectInfo", "GetForceFeedbackState", "SendForceFeedbackCommand", "EnumCreatedEffectObjects", "Escape", "Poll",
         "SendDeviceData", "EnumEffectsInFile", "WriteEffectToFile", "BuildActionMap", "SetActionMap", "GetImageInfo"};
-    static uint32_t table;
+    static guest table;
     if (!table) table = table_of("IDirectInputDevice8", names, 32);
     if (guid[0] != 0x6f1d2b60 && guid[0] != 0x6f1d2b61) return 0x80040154;
     struct input *d = input_new(table, guid[0] == 0x6f1d2b60 ? MOUSE : KEYBOARD);
@@ -95,8 +95,8 @@ int x_IDirectInput8_CreateDevice(struct input *o, const uint32_t *guid, uint32_t
 
 // DIDEVICEINSTANCEA
 struct instance { uint32_t size, instance[4], product[4], type; char instance_name[260], product_name[260]; uint32_t ff[4]; uint16_t page, usage; };
-//= i32 IDirectInput8_EnumDevices(ptr, i32, i32, i32, i32)
-int x_IDirectInput8_EnumDevices(struct input *o, uint32_t class, uint32_t callback, uint32_t reference, uint32_t flags) {
+//= i32 IDirectInput8_EnumDevices(ptr, i32, i64, i64, i32)
+int x_IDirectInput8_EnumDevices(struct input *o, uint32_t class, guest callback, guest reference, uint32_t flags) {
     struct instance *i = guest_calloc(1, sizeof *i);
     for (int mouse = 1; mouse >= 0; mouse--) {
         // All devices, the class of pointers or keyboards, or the type itself.
@@ -133,13 +133,13 @@ int x_IDirectInputDevice8_Unacquire(struct input *d) {
     return 0;
 }
 int x_IDirectInputDevice8_Poll(struct input *d) { return 0; }
-//= i32 IDirectInputDevice8_SetCooperativeLevel(ptr, i32, i32)
-int x_IDirectInputDevice8_SetCooperativeLevel(struct input *d, uint32_t window, uint32_t flags) {
+//= i32 IDirectInputDevice8_SetCooperativeLevel(ptr, i64, i32)
+int x_IDirectInputDevice8_SetCooperativeLevel(struct input *d, guest window, uint32_t flags) {
     d->exclusive = d->kind == MOUSE && flags & 1;
     return 0;
 }
-//= i32 IDirectInputDevice8_SetEventNotification(ptr, i32)
-int x_IDirectInputDevice8_SetEventNotification(struct input *d, uint32_t event) {
+//= i32 IDirectInputDevice8_SetEventNotification(ptr, i64)
+int x_IDirectInputDevice8_SetEventNotification(struct input *d, guest event) {
     d->event = event;
     int at = -1;
     for (int i = 0; i < 16; i++)
@@ -190,7 +190,7 @@ int x_IDirectInputDevice8_GetDeviceState(struct input *d, uint32_t size, void *t
     return 0;
 }
 // What changed since the last time: DIDEVICEOBJECTDATA.
-struct change { uint32_t offset, value, time, sequence, data; };
+struct change { uint32_t offset, value, time, sequence; guest data; };
 //= i32 IDirectInputDevice8_GetDeviceData(ptr, i32, ptr, ptr, i32)
 int x_IDirectInputDevice8_GetDeviceData(struct input *d, uint32_t size, struct change *to, uint32_t *count, uint32_t flags) {
     uint32_t room = *count, n = 0, now = x_GetTickCount();
@@ -267,8 +267,8 @@ static bool object_of_device(const struct input *d, uint32_t n, struct object_in
     if (size && size < sizeof made) o->size = size;
     return true;
 }
-//= i32 IDirectInputDevice8_EnumObjects(ptr, i32, i32, i32)
-int x_IDirectInputDevice8_EnumObjects(struct input *d, uint32_t callback, uint32_t reference, uint32_t flags) {
+//= i32 IDirectInputDevice8_EnumObjects(ptr, i64, i64, i32)
+int x_IDirectInputDevice8_EnumObjects(struct input *d, guest callback, guest reference, uint32_t flags) {
     struct object_instance *o = guest_calloc(1, sizeof *o);
     for (uint32_t n = 0; n < 256; n++) {
         o->size = sizeof *o;
@@ -328,8 +328,8 @@ int x_IDirectInputDevice8_GetProperty(struct input *d, const void *what, uint32_
 // ---- Actions mapped to keys and buttons -------------------------------------
 
 // DIACTIONA, and the start of DIACTIONFORMATA.
-struct action { uint32_t app, semantic, flags, name, guid[4], object, how; };
-struct action_format { uint32_t size, action_size, data_size, count, actions, map[4], genre, buffer; };
+struct action { guest app; uint32_t semantic, flags; guest name; uint32_t guid[4], object, how; };
+struct action_format { uint32_t size, action_size, data_size, count; guest actions; uint32_t map[4], genre, buffer; };
 // A semantic of the keyboard (0x81) has a scan code in it; of the mouse (0x82)
 // an axis (3) or a button (4) and which one.
 static int object_for(const struct input *d, uint32_t semantic) {
@@ -365,12 +365,13 @@ int x_IDirectInputDevice8_SetActionMap(struct input *d, struct action_format *f,
     d->buffered = f->buffer;
     return d->mapped ? 0 : 1;
 }
-//= i32 IDirectInput8_EnumDevicesBySemantics(ptr, ptr, ptr, i32, i32, i32)
-int x_IDirectInput8_EnumDevicesBySemantics(struct input *o, const char *user, struct action_format *f, uint32_t callback,
-                                           uint32_t reference, uint32_t flags) {
+//= i32 IDirectInput8_EnumDevicesBySemantics(ptr, ptr, ptr, i64, i64, i32)
+int x_IDirectInput8_EnumDevicesBySemantics(struct input *o, const char *user, struct action_format *f, guest callback,
+                                           guest reference, uint32_t flags) {
     struct instance *i = guest_calloc(1, sizeof *i);
     for (int mouse = 1; mouse >= 0; mouse--) {
-        uint32_t guid[4] = {mouse ? 0x6f1d2b60 : 0x6f1d2b61}, device = 0;
+        uint32_t guid[4] = {mouse ? 0x6f1d2b60 : 0x6f1d2b61};
+        guest device = 0;
         if (x_IDirectInput8_CreateDevice(o, guid, &device, NULL)) continue;
         i->size = sizeof *i;
         describe(H(device), i);
@@ -387,7 +388,7 @@ int x_IDirectInput8_EnumDevicesBySemantics(struct input *o, const char *user, st
 
 // Nothing pushes back.
 //= i32 IDirectInputDevice8_CreateEffect(ptr, ptr, ptr, ptr, ptr) = x_d3di_unsupported5
-int x_d3di_unsupported5(void *o, void *a, void *b, uint32_t *to, void *c) {
+int x_d3di_unsupported5(void *o, void *a, void *b, guest *to, void *c) {
     if (to) *to = 0;
     return 0x80004001;
 }

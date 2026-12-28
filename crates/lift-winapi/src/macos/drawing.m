@@ -199,6 +199,7 @@
 //= i32 GetObjectA(i64, i32, ptr)
 //= i32 AddFontResourceA(ptr)
 //= i32 RemoveFontResourceA(ptr) => 1
+//= i64 CreateBitmapIndirect(ptr)
 
 #include "windows_api.h"
 
@@ -1919,4 +1920,11 @@ int w_AddFontResourceA(const char *file) {
     int r = w_AddFontResourceW(w);
     free(w);
     return r;
+}
+
+// ---- As 32-bit programs have them too --------------------------------------
+
+struct described_bitmap { int32_t type, width, height, stride; uint16_t planes, depth; stored bits; };
+handle w_CreateBitmapIndirect(const struct described_bitmap *b) {
+    return w_CreateBitmap(b->width, b->height, b->planes, b->depth, unstored(b->bits));
 }

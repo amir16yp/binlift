@@ -89,9 +89,9 @@ int gp_free(void *p) {
     free(p);
     return 0;
 }
-int w_GdiplusStartup(uint64_t *token, const void *input, void *output) {
+int w_GdiplusStartup(stored *token, const void *input, void *output) {
     *token = 1;
-    if (output) memset(output, 0, 16);
+    if (output) memset(output, 0, 2 * sizeof(stored));
     return 0;
 }
 
@@ -104,15 +104,15 @@ static struct graphics *new_graphics(CGContextRef cg) {
     CGContextSetInterpolationQuality(cg, kCGInterpolationHigh);
     return g;
 }
-int w_GdipCreateFromHDC(handle h, struct graphics **to) {
+int w_GdipCreateFromHDC(handle h, stored *to) {
     struct dc *d = object_of(h, DC);
     CGContextRef cg = d ? independent_context(d) : NULL;
     if (!cg) return 2;
-    *to = new_graphics(cg);
+    *to = as_stored(new_graphics(cg));
     return 0;
 }
-int w_GdipGetImageGraphicsContext(struct bitmap *b, struct graphics **to) {
-    *to = new_graphics(bitmap_context(b));
+int w_GdipGetImageGraphicsContext(struct bitmap *b, stored *to) {
+    *to = as_stored(new_graphics(bitmap_context(b)));
     return 0;
 }
 int w_GdipDeleteGraphics(struct graphics *g) {
@@ -208,14 +208,16 @@ int w_GdipSetClipRect(struct graphics *g, float x, float y, float w, float h, in
 
 // ---- Tools -----------------------------------------------------------------
 
-int w_GdipCreateSolidFill(uint32_t argb, struct brush **to) {
-    *to = malloc(sizeof **to);
-    (*to)->color = argb;
+int w_GdipCreateSolidFill(uint32_t argb, stored *to) {
+    struct brush *b = malloc(sizeof *b);
+    b->color = argb;
+    *to = as_stored(b);
     return 0;
 }
-int w_GdipCreatePen1(uint32_t argb, float width, int unit, struct pen **to) {
-    *to = malloc(sizeof **to);
-    **to = (struct pen){argb, width, 0, 0};
+int w_GdipCreatePen1(uint32_t argb, float width, int unit, stored *to) {
+    struct pen *p = malloc(sizeof *p);
+    *p = (struct pen){argb, width, 0, 0};
+    *to = as_stored(p);
     return 0;
 }
 int gp_pen_cap(struct pen *p, int cap) {
@@ -234,8 +236,8 @@ static struct path *new_path(CGMutablePathRef cg, bool winding) {
     *p = (struct path){cg, winding, false};
     return p;
 }
-int w_GdipCreatePath(int fill, struct path **to) {
-    *to = new_path(CGPathCreateMutable(), fill);
+int w_GdipCreatePath(int fill, stored *to) {
+    *to = as_stored(new_path(CGPathCreateMutable(), fill));
     return 0;
 }
 int w_GdipDeletePath(struct path *p) {
@@ -308,9 +310,9 @@ int w_GdipAddPathPath(struct path *p, const struct path *other, int connect) {
     return 0;
 }
 
-int w_GdipCreatePathIter(struct iterator **to, struct path *p) {
+int w_GdipCreatePathIter(stored *to, struct path *p) {
     struct iterator *i = calloc(1, sizeof *i);
-    *to = i;
+    *to = as_stored(i);
     if (!p) return 0;
     CGPathApplyWithBlock(p->cg, ^(const CGPathElement *e) {
         if (e->type == kCGPathElementMoveToPoint || !i->count) {
@@ -455,16 +457,17 @@ static void convert(const uint8_t *from, int from_stride, int from_format, uint8
         }
     }
 }
-int w_GdipCreateBitmapFromScan0(int w, int h, int stride, int format, uint8_t *bits, struct bitmap **to) {
-    *to = NULL;
+int w_GdipCreateBitmapFromScan0(int w, int h, int stride, int format, uint8_t *bits, stored *to) {
+    *to = 0;
     if (w <= 0 || h <= 0 || (format != PLAIN && format != MULTIPLIED && format != OPAQUE)) return 2;
     if (bits && format == MULTIPLIED && stride > 0) {
         // The program keeps drawing into its own memory.
-        *to = new_bitmap(w, h, bits, stride, false);
+        *to = as_stored(new_bitmap(w, h, bits, stride, false));
         return 0;
     }
-    *to = new_bitmap(w, h, NULL, 0, false);
-    if (bits) convert(bits, stride, format, (*to)->bits, (*to)->stride, MULTIPLIED, w, h);
+    struct bitmap *made = new_bitmap(w, h, NULL, 0, false);
+    *to = as_stored(made);
+    if (bits) convert(bits, stride, format, made->bits, made->stride, MULTIPLIED, w, h);
     return 0;
 }
 int w_GdipGetImageWidth(struct bitmap *b, uint32_t *to) {
@@ -493,7 +496,7 @@ int w_GdipDrawImageRectI(struct graphics *g, struct bitmap *b, int x, int y, int
     return 0;
 }
 
-struct data { uint32_t width, height; int32_t stride, format; uint8_t *bits; uint64_t reserved; };
+struct data { uint32_t width, height; int32_t stride, format; stored bits, reserved; };
 struct locked { uint8_t *bits; int x, y; bool writes; };
 int w_GdipBitmapLockBits(struct bitmap *b, const int *area, uint32_t flags, int format, struct data *to) {
     int x = area ? area[0] : 0, y = area ? area[1] : 0, w = area ? area[2] : b->width, h = area ? area[3] : b->height;
@@ -501,21 +504,21 @@ int w_GdipBitmapLockBits(struct bitmap *b, const int *area, uint32_t flags, int 
     if (format != PLAIN && format != MULTIPLIED && format != OPAQUE) return 6;
     struct locked *l = malloc(sizeof *l);
     *l = (struct locked){NULL, x, y, flags & 2};
-    to->width = w, to->height = h, to->format = format, to->reserved = (uint64_t)l;
+    to->width = w, to->height = h, to->format = format, to->reserved = as_stored(l);
     // 4 means that the program brings the memory.
     if (!(flags & 4)) {
         to->stride = w * 4;
-        to->bits = l->bits = calloc(h, w * 4);
+        to->bits = as_stored(l->bits = calloc(h, w * 4));
     }
     if (flags & 1 || !(flags & 4))
-        convert(b->bits + (size_t)y * b->stride + x * 4, b->stride, MULTIPLIED, to->bits, to->stride, format, w, h);
+        convert(b->bits + (size_t)y * b->stride + x * 4, b->stride, MULTIPLIED, unstored(to->bits), to->stride, format, w, h);
     return 0;
 }
 int w_GdipBitmapUnlockBits(struct bitmap *b, struct data *d) {
-    struct locked *l = (struct locked *)d->reserved;
+    struct locked *l = unstored(d->reserved);
     if (!l) return 8;
     if (l->writes)
-        convert(d->bits, d->stride, d->format, b->bits + (size_t)l->y * b->stride + l->x * 4, b->stride, MULTIPLIED, d->width, d->height);
+        convert(unstored(d->bits), d->stride, d->format, b->bits + (size_t)l->y * b->stride + l->x * 4, b->stride, MULTIPLIED, d->width, d->height);
     free(l->bits);
     free(l);
     d->reserved = 0;
@@ -543,9 +546,10 @@ int w_GdipFillPolygon(struct graphics *g, struct brush *b, const float *points, 
     CGPathRelease(p);
     return 0;
 }
-int w_GdipCreateMatrix(CGAffineTransform **to) {
-    *to = malloc(sizeof **to);
-    **to = CGAffineTransformIdentity;
+int w_GdipCreateMatrix(stored *to) {
+    CGAffineTransform *m = malloc(sizeof *m);
+    *m = CGAffineTransformIdentity;
+    *to = as_stored(m);
     return 0;
 }
 int w_GdipDeleteMatrix(CGAffineTransform *m) { return gp_free(m); }

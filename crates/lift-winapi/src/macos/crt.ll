@@ -58,7 +58,7 @@
 ;= void _exit|_Exit|quick_exit(i32) = crt.exit_now
 ;= void _cexit(cpu) = crt.run_exits
 ;= void _c_exit() = crt.none
-;= ptr _onexit(ptr) = crt.at_exit_old
+;= ptr _onexit|__dllonexit(ptr) = crt.at_exit_old
 ;= i32 atexit|_crt_atexit(ptr) = crt.at_exit
 ;= i32 _crt_at_quick_exit(ptr) => 0
 ;= i32 _initialize_onexit_table(ptr) = crt.table
@@ -108,7 +108,7 @@
 ;= ptr strtok(ptr, ptr)
 ;= ptr strtok_s(ptr, ptr, ptr) = strtok_r
 ;= ptr _strdup|strdup(ptr) = strdup
-;= i32 _stricmp|_strcmpi|stricmp|_stricoll(ptr, ptr) = strcasecmp
+;= i32 _stricmp|_strcmpi|stricmp|strcmpi|_stricoll(ptr, ptr) = strcasecmp
 ;= i32 _strnicmp|strnicmp(ptr, ptr, i64) = strncasecmp
 ;= ptr _strlwr(ptr) = crt.lower
 ;= ptr _strupr(ptr) = crt.upper
@@ -157,8 +157,8 @@
 ;= i32 ispunct(i32)
 ;= i32 iscntrl(i32)
 ;= i32 isgraph(i32)
-;= i32 toupper(i32)
-;= i32 tolower(i32)
+;= i32 toupper|_toupper(i32) = toupper
+;= i32 tolower|_tolower(i32) = tolower
 ;= i32 iswctype(i16, i16) = crt.type_w
 ;= void _wassert(wstr, wstr, i32) = crt.assert
 ;= i16 towupper(i16) = text.upper_unit
@@ -180,7 +180,7 @@
 ;= i32 wcstoul(ptr, ptr, i32) = crt.to_unsigned_w
 ;= i64 _wcstoi64|wcstoll(ptr, ptr, i32) = crt.to_64_w
 ;= i64 _wcstoui64|wcstoull(ptr, ptr, i32) = crt.to_unsigned_64_w
-;= ptr _itoa|_ltoa(i32, ptr, i32) = crt.from_long
+;= ptr _itoa|_ltoa|itoa|ltoa(i32, ptr, i32) = crt.from_long
 ;= ptr _ultoa(i32, ptr, i32) = crt.from_unsigned
 ;= ptr _i64toa(i64, ptr, i32) = crt.from_64
 ;= ptr _ui64toa(i64, ptr, i32) = crt.from_unsigned_64
@@ -196,7 +196,7 @@
 ;= ptr bsearch(cpu, ptr, ptr, i64, i64, i64) = crt.look_up
 ;= void _wsplitpath(ptr, ptr, ptr, ptr, ptr) = crt.split_path_w
 ;= void _splitpath(ptr, ptr, ptr, ptr, ptr) = crt.split_path
-;= i64 _time64(ptr) = time
+;= i64 _time64|time(ptr) = time
 ;= i32 _time32(ptr) = crt.time_32
 ;= i32 clock() = crt.clock
 ;= double _difftime64(i64, i64) = difftime

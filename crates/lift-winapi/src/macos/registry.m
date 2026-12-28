@@ -23,6 +23,12 @@
 //= i32 RegQueryInfoKeyW(i64, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr)
 //= i32 SHDeleteKeyW(i64, ptr)
 //= i32 RegLoadKeyW|RegUnLoadKeyW|RegSaveKeyW|RegRestoreKeyW(i64, ptr, ptr) => 5
+//= i32 RegOpenKeyA(i64, ptr, ptr)
+//= i32 RegCreateKeyA(i64, ptr, ptr)
+//= i32 RegQueryValueA(i64, ptr, ptr, ptr)
+//= i32 RegSetValueA(i64, ptr, i32, ptr, i32)
+//= i32 RegDeleteValueA(i64, ptr)
+//= i32 RegDeleteKeyA(i64, ptr)
 
 #include "windows_api.h"
 #import <Foundation/Foundation.h>
@@ -368,3 +374,33 @@ int w_SHDeleteKeyW(uint64_t key, const utf16 *sub) {
         });
     }
 }
+
+// ---- As 32-bit programs have them too --------------------------------------
+
+int w_RegOpenKeyA(uint64_t key, const char *sub, uint64_t *to) { return w_RegOpenKeyExA(key, sub, 0, 0, to); }
+int w_RegCreateKeyA(uint64_t key, const char *sub, uint64_t *to) { return w_RegCreateKeyExA(key, sub, 0, 0, 0, 0, 0, to, 0); }
+// The unnamed value of a key below this one.
+int w_RegQueryValueA(uint64_t key, const char *sub, void *to, uint32_t *size) {
+    uint64_t h = key;
+    int r = sub && *sub ? w_RegOpenKeyExA(key, sub, 0, 0, &h) : 0;
+    if (r) return r;
+    r = w_RegQueryValueExA(h, NULL, NULL, NULL, to, size);
+    if (sub && *sub) w_RegCloseKey(h);
+    return r;
+}
+int w_RegSetValueA(uint64_t key, const char *sub, uint32_t type, const char *value, uint32_t size) {
+    uint64_t h = key;
+    int r = sub && *sub ? w_RegCreateKeyExA(key, sub, 0, NULL, 0, 0, NULL, &h, NULL) : 0;
+    if (r) return r;
+    r = w_RegSetValueExA(h, NULL, 0, 1, value, strlen(value) + 1);
+    if (sub && *sub) w_RegCloseKey(h);
+    return r;
+}
+static int narrow_name(uint64_t key, const char *name, int (*f)(uint64_t, const utf16 *)) {
+    utf16 *w = name ? bl_widen(name) : NULL;
+    int r = f(key, w);
+    free(w);
+    return r;
+}
+int w_RegDeleteValueA(uint64_t key, const char *name) { return narrow_name(key, name, w_RegDeleteValueW); }
+int w_RegDeleteKeyA(uint64_t key, const char *name) { return narrow_name(key, name, w_RegDeleteKeyW); }

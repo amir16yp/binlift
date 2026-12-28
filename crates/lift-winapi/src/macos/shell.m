@@ -49,12 +49,17 @@
 //= i32 StrCmpLogicalW(ptr, ptr)
 //= ptr SHStrDupW(ptr, ptr) = w_duplicate
 //= i32 StrTrimA(ptr, ptr)
-//= ptr StrFormatByteSizeW(i64, ptr, i32)
+//= ptr StrFormatByteSizeW(q64, ptr, i32)
 //= i32 GetFileVersionInfoSizeW(ptr, ptr)
 //= i32 GetFileVersionInfoW(ptr, i32, i32, ptr)
 //= i32 VerQueryValueW(ptr, ptr, ptr, ptr)
 //= i64 SHGetFileInfoW(ptr, i32, ptr, i32, i32) => 0
 //= i32 SHCreateItemFromParsingName(ptr, ptr, ptr, ptr) => -2147467259
+//= i32 SHGetSpecialFolderPathA(i64, ptr, i32, i32)
+//= i32 SHGetFolderPathA(i64, i32, i64, i32, ptr)
+//= i32 SHGetSpecialFolderLocation(i64, i32, ptr)
+//= i32 SHGetPathFromIDListA(ptr, ptr)
+//= i32 SHGetPathFromIDListW(ptr, ptr)
 
 #include "windows_api.h"
 #import <Cocoa/Cocoa.h>
@@ -72,16 +77,16 @@ static NSString *string_of(const utf16 *s) {
 // ---- Command lines ---------------------------------------------------------
 
 // The rules of the C runtime: backslashes count only before quotes.
-utf16 **w_CommandLineToArgvW(const utf16 *line, int *count) {
+stored *w_CommandLineToArgvW(const utf16 *line, int *count) {
     size_t n = wide_length(line);
-    utf16 **argv = malloc((n + 2) * sizeof *argv + (n + 1) * 2 * sizeof(utf16));
+    stored *argv = malloc((n + 2) * sizeof *argv + (n + 1) * 2 * sizeof(utf16));
     utf16 *to = (utf16 *)(argv + n + 2);
     int argc = 0;
     const utf16 *p = line;
     while (*p) {
         while (*p == ' ' || *p == '\t') p++;
         if (!*p) break;
-        argv[argc++] = to;
+        argv[argc++] = as_stored(to);
         bool quoted = false;
         while (*p && (quoted || (*p != ' ' && *p != '\t'))) {
             size_t slashes = 0;
@@ -135,7 +140,7 @@ int w_SHGetFolderPathW(handle window, int which, handle token, int flags, utf16 
 int w_SHGetSpecialFolderPathW(handle window, utf16 *to, int which, int create) {
     return !folder_path(which | (create ? 0x8000 : 0), to);
 }
-int w_SHGetKnownFolderPath(const uint32_t *id, int flags, handle token, utf16 **to) {
+int w_SHGetKnownFolderPath(const uint32_t *id, int flags, handle token, stored *to) {
     // The first part of each folder's identifier.
     static const struct { uint32_t id; int which; } known[] = {
         {0xB4BFCC3A, 0x00}, {0xFDD39AD0, 0x05}, {0x4BD8D571, 0x0d}, {0x18989B1D, 0x0e}, {0x33E28130, 0x27},
@@ -145,8 +150,9 @@ int w_SHGetKnownFolderPath(const uint32_t *id, int flags, handle token, utf16 **
     int which = 0x28;
     for (size_t i = 0; i < sizeof known / sizeof *known; i++)
         if (known[i].id == id[0]) which = known[i].which;
-    *to = malloc(260 * sizeof **to);
-    return folder_path(which, *to);
+    utf16 *path = malloc(260 * sizeof *path);
+    *to = as_stored(path);
+    return folder_path(which, path);
 }
 int w_SHCreateDirectoryExW(handle window, const utf16 *name, const void *security) {
     @autoreleasepool {
@@ -192,9 +198,9 @@ int64_t w_ShellExecuteA(handle window, const char *verb, const char *file, const
     free(a);
     return r;
 }
-struct execute { uint32_t size, mask; handle window; const utf16 *verb, *file, *parameters, *directory; int show; int pad; uint64_t instance; };
+struct execute { uint32_t size, mask; stored window, verb, file, parameters, directory; int show; stored instance; };
 int w_ShellExecuteExW(struct execute *e) {
-    int64_t r = w_ShellExecuteW(e->window, e->verb, e->file, e->parameters, e->directory, e->show);
+    int64_t r = w_ShellExecuteW(e->window, unstored(e->verb), unstored(e->file), unstored(e->parameters), unstored(e->directory), e->show);
     e->instance = r;
     return r > 32;
 }
@@ -203,14 +209,22 @@ int64_t w_FindExecutableW(const utf16 *file, const utf16 *directory, utf16 *resu
     return 31;
 }
 
-struct operation { handle window; uint32_t function; const utf16 *from, *to; uint16_t flags; int aborted; void *mappings; const utf16 *title; };
+// For 32 bits the shell's structures have no padding.
+#ifdef BL32
+#pragma pack(push, 1)
+#endif
+struct operation { stored window; uint32_t function; stored from, to; uint16_t flags; int aborted; stored mappings, title; };
+#ifdef BL32
+#pragma pack(pop)
+#endif
 int w_SHFileOperationW(struct operation *o) {
     @autoreleasepool {
         NSFileManager *files = NSFileManager.defaultManager;
-        char *to = o->to && *o->to ? unix_path(o->to) : 0;
+        const utf16 *given = o->to ? unstored(o->to) : 0;
+        char *to = given && *given ? unix_path(given) : 0;
         int result = 0;
         // Names one after another, ended by an empty one.
-        for (const utf16 *name = o->from; *name && !result; name += bl_wcslen(name) + 1) {
+        for (const utf16 *name = unstored(o->from); *name && !result; name += bl_wcslen(name) + 1) {
             char *p = unix_path(name);
             NSString *from = @(p), *into = to ? @(to) : nil;
             free(p);
@@ -403,10 +417,11 @@ int w_StrCmpLogicalW(const utf16 *a, const utf16 *b) {
         return (int)[string_of(a) compare:string_of(b) options:NSCaseInsensitiveSearch | NSNumericSearch];
     }
 }
-int w_duplicate(const utf16 *s, utf16 **to) {
+int w_duplicate(const utf16 *s, stored *to) {
     size_t n = (wide_length(s) + 1) * 2;
-    *to = malloc(n);
-    memcpy(*to, s, n);
+    utf16 *made = malloc(n);
+    memcpy(made, s, n);
+    *to = as_stored(made);
     return 0;
 }
 int w_StrTrimA(char *s, const char *set) {
@@ -463,7 +478,7 @@ int w_GetFileVersionInfoW(const utf16 *file, int handle_, uint32_t room, void *t
 // A block is its length, the length of its value, whether that is text, a
 // name, the value, and more blocks, each at a multiple of four.
 static const uint8_t *aligned(const uint8_t *base, const uint8_t *p) { return base + ((p - base + 3) & ~3); }
-int w_VerQueryValueW(const void *block, const utf16 *path, const void **value, uint32_t *length) {
+int w_VerQueryValueW(const void *block, const utf16 *path, stored *value, uint32_t *length) {
     const uint8_t *base = block, *b = block;
     while (*path == '\\') path++;
     for (;;) {
@@ -472,7 +487,7 @@ int w_VerQueryValueW(const void *block, const utf16 *path, const void **value, u
         const uint8_t *data = aligned(base, (const uint8_t *)(key + bl_wcslen(key) + 1));
         uint32_t bytes = h[1] * (h[2] ? 2 : 1);
         if (!*path) {
-            *value = data;
+            *value = as_stored(data);
             if (length) *length = h[1];
             return 1;
         }
@@ -491,4 +506,39 @@ int w_VerQueryValueW(const void *block, const utf16 *path, const void **value, u
         path += n;
         while (*path == '\\') path++;
     }
+}
+
+// ---- As 32-bit programs have them too --------------------------------------
+
+int w_SHGetSpecialFolderPathA(handle window, char *to, int which, int create) {
+    utf16 w[1024] = {0};
+    if (!w_SHGetSpecialFolderPathW(window, w, which, create)) return 0;
+    char *s = bl_narrow(w);
+    snprintf(to, 260, "%s", s);
+    free(s);
+    return 1;
+}
+int w_SHGetFolderPathA(handle window, int which, handle token, int flags, char *to) {
+    return w_SHGetSpecialFolderPathA(window, to, which & 0xff, 0) ? 0 : (int)0x80004005;
+}
+// A list of identifiers is here the path of the folder.
+int w_SHGetSpecialFolderLocation(handle window, int which, stored *to) {
+    char path[260];
+    if (!w_SHGetSpecialFolderPathA(window, path, which & 0xff, 0)) return (int)0x80004005;
+    *to = as_stored(strdup(path));
+    return 0;
+}
+int w_SHGetPathFromIDListA(const char *list, char *to) {
+    if (!list) return 0;
+    snprintf(to, 260, "%s", list);
+    return 1;
+}
+int w_SHGetPathFromIDListW(const char *list, utf16 *to) {
+    if (!list) return 0;
+    utf16 *w = bl_widen(list);
+    size_t i = 0;
+    for (; w[i] && i < 259; i++) to[i] = w[i];
+    to[i] = 0;
+    free(w);
+    return 1;
 }

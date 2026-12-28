@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifndef BL64
 #define GUEST_BASE 0x10000000000ull
 typedef uint32_t guest;
 
@@ -48,6 +49,29 @@ extern int bl_module_close(uint32_t) __asm("_bl32.module_close");
 extern uint32_t bl_module_export(uint32_t, const char *) __asm("_bl32.module_export");
 extern const char *bl_module_name(uint32_t) __asm("_bl32.module_name");
 
+#else
+// DirectX and the sound also serve 64-bit programs, which are built with BL64:
+// their addresses are the process's own, and these stand for the above.
+#include <malloc/malloc.h>
+#include <stdlib.h>
+#include <string.h>
+typedef uint64_t guest;
+static inline void *H(guest a) { return (void *)a; }
+static inline guest bl_guest(const void *p) { return (guest)p; }
+#define guest_malloc(n) malloc(n)
+#define guest_calloc(n, m) calloc(n, m)
+#define guest_realloc(p, n) realloc(p, n)
+#define guest_free(p) free((void *)(p))
+#define guest_strdup(s) strdup(s)
+#define guest_size(p) malloc_size(p)
+// Whole pages, at `at` if not 0, or NULL.
+extern void *guest_pages(guest at, size_t) __asm("_bl64.pages");
+extern int guest_release(void *) __asm("_bl64.release");
+extern guest bl_named(const char *) __asm("_bl64.named");
+extern void *bl_thread_start(uint32_t id, size_t stack) __asm("_bl.thread_start");
+extern uint32_t bl_new_id(void) __asm("_bl.new_id");
+#endif
+
 // What DirectDraw (ddraw.m) and Direct3D on its surfaces (d3dim.m) share.
 struct dd_image {
     uint32_t width, height, pitch, caps, serial;
@@ -71,12 +95,12 @@ void bl_dd_hold(void *surface);
 void bl_dd_release(void *surface);
 void bl_dd_wrote(void *surface);                // its memory was written
 void **bl_dd_slot(void *surface);               // for Direct3D to keep its own
-int bl_dd_query(void *object, const uint32_t *iid, uint32_t *to);
+int bl_dd_query(void *object, const uint32_t *iid, guest *to);
 void bl_dd_reference(void *object, int by);
 // Before the memory of a surface is read or written.
 void bl_d3d_sync(void *surface, int writes);
 void bl_d3d_gone(void *surface);
 void bl_d3d_fill_depth(void *surface, uint32_t value);
 // An interface of Direct3D asked of DirectDraw or of a surface of its own.
-int bl_d3d_query(void *object, int is_surface, const uint32_t *iid, uint32_t *to);
+int bl_d3d_query(void *object, int is_surface, const uint32_t *iid, guest *to);
 uint64_t bl_callback6(void *cpu, uint64_t f, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t g);

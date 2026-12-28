@@ -30,6 +30,7 @@
 //= i32 GetSecurityDescriptorSacl(ptr, ptr, ptr, ptr) => 0
 //= i32 GetSecurityDescriptorOwner(ptr, ptr, ptr) => 0
 //= i32 GetSecurityDescriptorGroup(ptr, ptr, ptr) => 0
+//= i32 GetUserNameA(ptr, ptr)
 
 #include "windows_api.h"
 #include <fcntl.h>
@@ -47,7 +48,7 @@ int w_GetUserNameW(utf16 *to, uint32_t *room) {
     return ok;
 }
 // A handle that can be closed like any other.
-int w_OpenProcessToken(uint64_t process, int access, uint64_t *to) {
+int w_OpenProcessToken(uint64_t process, int access, stored *to) {
     *to = (open("/dev/null", O_RDONLY) + 1) * 4;
     return 1;
 }
@@ -65,7 +66,9 @@ static int user_sid(uint8_t *to) {
     return sid(to, 5, 5, parts);
 }
 int w_GetTokenInformation(uint64_t token, int what, uint8_t *to, uint32_t room, uint32_t *need) {
-    uint32_t n = what == 1 || what == 25 ? 16 + 28 : what == 2 || what == 3 ? 4 : what == 18 || what == 20 || what == 12 ? 4 : 0;
+    // A pointer and a number, padded, come before the identifier.
+    uint32_t head = 2 * sizeof(stored);
+    uint32_t n = what == 1 || what == 25 ? head + 28 : what == 2 || what == 3 ? 4 : what == 18 || what == 20 || what == 12 ? 4 : 0;
     if (!n) {
         bl_error(87);
         return 0;
@@ -78,11 +81,11 @@ int w_GetTokenInformation(uint64_t token, int what, uint8_t *to, uint32_t room, 
     memset(to, 0, n);
     // The user, and the level of trust, are each a pointer to an identifier.
     if (what == 1 || what == 25) {
-        *(uint8_t **)to = to + 16;
-        if (what == 1) user_sid(to + 16);
+        *(stored *)to = as_stored(to + head);
+        if (what == 1) user_sid(to + head);
         else {
             uint32_t medium = 0x2000;
-            sid(to + 16, 16, 1, &medium);
+            sid(to + head, 16, 1, &medium);
         }
     }
     if (what == 18) *(uint32_t *)to = 1;
@@ -123,4 +126,16 @@ int64_t w_OpenSCManagerW(const utf16 *machine, const utf16 *database, int access
 int64_t w_no_service(uint64_t manager, const utf16 *name, int access) {
     bl_error(1060);
     return 0;
+}
+
+// ---- As 32-bit programs have them too --------------------------------------
+
+int w_GetUserNameA(char *to, uint32_t *room) {
+    const char *name = getenv("USER") ? getenv("USER") : "user";
+    uint32_t n = strlen(name) + 1;
+    int fits = n <= *room;
+    if (fits) memcpy(to, name, n);
+    else bl_error(122);
+    *room = n;
+    return fits;
 }

@@ -1,5 +1,9 @@
 // How the user writes numbers and dates.
 //
+//= i32 GetLocaleInfoA(i32, i32, ptr, i32)
+//= i32 GetDateFormatA(i32, i32, ptr, ptr, ptr, i32)
+//= i32 GetTimeFormatA(i32, i32, ptr, ptr, ptr, i32)
+//= i32 GetNumberFormatA(i32, i32, ptr, ptr, ptr, i32)
 //= i32 GetLocaleInfoW(i32, i32, ptr, i32)
 //= i32 GetLocaleInfoEx(ptr, i32, ptr, i32)
 //= i32 GetDateFormatW(i32, i32, ptr, ptr, ptr, i32)
@@ -162,4 +166,58 @@ int w_GetTimeFormatW(uint32_t locale, uint32_t flags, const struct system_time *
     int r = format(t, how, own, to, room);
     CFRelease(own);
     return r;
+}
+
+// ---- With narrow text -------------------------------------------------------
+
+// As with the wide ones, the count includes the end, and no room asks for it.
+static int give_narrow(const utf16 *from, int n, char *to, int room) {
+    if (n <= 0) return 0;
+    char *s = bl_narrow(from);
+    int need = (int)strlen(s) + 1;
+    if (room >= need) memcpy(to, s, need);
+    free(s);
+    if (room && room < need) return bl_error(122), 0;
+    return need;
+}
+int w_GetLocaleInfoA(uint32_t locale, uint32_t what, char *to, int room) {
+    utf16 w[256];
+    return give_narrow(w, w_GetLocaleInfoW(locale, what, w, 256), to, room);
+}
+int w_GetDateFormatA(uint32_t locale, uint32_t flags, const struct system_time *t, const char *how, char *to, int room) {
+    utf16 w[256], *f = how ? bl_widen(how) : NULL;
+    int n = w_GetDateFormatW(locale, flags, t, f, w, 256);
+    free(f);
+    return give_narrow(w, n, to, room);
+}
+int w_GetTimeFormatA(uint32_t locale, uint32_t flags, const struct system_time *t, const char *how, char *to, int room) {
+    utf16 w[256], *f = how ? bl_widen(how) : NULL;
+    int n = w_GetTimeFormatW(locale, flags, t, f, w, 256);
+    free(f);
+    return give_narrow(w, n, to, room);
+}
+struct number_format_a { uint32_t digits, leading_zero, grouping; const char *decimal, *thousand; uint32_t negative; };
+int w_GetNumberFormatA(uint32_t locale, uint32_t flags, const char *value, const struct number_format_a *f, char *to, int room) {
+    int digits = f ? (f->digits < 9 ? f->digits : 9) : 2, zero = f ? f->leading_zero : 1, grouping = f ? f->grouping : 3;
+    int negative = f ? f->negative : 1;
+    const char *decimal = f ? f->decimal : ".", *thousand = f ? f->thousand : ",";
+    char plain[400], out[600];
+    long double v = strtold(value, NULL);
+    snprintf(plain, sizeof plain, "%.*Lf", digits, v < 0 ? -v : v);
+    size_t whole = strcspn(plain, "."), n = 0;
+    bool minus = v < 0 && strspn(plain, "0.") != strlen(plain);
+    if (minus) n += snprintf(out + n, sizeof out - n, "%s", negative == 0 ? "(" : negative == 2 ? "- " : negative < 3 ? "-" : "");
+    for (size_t i = 0; i < whole && n < sizeof out - 40; i++) {
+        if (!zero && whole == 1 && plain[0] == '0') break;
+        out[n++] = plain[i];
+        size_t left = whole - i - 1;
+        if (grouping && left && left % grouping == 0) n += snprintf(out + n, sizeof out - n, "%.8s", thousand);
+    }
+    if (digits) n += snprintf(out + n, sizeof out - n, "%.8s%s", decimal, plain + whole + 1);
+    out[n] = 0;
+    if (minus) n += snprintf(out + n, sizeof out - n, "%s", negative == 0 ? ")" : negative == 3 ? "-" : negative == 4 ? " -" : "");
+    int need = (int)strlen(out) + 1;
+    if (room >= need) memcpy(to, out, need);
+    if (room && room < need) return bl_error(122), 0;
+    return need;
 }

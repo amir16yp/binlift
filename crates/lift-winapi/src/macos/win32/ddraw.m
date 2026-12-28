@@ -1,4 +1,4 @@
-// DirectDraw 1 to 7 for 32-bit programs. Surfaces are memory of the program,
+// DirectDraw 1 to 7. Surfaces are memory of the program,
 // drawn and copied by the processor. What becomes of the primary surface is
 // shown in the program's window.
 //
@@ -72,24 +72,33 @@ struct format { uint32_t size, flags, fourcc, bits, red, green, blue, alpha; };
 struct description {
     uint32_t size, flags, height, width;
     int32_t pitch;
-    uint32_t back_buffers, mipmaps, alpha_bits, reserved, surface;
+    uint32_t back_buffers, mipmaps, alpha_bits, reserved;
+    guest surface;
     uint32_t keys[8];
     struct format format;
     uint32_t caps;
 };
 
 // What the program holds: a table of functions and the object behind it.
-struct face { uint32_t table, object; };
+struct face { guest table, object; };
+
+// The sizes of DDSURFACEDESC and DDSURFACEDESC2, which hold a pointer.
+#define DESC1 (sizeof(guest) == 4 ? 108u : 120u)
+#define DESC2 (sizeof(guest) == 4 ? 124u : 136u)
+// Which number of 32 bits of a structure of effects, for 32-bit and for 64-bit
+// programs: the pointers in them move what follows.
+#define AT(narrow, wide) (sizeof(guest) == 4 ? (narrow) : (wide))
 struct object { int refs, kind; struct face *faces[10]; };
 enum { DRAW = 1, SURFACE, PALETTE, CLIPPER };
 
 struct draw {
     struct object o;
-    uint32_t window, level;
+    guest window;
+    uint32_t level;
     struct surface *primary, *surfaces;
 };
 struct palette { struct object o; uint32_t caps, entries[256]; };
-struct clipper { struct object o; uint32_t window, *region, region_size; };
+struct clipper { struct object o; guest window; uint32_t *region, region_size; };
 struct private { uint8_t tag[16]; void *data; uint32_t size; struct private *next; };
 // How much of what is copied shows, as the DDBLT_ALPHA and DDOVER_ALPHA flags
 // say it: one value for all of it, or that of each of its pixels, or those of
@@ -164,12 +173,12 @@ static const struct interface { const char *name; const char *methods; int slot;
     {"IDirectDrawGammaControl", "QueryInterface AddRef Release GetGammaRamp SetGammaRamp", 6},
 };
 
-static uint32_t table_of(int which) {
-    static uint32_t tables[FACES];
+static guest table_of(int which) {
+    static guest tables[FACES];
     if (tables[which]) return tables[which];
     char methods[1024], name[128];
     snprintf(methods, sizeof methods, "%s", interfaces[which].methods);
-    uint32_t t[64];
+    guest t[64];
     int n = 0;
     char *rest = methods, *method;
     while ((method = strsep(&rest, " "))) {
@@ -179,12 +188,12 @@ static uint32_t table_of(int which) {
         if (!t[n]) fprintf(stderr, "ddraw: no entry for %s\n", name);
         n++;
     }
-    uint32_t *copy = guest_malloc(n * 4);
-    memcpy(copy, t, n * 4);
+    guest *copy = guest_malloc(n * sizeof *copy);
+    memcpy(copy, t, n * sizeof *copy);
     return tables[which] = bl_guest(copy);
 }
 // The interface `which` of an object, as the program's address.
-static uint32_t face_of(struct object *o, int which) {
+static guest face_of(struct object *o, int which) {
     struct face **f = &o->faces[interfaces[which].slot];
     if (!*f) {
         *f = guest_calloc(1, sizeof **f);
@@ -329,19 +338,23 @@ static bool keyed(uint32_t v, const uint32_t key[2]) { return v >= key[0] && v <
 
 // `fx` has, for the edge, the destination and the source, a depth in bits and
 // then a value or a surface.
-static struct blend blend_of(uint32_t flags, const uint32_t *fx, int edge, int dest, int source) {
+// `at` has where the depths and then where the values are, of the edge, the
+// destination and the source.
+static struct blend blend_of(uint32_t flags, const uint32_t *fx, const int at[6]) {
+    int edge = at[0], dest = at[1], source = at[2];
     struct blend b = {flags & 0x1ff, {1, 1}, 1, {NULL, NULL}};
     if (!fx) {
         b.flags &= ~0x15au;   // nothing to take values from
         return b;
     }
-    #define OF(at) ((float)fx[(at) + 1] / ((1u << (fx[at] >= 1 && fx[at] <= 16 ? fx[at] : 8)) - 1))
-    if (flags & 0x10) b.edge = OF(edge);
-    if (flags & 0x02) b.constant[1] = OF(dest);
-    if (flags & 0x40) b.constant[0] = OF(source);
+    #define OF(depth, value) ((float)fx[value] / ((1u << (fx[depth] >= 1 && fx[depth] <= 16 ? fx[depth] : 8)) - 1))
+    if (flags & 0x10) b.edge = OF(edge, at[3]);
+    if (flags & 0x02) b.constant[1] = OF(dest, at[4]);
+    if (flags & 0x40) b.constant[0] = OF(source, at[5]);
     #undef OF
-    if (flags & 0x08 && fx[dest + 1]) b.alpha[1] = behind(H(fx[dest + 1]));
-    if (flags & 0x100 && fx[source + 1]) b.alpha[0] = behind(H(fx[source + 1]));
+    guest surface = 0;
+    if (flags & 0x08) memcpy(&surface, fx + at[4], sizeof surface), b.alpha[1] = surface ? behind(H(surface)) : NULL;
+    if (flags & 0x100) memcpy(&surface, fx + at[5], sizeof surface), b.alpha[0] = surface ? behind(H(surface)) : NULL;
     return b;
 }
 // The alpha that a pixel of a surface has, from 0 to 1; 1 if it has none.
@@ -426,7 +439,7 @@ static uint32_t *composed(const struct surface *s, struct surface **over, int co
     return out;
 }
 
-static uint32_t window_of(const struct surface *s) {
+static guest window_of(const struct surface *s) {
     if (s->clipper && s->clipper->window) return s->clipper->window;
     return s->draw ? s->draw->window : 0;
 }
@@ -576,7 +589,7 @@ static int release(struct object *o) {
 }
 
 static void describe(const struct surface *s, struct description *to) {
-    uint32_t size = to->size == 124 ? 124 : 108;
+    uint32_t size = to->size == DESC2 ? DESC2 : DESC1;
     memset(to, 0, size);
     to->size = size;
     to->flags = 1 | 2 | 4 | 0x1000 | (compressed(&s->format) ? 0x80000 : 8);
@@ -589,7 +602,7 @@ static void describe(const struct surface *s, struct description *to) {
     if (s->keyed & 8) to->flags |= 0x10000;
     to->format = s->format;
     to->caps = s->caps;
-    if (size == 124) (&to->caps)[1] = s->caps2;
+    if (size == DESC2) (&to->caps)[1] = s->caps2;
     int back = 0;
     for (int i = 0; i < 8; i++)
         if (s->attached[i] && s->attached[i]->caps & FLIP) back = 1;
@@ -634,8 +647,8 @@ static void add_mipmaps(struct surface *s, const struct description *what, uint3
 static int create_surface(struct draw *d, const struct description *what, struct surface **to) {
     *to = NULL;
     uint32_t size = what->size, flags = what->flags;
-    if (size != 108 && size != 124) return INVALID;
-    uint32_t caps = flags & 1 ? what->caps : OFFSCREENPLAIN, caps2 = size == 124 ? (&what->caps)[1] : 0;
+    if (size != DESC1 && size != DESC2) return INVALID;
+    uint32_t caps = flags & 1 ? what->caps : OFFSCREENPLAIN, caps2 = size == DESC2 ? (&what->caps)[1] : 0;
     struct format format = format_of(mode.bits);
     if (flags & 0x1000) format = what->format;
     else if (caps & ZBUFFER) {
@@ -807,26 +820,27 @@ int x_surface_Blt(struct face *f, const rect *to, struct face *from, const rect 
     rect r = to ? *to : whole(d);
     if (s) bl_d3d_sync(s, 0);
     // A depth buffer is kept by Direct3D, so filling it is its business.
-    if (flags & 0x2000000 && fx) bl_d3d_fill_depth(d, fx[20]);
+    if (flags & 0x2000000 && fx) bl_d3d_fill_depth(d, fx[AT(20, 26)]);
     bl_d3d_sync(d, 1);
     // Windowed programs draw on the primary surface where the clipper's window is.
     if (flags & 0x400) {          // fill with a color
         if (!fx) return INVALID;
-        fill(d, r, fx[20]);
+        fill(d, r, fx[AT(20, 26)]);
     } else if (flags & 0x2000000) {  // fill depth
         if (!fx) return INVALID;
-        fill(d, r, fx[20]);
+        fill(d, r, fx[AT(20, 26)]);
     } else if (s) {
         rect a = area ? *area : whole(s);
         const uint32_t *source_key = NULL, *dest_key = NULL;
         if (flags & 0x8000) source_key = s->keys[3];
-        if (flags & 0x10000 && fx) source_key = fx + 23;
+        if (flags & 0x10000 && fx) source_key = fx + AT(23, 30);
         if (flags & 0x2000) dest_key = d->keys[1];
-        if (flags & 0x4000 && fx) dest_key = fx + 21;
+        if (flags & 0x4000 && fx) dest_key = fx + AT(21, 28);
         uint32_t effects = flags & 0x800 && fx ? fx[1] : 0;
         int result;
         if (flags & 0x1ff) {
-            struct blend b = blend_of(flags, fx, 13, 16, 18);
+            static const int narrow[6] = {13, 16, 18, 14, 17, 19}, wide[6] = {16, 19, 22, 17, 20, 24};
+            struct blend b = blend_of(flags, fx, AT(narrow, wide));
             for (int i = 0; i < 2; i++)
                 if (b.alpha[i]) bl_d3d_sync(b.alpha[i], 0);
             result = copy_blended(d, r, s, a, source_key, dest_key, effects & 2, effects & 4, &b);
@@ -853,11 +867,13 @@ int x_surface_BltFast(struct face *f, int x, int y, struct face *from, const rec
     return result;
 }
 // DDBLTBATCH: destination area, source, source area, flags, effects.
+// DDBLTBATCH
+struct batched { guest to, from, area; uint32_t flags; guest fx; };
 //= i32 IDirectDrawSurface_BltBatch|IDirectDrawSurface2_BltBatch|IDirectDrawSurface3_BltBatch|IDirectDrawSurface4_BltBatch|IDirectDrawSurface7_BltBatch(ptr, ptr, i32, i32) = x_surface_BltBatch
-int x_surface_BltBatch(struct face *f, const uint32_t *batch, uint32_t count, uint32_t flags) {
-    for (uint32_t i = 0; i < count; i++, batch += 5) {
-        int r = x_surface_Blt(f, batch[0] ? H(batch[0]) : NULL, batch[1] ? H(batch[1]) : NULL, batch[2] ? H(batch[2]) : NULL,
-                              batch[3], batch[4] ? H(batch[4]) : NULL);
+int x_surface_BltBatch(struct face *f, const struct batched *batch, uint32_t count, uint32_t flags) {
+    for (uint32_t i = 0; i < count; i++, batch++) {
+        int r = x_surface_Blt(f, batch->to ? H(batch->to) : NULL, batch->from ? H(batch->from) : NULL, batch->area ? H(batch->area) : NULL,
+                              batch->flags, batch->fx ? H(batch->fx) : NULL);
         if (r) return r;
     }
     return OK;
@@ -877,7 +893,7 @@ static int draw_face(const struct face *f) {
 }
 
 // Every object answers to its interfaces.
-static int query(struct object *o, const uint32_t *iid, uint32_t *to) {
+static int query(struct object *o, const uint32_t *iid, guest *to) {
     *to = 0;
     static const struct { uint32_t first; int kind, face; } known[] = {
         {0x6c14db80, DRAW, DRAW1}, {0xb3a6f3e0, DRAW, DRAW2}, {0x9c59509a, DRAW, DRAW4}, {0x15e65ec0, DRAW, DRAW7},
@@ -911,7 +927,7 @@ static int query(struct object *o, const uint32_t *iid, uint32_t *to) {
 //= i32 IDirectDrawSurface_QueryInterface|IDirectDrawSurface2_QueryInterface|IDirectDrawSurface3_QueryInterface|IDirectDrawSurface4_QueryInterface|IDirectDrawSurface7_QueryInterface(ptr, ptr, ptr) = x_com_QueryInterface
 //= i32 IDirectDraw_QueryInterface|IDirectDraw2_QueryInterface|IDirectDraw4_QueryInterface|IDirectDraw7_QueryInterface(ptr, ptr, ptr) = x_com_QueryInterface
 //= i32 IDirectDrawPalette_QueryInterface|IDirectDrawClipper_QueryInterface|IDirectDrawColorControl_QueryInterface|IDirectDrawGammaControl_QueryInterface(ptr, ptr, ptr) = x_com_QueryInterface
-int x_com_QueryInterface(struct face *f, const uint32_t *iid, uint32_t *to) { return query(behind(f), iid, to); }
+int x_com_QueryInterface(struct face *f, const uint32_t *iid, guest *to) { return query(behind(f), iid, to); }
 //= i32 IDirectDrawSurface_AddRef|IDirectDrawSurface2_AddRef|IDirectDrawSurface3_AddRef|IDirectDrawSurface4_AddRef|IDirectDrawSurface7_AddRef(ptr) = x_com_AddRef
 //= i32 IDirectDraw_AddRef|IDirectDraw2_AddRef|IDirectDraw4_AddRef|IDirectDraw7_AddRef(ptr) = x_com_AddRef
 //= i32 IDirectDrawPalette_AddRef|IDirectDrawClipper_AddRef|IDirectDrawColorControl_AddRef|IDirectDrawGammaControl_AddRef(ptr) = x_com_AddRef
@@ -943,7 +959,7 @@ int x_surface_DeleteAttachedSurface(struct face *f, uint32_t flags, struct face 
     return result;
 }
 //= i32 IDirectDrawSurface_GetAttachedSurface|IDirectDrawSurface2_GetAttachedSurface|IDirectDrawSurface3_GetAttachedSurface|IDirectDrawSurface4_GetAttachedSurface|IDirectDrawSurface7_GetAttachedSurface(ptr, ptr, ptr) = x_surface_GetAttachedSurface
-int x_surface_GetAttachedSurface(struct face *f, const uint32_t *caps, uint32_t *to) {
+int x_surface_GetAttachedSurface(struct face *f, const uint32_t *caps, guest *to) {
     struct surface *s = behind(f);
     *to = 0;
     for (int i = 0; i < 8; i++) {
@@ -962,25 +978,25 @@ int x_surface_GetAttachedSurface(struct face *f, const uint32_t *caps, uint32_t 
     }
     return NOTFOUND;
 }
-static void enumerate_one(struct surface *s, int face, uint32_t callback, uint32_t context) {
-    uint32_t size = face >= SURFACE4 ? 124 : 108;
-    struct description *d = guest_calloc(1, 124);
+static void enumerate_one(struct surface *s, int face, guest callback, guest context) {
+    uint32_t size = face >= SURFACE4 ? DESC2 : DESC1;
+    struct description *d = guest_calloc(1, DESC2);
     d->size = size;
     describe(s, d);
     s->o.refs++;
     bl_callback(bl_cpu, callback, face_of(&s->o, face), bl_guest(d), context, 0);
     guest_free(d);
 }
-//= i32 IDirectDrawSurface_EnumAttachedSurfaces|IDirectDrawSurface2_EnumAttachedSurfaces|IDirectDrawSurface3_EnumAttachedSurfaces|IDirectDrawSurface4_EnumAttachedSurfaces|IDirectDrawSurface7_EnumAttachedSurfaces(ptr, i32, i32) = x_surface_EnumAttachedSurfaces
-int x_surface_EnumAttachedSurfaces(struct face *f, uint32_t context, uint32_t callback) {
+//= i32 IDirectDrawSurface_EnumAttachedSurfaces|IDirectDrawSurface2_EnumAttachedSurfaces|IDirectDrawSurface3_EnumAttachedSurfaces|IDirectDrawSurface4_EnumAttachedSurfaces|IDirectDrawSurface7_EnumAttachedSurfaces(ptr, i64, i64) = x_surface_EnumAttachedSurfaces
+int x_surface_EnumAttachedSurfaces(struct face *f, guest context, guest callback) {
     struct surface *s = behind(f);
     for (int i = 0; i < 8; i++)
         if (s->attached[i]) enumerate_one(s->attached[i], surface_face(f), callback, context);
     return OK;
 }
 // DDENUMOVERLAYZ: from the back 0, or from the front 1.
-//= i32 IDirectDrawSurface_EnumOverlayZOrders|IDirectDrawSurface2_EnumOverlayZOrders|IDirectDrawSurface3_EnumOverlayZOrders|IDirectDrawSurface4_EnumOverlayZOrders|IDirectDrawSurface7_EnumOverlayZOrders(ptr, i32, i32, i32) = x_surface_EnumOverlayZOrders
-int x_surface_EnumOverlayZOrders(struct face *f, uint32_t flags, uint32_t context, uint32_t callback) {
+//= i32 IDirectDrawSurface_EnumOverlayZOrders|IDirectDrawSurface2_EnumOverlayZOrders|IDirectDrawSurface3_EnumOverlayZOrders|IDirectDrawSurface4_EnumOverlayZOrders|IDirectDrawSurface7_EnumOverlayZOrders(ptr, i32, i64, i64) = x_surface_EnumOverlayZOrders
+int x_surface_EnumOverlayZOrders(struct face *f, uint32_t flags, guest context, guest callback) {
     struct surface *all[32];
     int n = overlays_on(behind(f), all);
     for (int i = 0; i < n; i++) enumerate_one(all[flags & 1 ? n - 1 - i : i], surface_face(f), callback, context);
@@ -1029,7 +1045,7 @@ int x_surface_GetCaps(struct face *f, uint32_t *to) {
     return OK;
 }
 //= i32 IDirectDrawSurface_GetClipper|IDirectDrawSurface2_GetClipper|IDirectDrawSurface3_GetClipper|IDirectDrawSurface4_GetClipper|IDirectDrawSurface7_GetClipper(ptr, ptr) = x_surface_GetClipper
-int x_surface_GetClipper(struct face *f, uint32_t *to) {
+int x_surface_GetClipper(struct face *f, guest *to) {
     struct surface *s = behind(f);
     *to = 0;
     if (!s->clipper) return NOCLIPPER;
@@ -1071,7 +1087,7 @@ int x_surface_SetColorKey(struct face *f, uint32_t flags, const uint32_t *key) {
     return OK;
 }
 //= i32 IDirectDrawSurface_GetDC|IDirectDrawSurface2_GetDC|IDirectDrawSurface3_GetDC|IDirectDrawSurface4_GetDC|IDirectDrawSurface7_GetDC(ptr, ptr) = x_surface_GetDC
-int x_surface_GetDC(struct face *f, uint32_t *to) {
+int x_surface_GetDC(struct face *f, guest *to) {
     struct surface *s = behind(f);
     *to = 0;
     if (s->dc) return DCTAKEN;
@@ -1105,7 +1121,7 @@ int x_surface_GetDC(struct face *f, uint32_t *to) {
     uint32_t tight = (s->width * s->format.bits + 31) / 32 * 4;
     for (uint32_t y = 0; y < s->height; y++) memcpy(s->dc_bits + y * tight, s->bits + y * s->pitch, tight < s->pitch ? tight : s->pitch);
     s->bitmap_was = w_SelectObject(s->dc, s->bitmap);
-    *to = (uint32_t)s->dc;
+    *to = s->dc;
     return OK;
 }
 //= i32 IDirectDrawSurface_ReleaseDC|IDirectDrawSurface2_ReleaseDC|IDirectDrawSurface3_ReleaseDC|IDirectDrawSurface4_ReleaseDC|IDirectDrawSurface7_ReleaseDC(ptr, i32) = x_surface_ReleaseDC
@@ -1153,10 +1169,11 @@ int x_surface_UpdateOverlay(struct face *f, const rect *from, struct face *on, c
     // Keys: DDOVERLAYFX has that of what is under at 8, its own at 10, and the
     // effects at 12, of which the two mirrorings are kept in the flags.
     s->over_flags = flags & ~0x60000000u;
-    s->over_blend = blend_of(flags, fx, 1, 4, 6);
-    if (fx && flags & 0x800) s->over_keys[0][0] = fx[8], s->over_keys[0][1] = fx[9];
-    if (fx && flags & 0x2000) s->over_keys[1][0] = fx[10], s->over_keys[1][1] = fx[11];
-    if (fx && flags & 0x80000) s->over_flags |= (fx[12] & 2 ? 0x40000000 : 0) | (fx[12] & 4 ? 0x20000000 : 0);
+    static const int narrow[6] = {1, 4, 6, 2, 5, 7}, wide[6] = {1, 4, 8, 2, 6, 10};
+    s->over_blend = blend_of(flags, fx, AT(narrow, wide));
+    if (fx && flags & 0x800) s->over_keys[0][0] = fx[AT(8, 12)], s->over_keys[0][1] = fx[AT(9, 13)];
+    if (fx && flags & 0x2000) s->over_keys[1][0] = fx[AT(10, 14)], s->over_keys[1][1] = fx[AT(11, 15)];
+    if (fx && flags & 0x80000) s->over_flags |= (fx[AT(12, 16)] & 2 ? 0x40000000 : 0) | (fx[AT(12, 16)] & 4 ? 0x20000000 : 0);
     if (flags & 0x4000) {                // show
         if (!s->visible) s->order = new_order++;
         s->visible = true;
@@ -1205,7 +1222,7 @@ int x_surface_UpdateOverlayZOrder(struct face *f, uint32_t flags, struct face *o
 int x_surface_AddOverlayDirtyRect(struct face *f, const rect *r) { return OK; }
 
 //= i32 IDirectDrawSurface_GetPalette|IDirectDrawSurface2_GetPalette|IDirectDrawSurface3_GetPalette|IDirectDrawSurface4_GetPalette|IDirectDrawSurface7_GetPalette(ptr, ptr) = x_surface_GetPalette
-int x_surface_GetPalette(struct face *f, uint32_t *to) {
+int x_surface_GetPalette(struct face *f, guest *to) {
     struct surface *s = behind(f);
     *to = 0;
     if (!s->palette) return NOPALETTE;
@@ -1261,7 +1278,7 @@ int x_surface_Unlock(struct face *f, const void *what) {
     return OK;
 }
 //= i32 IDirectDrawSurface2_GetDDInterface|IDirectDrawSurface3_GetDDInterface|IDirectDrawSurface4_GetDDInterface|IDirectDrawSurface7_GetDDInterface(ptr, ptr) = x_surface_GetDDInterface
-int x_surface_GetDDInterface(struct face *f, uint32_t *to) {
+int x_surface_GetDDInterface(struct face *f, guest *to) {
     struct surface *s = behind(f);
     *to = 0;
     if (!s->draw) return INVALID;
@@ -1308,11 +1325,11 @@ int x_surface_SetPrivateData(struct face *f, const uint8_t *tag, const void *dat
     struct private *p = calloc(1, sizeof *p);
     memcpy(p->tag, tag, 16);
     // A pointer to an object is kept as the pointer.
-    p->size = flags & 1 ? 4 : size;
+    p->size = flags & 1 ? sizeof(guest) : size;
     p->data = malloc(p->size ? p->size : 1);
     if (flags & 1) {
-        uint32_t g = bl_guest(data);
-        memcpy(p->data, &g, 4);
+        guest g = bl_guest(data);
+        memcpy(p->data, &g, sizeof g);
     } else {
         memcpy(p->data, data, size);
     }
@@ -1423,13 +1440,13 @@ int x_IDirectDrawPalette_Initialize(struct face *f, void *draw, uint32_t flags, 
 
 // ---- Clippers -------------------------------------------------------------------
 
-static int new_clipper(uint32_t *to) {
+static int new_clipper(guest *to) {
     struct clipper *c = new_object(sizeof *c, CLIPPER);
     *to = face_of(&c->o, CLIPPER_FACE);
     return OK;
 }
 //= i32 DirectDrawCreateClipper(i32, ptr, ptr)
-int x_DirectDrawCreateClipper(uint32_t flags, uint32_t *to, void *outer) { return new_clipper(to); }
+int x_DirectDrawCreateClipper(uint32_t flags, guest *to, void *outer) { return new_clipper(to); }
 //= i32 IDirectDrawClipper_GetClipList(ptr, ptr, ptr, ptr)
 int x_IDirectDrawClipper_GetClipList(struct face *f, const rect *within, uint8_t *to, uint32_t *size) {
     struct clipper *c = behind(f);
@@ -1459,7 +1476,7 @@ int x_IDirectDrawClipper_GetClipList(struct face *f, const rect *within, uint8_t
     return OK;
 }
 //= i32 IDirectDrawClipper_GetHWnd(ptr, ptr)
-int x_IDirectDrawClipper_GetHWnd(struct face *f, uint32_t *to) {
+int x_IDirectDrawClipper_GetHWnd(struct face *f, guest *to) {
     *to = ((struct clipper *)behind(f))->window;
     return OK;
 }
@@ -1482,8 +1499,8 @@ int x_IDirectDrawClipper_SetClipList(struct face *f, const uint32_t *from, uint3
     }
     return OK;
 }
-//= i32 IDirectDrawClipper_SetHWnd(ptr, i32, i32)
-int x_IDirectDrawClipper_SetHWnd(struct face *f, uint32_t flags, uint32_t window) {
+//= i32 IDirectDrawClipper_SetHWnd(ptr, i32, i64)
+int x_IDirectDrawClipper_SetHWnd(struct face *f, uint32_t flags, guest window) {
     ((struct clipper *)behind(f))->window = window;
     return OK;
 }
@@ -1496,7 +1513,7 @@ static struct surface *primary_with(const struct palette *p) {
         if (all_draws[i] && all_draws[i]->primary && all_draws[i]->primary->palette == p) return all_draws[i]->primary;
     return NULL;
 }
-static int create(int face, uint32_t *to) {
+static int create(int face, guest *to) {
     struct draw *d = draw_new();
     for (int i = 0; i < 8; i++)
         if (!all_draws[i]) {
@@ -1511,12 +1528,12 @@ static void forget(const struct draw *d) {
         if (all_draws[i] == d) all_draws[i] = NULL;
 }
 //= i32 DirectDrawCreate(ptr, ptr, ptr)
-int x_DirectDrawCreate(const void *which, uint32_t *to, void *outer) { return create(DRAW1, to); }
+int x_DirectDrawCreate(const void *which, guest *to, void *outer) { return create(DRAW1, to); }
 //= i32 DirectDrawCreateEx(ptr, ptr, ptr, ptr)
-int x_DirectDrawCreateEx(const void *which, uint32_t *to, const void *iid, void *outer) { return create(DRAW7, to); }
+int x_DirectDrawCreateEx(const void *which, guest *to, const void *iid, void *outer) { return create(DRAW7, to); }
 // For CoCreateInstance: of DirectDraw, or else of a clipper.
-int bl_ddraw_instance(const uint32_t *class, const uint32_t *iid, uint32_t *to) {
-    uint32_t made;
+int bl_ddraw_instance(const uint32_t *class, const uint32_t *iid, guest *to) {
+    guest made;
     if (class[0] == 0x593817a0) new_clipper(&made);
     else create(DRAW1, &made);
     struct face *f = H(made);
@@ -1526,9 +1543,9 @@ int bl_ddraw_instance(const uint32_t *class, const uint32_t *iid, uint32_t *to) 
 }
 
 // The one display: its GUID is none, its names these.
-static void enumerate_driver(uint32_t callback, uint32_t context, bool wide) {
+static void enumerate_driver(guest callback, guest context, bool wide) {
     static const char *const text[2] = {"Primary Display Driver", "display"};
-    uint32_t at[2];
+    guest at[2];
     void *taken[2];
     for (int i = 0; i < 2; i++) {
         size_t n = strlen(text[i]) + 1;
@@ -1545,23 +1562,23 @@ static void enumerate_driver(uint32_t callback, uint32_t context, bool wide) {
     bl_callback(bl_cpu, callback, 0, at[0], at[1], context);
     for (int i = 0; i < 2; i++) guest_free(taken[i]);
 }
-//= i32 DirectDrawEnumerateA(i32, i32)
-int x_DirectDrawEnumerateA(uint32_t callback, uint32_t context) {
+//= i32 DirectDrawEnumerateA(i64, i64)
+int x_DirectDrawEnumerateA(guest callback, guest context) {
     enumerate_driver(callback, context, false);
     return OK;
 }
-//= i32 DirectDrawEnumerateW(i32, i32)
-int x_DirectDrawEnumerateW(uint32_t callback, uint32_t context) {
+//= i32 DirectDrawEnumerateW(i64, i64)
+int x_DirectDrawEnumerateW(guest callback, guest context) {
     enumerate_driver(callback, context, true);
     return OK;
 }
-//= i32 DirectDrawEnumerateExA(i32, i32, i32)
-int x_DirectDrawEnumerateExA(uint32_t callback, uint32_t context, uint32_t flags) {
+//= i32 DirectDrawEnumerateExA(i64, i64, i32)
+int x_DirectDrawEnumerateExA(guest callback, guest context, uint32_t flags) {
     enumerate_driver(callback, context, false);
     return OK;
 }
-//= i32 DirectDrawEnumerateExW(i32, i32, i32)
-int x_DirectDrawEnumerateExW(uint32_t callback, uint32_t context, uint32_t flags) {
+//= i32 DirectDrawEnumerateExW(i64, i64, i32)
+int x_DirectDrawEnumerateExW(guest callback, guest context, uint32_t flags) {
     enumerate_driver(callback, context, true);
     return OK;
 }
@@ -1572,16 +1589,16 @@ int x_DirectDrawEnumerateExW(uint32_t callback, uint32_t context, uint32_t flags
 //= i32 IDirectDraw4_TestCooperativeLevel|IDirectDraw7_TestCooperativeLevel(ptr) = x_draw_Nothing
 int x_draw_Nothing(struct face *f) { return OK; }
 //= i32 IDirectDraw_CreateClipper|IDirectDraw2_CreateClipper|IDirectDraw4_CreateClipper|IDirectDraw7_CreateClipper(ptr, i32, ptr, ptr) = x_draw_CreateClipper
-int x_draw_CreateClipper(struct face *f, uint32_t flags, uint32_t *to, void *outer) { return new_clipper(to); }
+int x_draw_CreateClipper(struct face *f, uint32_t flags, guest *to, void *outer) { return new_clipper(to); }
 //= i32 IDirectDraw_CreatePalette|IDirectDraw2_CreatePalette|IDirectDraw4_CreatePalette|IDirectDraw7_CreatePalette(ptr, i32, ptr, ptr, ptr) = x_draw_CreatePalette
-int x_draw_CreatePalette(struct face *f, uint32_t flags, const uint32_t *entries, uint32_t *to, void *outer) {
+int x_draw_CreatePalette(struct face *f, uint32_t flags, const uint32_t *entries, guest *to, void *outer) {
     struct palette *p = palette_new(flags, entries);
     *to = face_of(&p->o, PALETTE_FACE);
     return OK;
 }
 static int surface_for(int draw) { return draw == DRAW7 ? SURFACE7 : draw == DRAW4 ? SURFACE4 : SURFACE1; }
 //= i32 IDirectDraw_CreateSurface|IDirectDraw2_CreateSurface|IDirectDraw4_CreateSurface|IDirectDraw7_CreateSurface(ptr, ptr, ptr, ptr) = x_draw_CreateSurface
-int x_draw_CreateSurface(struct face *f, const struct description *what, uint32_t *to, void *outer) {
+int x_draw_CreateSurface(struct face *f, const struct description *what, guest *to, void *outer) {
     struct surface *s;
     *to = 0;
     int result = create_surface(behind(f), what, &s);
@@ -1590,7 +1607,7 @@ int x_draw_CreateSurface(struct face *f, const struct description *what, uint32_
 }
 // The copy has the same memory.
 //= i32 IDirectDraw_DuplicateSurface|IDirectDraw2_DuplicateSurface|IDirectDraw4_DuplicateSurface|IDirectDraw7_DuplicateSurface(ptr, ptr, ptr) = x_draw_DuplicateSurface
-int x_draw_DuplicateSurface(struct face *f, struct face *from, uint32_t *to) {
+int x_draw_DuplicateSurface(struct face *f, struct face *from, guest *to) {
     struct surface *s = behind(from);
     struct surface *c = surface_new(behind(f), s->width, s->height, &s->format, s->caps);
     if (!c) return NOMEMORY;
@@ -1614,10 +1631,10 @@ static void describe_mode(struct description *to, uint32_t size, uint32_t width,
     to->format = format_of(bits);
     to->pitch = pitch_of(&to->format, width);
 }
-//= i32 IDirectDraw_EnumDisplayModes|IDirectDraw2_EnumDisplayModes|IDirectDraw4_EnumDisplayModes|IDirectDraw7_EnumDisplayModes(ptr, i32, ptr, i32, i32) = x_draw_EnumDisplayModes
-int x_draw_EnumDisplayModes(struct face *f, uint32_t flags, const struct description *like, uint32_t context, uint32_t callback) {
-    uint32_t size = draw_face(f) >= DRAW4 ? 124 : 108;
-    struct description *d = guest_calloc(1, 124);
+//= i32 IDirectDraw_EnumDisplayModes|IDirectDraw2_EnumDisplayModes|IDirectDraw4_EnumDisplayModes|IDirectDraw7_EnumDisplayModes(ptr, i32, ptr, i64, i64) = x_draw_EnumDisplayModes
+int x_draw_EnumDisplayModes(struct face *f, uint32_t flags, const struct description *like, guest context, guest callback) {
+    uint32_t size = draw_face(f) >= DRAW4 ? DESC2 : DESC1;
+    struct description *d = guest_calloc(1, DESC2);
     for (size_t i = 0; i < sizeof sizes / sizeof *sizes; i++)
         for (uint32_t bits = 8; bits <= 32; bits += bits == 8 ? 8 : 16) {
             uint32_t width = sizes[i][0], height = sizes[i][1];
@@ -1633,8 +1650,8 @@ done:
     guest_free(d);
     return OK;
 }
-//= i32 IDirectDraw_EnumSurfaces|IDirectDraw2_EnumSurfaces|IDirectDraw4_EnumSurfaces|IDirectDraw7_EnumSurfaces(ptr, i32, ptr, i32, i32) = x_draw_EnumSurfaces
-int x_draw_EnumSurfaces(struct face *f, uint32_t flags, const struct description *like, uint32_t context, uint32_t callback) {
+//= i32 IDirectDraw_EnumSurfaces|IDirectDraw2_EnumSurfaces|IDirectDraw4_EnumSurfaces|IDirectDraw7_EnumSurfaces(ptr, i32, ptr, i64, i64) = x_draw_EnumSurfaces
+int x_draw_EnumSurfaces(struct face *f, uint32_t flags, const struct description *like, guest context, guest callback) {
     struct draw *d = behind(f);
     // Those that exist; what could be made is not listed.
     if (flags & 8 || !(flags & 2)) {
@@ -1672,7 +1689,7 @@ int x_draw_GetCaps(struct face *f, uint32_t *driver, uint32_t *emulated) {
 }
 //= i32 IDirectDraw_GetDisplayMode|IDirectDraw2_GetDisplayMode|IDirectDraw4_GetDisplayMode|IDirectDraw7_GetDisplayMode(ptr, ptr) = x_draw_GetDisplayMode
 int x_draw_GetDisplayMode(struct face *f, struct description *to) {
-    describe_mode(to, draw_face(f) >= DRAW4 ? 124 : 108, mode.width, mode.height, mode.bits, mode.refresh);
+    describe_mode(to, draw_face(f) >= DRAW4 ? DESC2 : DESC1, mode.width, mode.height, mode.bits, mode.refresh);
     return OK;
 }
 //= i32 IDirectDraw_GetFourCCCodes|IDirectDraw2_GetFourCCCodes|IDirectDraw4_GetFourCCCodes|IDirectDraw7_GetFourCCCodes(ptr, ptr, ptr) = x_draw_GetFourCCCodes
@@ -1684,7 +1701,7 @@ int x_draw_GetFourCCCodes(struct face *f, uint32_t *count, uint32_t *to) {
     return OK;
 }
 //= i32 IDirectDraw_GetGDISurface|IDirectDraw2_GetGDISurface|IDirectDraw4_GetGDISurface|IDirectDraw7_GetGDISurface(ptr, ptr) = x_draw_GetGDISurface
-int x_draw_GetGDISurface(struct face *f, uint32_t *to) {
+int x_draw_GetGDISurface(struct face *f, guest *to) {
     struct draw *d = behind(f);
     *to = 0;
     if (!d->primary) return NOTFOUND;
@@ -1721,8 +1738,8 @@ static void fit(const struct draw *d) {
     w_SetWindowPos(d->window, 0, 0, 0, mode.width, mode.height, 0x14);
     w_ShowWindow(d->window, 5);
 }
-//= i32 IDirectDraw_SetCooperativeLevel|IDirectDraw2_SetCooperativeLevel|IDirectDraw4_SetCooperativeLevel|IDirectDraw7_SetCooperativeLevel(ptr, i32, i32) = x_draw_SetCooperativeLevel
-int x_draw_SetCooperativeLevel(struct face *f, uint32_t window, uint32_t level) {
+//= i32 IDirectDraw_SetCooperativeLevel|IDirectDraw2_SetCooperativeLevel|IDirectDraw4_SetCooperativeLevel|IDirectDraw7_SetCooperativeLevel(ptr, i64, i32) = x_draw_SetCooperativeLevel
+int x_draw_SetCooperativeLevel(struct face *f, guest window, uint32_t level) {
     struct draw *d = behind(f);
     d->window = window, d->level = level;
     fit(d);
@@ -1758,7 +1775,7 @@ int x_draw_GetAvailableVidMem(struct face *f, const void *caps, uint32_t *total,
     return OK;
 }
 //= i32 IDirectDraw4_GetSurfaceFromDC|IDirectDraw7_GetSurfaceFromDC(ptr, i32, ptr) = x_draw_GetSurfaceFromDC
-int x_draw_GetSurfaceFromDC(struct face *f, uint32_t dc, uint32_t *to) {
+int x_draw_GetSurfaceFromDC(struct face *f, uint32_t dc, guest *to) {
     struct draw *d = behind(f);
     *to = 0;
     for (struct surface *s = d->surfaces; s; s = s->next)
@@ -1820,7 +1837,7 @@ void bl_dd_hold(void *surface) { ((struct surface *)surface)->o.refs++; }
 void bl_dd_release(void *surface) { release(&((struct surface *)surface)->o); }
 void bl_dd_wrote(void *surface) { changed(surface); }
 void **bl_dd_slot(void *surface) { return &((struct surface *)surface)->d3d; }
-int bl_dd_query(void *object, const uint32_t *iid, uint32_t *to) { return query(object, iid, to); }
+int bl_dd_query(void *object, const uint32_t *iid, guest *to) { return query(object, iid, to); }
 void bl_dd_reference(void *object, int by) {
     if (by > 0) ((struct object *)object)->refs++;
     else release(object);

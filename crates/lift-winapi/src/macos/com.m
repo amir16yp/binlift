@@ -16,8 +16,18 @@
 #include "windows_api.h"
 #import <Foundation/Foundation.h>
 
-int w_CoCreateInstance(const void *class, void *outer, int context, const void *interface, void **to) {
+#ifndef BL32
+// DirectDraw makes this one itself, in place of the one here, when the program
+// uses it.
+__attribute__((weak)) int bl_ddraw_instance(const uint32_t *class, const uint32_t *interface, uint64_t *to) { return (int)0x80040154; }
+#endif
+int w_CoCreateInstance(const void *class, void *outer, int context, const void *interface, stored *to) {
     if (to) *to = 0;
+#ifndef BL32
+    // DirectDraw, DirectDraw7 and the clipper.
+    uint32_t first = class ? *(const uint32_t *)class : 0;
+    if (to && (first == 0xd7b70ee0 || first == 0x3c305196 || first == 0x593817a0)) return bl_ddraw_instance(class, interface, to);
+#endif
     return (int)0x80040154;
 }
 int w_StringFromGUID2(const uint8_t *g, utf16 *to, int room) {
@@ -28,7 +38,7 @@ int w_StringFromGUID2(const uint8_t *g, utf16 *to, int room) {
     bl_give(s, to, room, true);
     return 39;
 }
-int w_VariantClear(uint8_t *v) { return memset(v, 0, 24), 0; }
+int w_VariantClear(uint8_t *v) { return memset(v, 0, 8 + 2 * sizeof(stored)), 0; }
 // A string of COM has its length in bytes before it.
 void w_SysFreeString(utf16 *s) {
     if (s) free((uint8_t *)s - 8);

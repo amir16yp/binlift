@@ -19,8 +19,6 @@
 //= i32 NtQuerySystemInformation(i32, ptr, i32, ptr) => -1073741822
 //= i32 NtSetInformationProcess(i64, i32, ptr, i32) => -1073741822
 //= i32 DbgPrint(ptr) => 0
-//= i32 timeGetDevCaps(ptr, i32)
-//= i32 PlaySoundW(ptr, ptr, i32)
 //= void _wperror(ptr)
 //= ptr InetNtopW(i32, ptr, ptr, i64)
 
@@ -29,25 +27,6 @@
 #include <arpa/inet.h>
 #include <errno.h>
 
-int w_timeGetDevCaps(uint32_t *to, int size) { return to[0] = 1, to[1] = 1000000, 0; }
-int w_PlaySoundW(const utf16 *name, void *module, uint32_t flags) {
-    @autoreleasepool {
-        static NSSound *playing;
-        [playing stop];
-        [playing release];
-        playing = nil;
-        // Sounds in resources and by the names of events are not there.
-        if (!name || flags & 0x40004 || (uintptr_t)name < 0x10000) {
-            NSBeep();
-            return 1;
-        }
-        char *p = unix_path(name);
-        playing = [[NSSound alloc] initWithContentsOfFile:@(p) byReference:NO];
-        free(p);
-        [playing play];
-        return playing != nil;
-    }
-}
 void w__wperror(const utf16 *what) {
     char *s = what ? bl_narrow(what) : 0;
     fprintf(stderr, "%s%s%s\n", s ? s : "", s ? ": " : "", strerror(errno));

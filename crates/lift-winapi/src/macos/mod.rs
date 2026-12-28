@@ -43,6 +43,9 @@ pub static MACOS32: System = System {
         "win32-dsound", "win32/dsound.m", "DirectSound 8 for 32-bit programs", "-framework AudioToolbox", "";
         "win32-ddraw", "win32/ddraw.m", "DirectDraw for 32-bit programs", "", "";
         "win32-opengl", "win32/opengl.m" shares "opengl.m", "OpenGL and WGL for 32-bit programs", "", "";
+        "win32-more", "win32/more.c", "what is shared with 64-bit programs", "", "";
+        "win-legacy", "legacy.c", "settings files and the file calls of 16 bits", "", "";
+        "win-legacy-shell", "legacy_shell.m", "COM's allocator and streams, and the shell with narrow text", "-framework Cocoa", "";
     },
     support: families! {
         "win-resources", "resources.m", "resources", "", "";
@@ -54,6 +57,13 @@ pub static MACOS32: System = System {
         "win-text", "text.ll", "text", "", "";
         "win-stdio", "stdio.ll", "formatted text", "", "";
         "win-dialogs", "dialogs.ll", "message boxes", "-framework CoreFoundation", "";
+        "win-locale", "locale.m", "how numbers and dates are written", "-framework CoreFoundation", "";
+        "win-gdiplus", "gdiplus.m", "GDI+", "-framework Cocoa", "";
+        "win-shell", "shell.m", "the shell", "-framework Cocoa", "";
+        "win-system", "system.m", "folders, drives and mapped files", "-framework Foundation", "";
+        "win-security", "security.m", "the user", "", "";
+        "win-com", "com.m", "COM's identifiers, memory and strings", "-framework Foundation", "";
+        "win-devices", "devices.m", "devices, sessions, networks and sound", "-framework Cocoa", "";
     },
     base: WINDOW,
     links: "-Wl,-stack_size,0x10000000 -Wl,-dead_strip",
@@ -75,6 +85,9 @@ pub static MACOS: System = System {
     header: ("windows_api.h", include_str!("windows_api.h")),
     families: families! {
         "win-process", "process.ll", "modules, environment, errors, handles", "", "";
+        "win-legacy", "legacy.c", "settings files and the file calls of 16 bits", "", "";
+        "win-legacy-shell", "legacy_shell.m", "COM's allocator and streams, and the shell with narrow text", "-framework Cocoa", "shell";
+        "win-extras", "extras.c", "more of the C library, the kernel and the list of processes", "", "";
         "win-memory", "memory.ll", "heaps and virtual memory to malloc and mmap", "", "";
         "win-files", "files.ll", "files and directories to POSIX calls", "", "";
         "win-console", "console.ll", "the console to the terminal", "", "";
@@ -99,6 +112,11 @@ pub static MACOS: System = System {
         "win-security", "security.m", "the user and their identifiers", "", "security";
         "win-com", "com.m", "COM's identifiers, memory and strings", "-framework Foundation", "com";
         "win-devices", "devices.m", "devices, sessions, networks and sound", "-framework Cocoa", "devices";
+        "win-directx", "directx.c", "what DirectX and the sound need besides", "", "windows";
+        "win32-winmm", "win32/winmm.m" + "win32/audio.m", "winmm and msacm32 to AudioToolbox, AVFoundation and CoreMIDI", "-framework AudioToolbox -framework AVFoundation -framework CoreMIDI -framework CoreAudio -framework GameController", "windows";
+        "win32-dsound", "win32/dsound.m", "DirectSound 8 to AudioToolbox", "-framework AudioToolbox", "windows";
+        "win32-dinput", "win32/dinput.m", "DirectInput 8: the keyboard and the mouse", "", "windows";
+        "win32-ddraw", "win32/ddraw.m", "DirectDraw, drawn by the processor into the window", "", "windows";
     },
     // macOS keeps 0x10_0000_0000 to 0x70_0000_0000 for graphics, and puts
     // programs, stacks and heaps below that or far above this.

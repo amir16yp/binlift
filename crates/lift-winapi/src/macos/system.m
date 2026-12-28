@@ -3,6 +3,10 @@
 //
 //= i32 GetSystemDirectoryW|GetSystemWow64DirectoryW(ptr, i32) = w_GetSystemDirectoryW
 //= i32 GetSystemDirectoryA(ptr, i32)
+//= i32 GetWindowsDirectoryA(ptr, i32)
+//= i32 ExpandEnvironmentStringsA(ptr, ptr, i32)
+//= i64 CreateFileMappingA(i64, ptr, i32, i32, i32, ptr)
+//= i64 OpenFileMappingA(i32, i32, ptr)
 //= i32 GetWindowsDirectoryW|GetSystemWindowsDirectoryW(ptr, i32) = w_GetWindowsDirectoryW
 //= i32 ExpandEnvironmentStringsW(ptr, ptr, i32)
 //= i32 GetComputerNameW(ptr, ptr)
@@ -116,7 +120,7 @@ int w_QueryDosDeviceW(const utf16 *name, utf16 *to, int room) {
     bl_error(2);
     return 0;
 }
-int w_SearchPathW(const utf16 *path, const utf16 *file, const utf16 *extension, int room, utf16 *to, utf16 **part) {
+int w_SearchPathW(const utf16 *path, const utf16 *file, const utf16 *extension, int room, utf16 *to, stored *part) {
     char *name = unix_path(file);
     bool found = !access(name, F_OK);
     char *w = found ? bl_windows_path(name) : 0;
@@ -128,9 +132,10 @@ int w_SearchPathW(const utf16 *path, const utf16 *file, const utf16 *extension, 
     int n = bl_give(w, to, room, true);
     free(w);
     if (part && n < room) {
-        *part = to;
+        utf16 *name_part = to;
         for (utf16 *s = to; *s; s++)
-            if (*s == '\\') *part = s + 1;
+            if (*s == '\\') name_part = s + 1;
+        *part = as_stored(name_part);
     }
     return n;
 }
@@ -166,9 +171,9 @@ int w_GetSystemPowerStatus(uint8_t *to) {
     memset(to + 4, 0xff, 8);
     return 1;
 }
-int w_GetProcessAffinityMask(uint64_t process, uint64_t *mine, uint64_t *all) {
+int w_GetProcessAffinityMask(uint64_t process, stored *mine, stored *all) {
     long n = sysconf(_SC_NPROCESSORS_ONLN);
-    *mine = *all = n >= 64 ? ~0ull : (1ull << n) - 1;
+    *mine = *all = n >= 8 * (long)sizeof(stored) ? (stored)~0ull : (stored)((1ull << n) - 1);
     return 1;
 }
 static uint64_t hundreds(struct timeval t) { return (uint64_t)t.tv_sec * 10000000 + t.tv_usec * 10; }
@@ -253,5 +258,31 @@ int w_UnmapViewOfFile(void *at) {
             return 1;
         }
     bl_error(487);
+    return 0;
+}
+
+// ---- With narrow text -------------------------------------------------------
+
+int w_GetWindowsDirectoryA(char *to, int room) { return bl_give("C:\\Windows", to, room, false); }
+int w_ExpandEnvironmentStringsA(const char *from, char *to, int room) {
+    utf16 *w = bl_widen(from);
+    int n = w_ExpandEnvironmentStringsW(w, NULL, 0);
+    utf16 *out = malloc(n * sizeof *out);
+    w_ExpandEnvironmentStringsW(w, out, n);
+    char *s = bl_narrow(out);
+    int need = (int)strlen(s) + 1;
+    if (to && room >= need) memcpy(to, s, need);
+    free(w), free(out), free(s);
+    return need;
+}
+int64_t w_CreateFileMappingA(uint64_t file, void *security, int protect, uint32_t high, uint32_t low, const char *name) {
+    utf16 *w = name ? bl_widen(name) : NULL;
+    int64_t r = w_CreateFileMappingW(file, security, protect, high, low, w);
+    free(w);
+    return r;
+}
+// Mappings have no names, so there is none to find.
+int64_t w_OpenFileMappingA(uint32_t access, int inherit, const char *name) {
+    bl_error(2);
     return 0;
 }

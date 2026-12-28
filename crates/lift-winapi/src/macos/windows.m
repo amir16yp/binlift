@@ -197,7 +197,7 @@
 //= i32 ShowScrollBar(i64, i32, i32) => 1
 //= i32 CreateCaret(i64, i64, i32, i32) => 1
 //= i32 DestroyCaret() => 1
-//= i32 ShowCaret(i64) => 1
+//= i32 ShowCaret|HideCaret(i64) => 1
 //= i32 SetCaretPos(i32, i32) => 1
 //= i32 SetCursorPos(i32, i32)
 //= i32 ShowCursor(i32)
@@ -227,6 +227,49 @@
 //= i32 SetMenuDefaultItem(i64, i32, i32) => 1
 //= i32 TrackPopupMenu(i64, i32, i32, i32, i32, i64, ptr)
 //= i32 GetThemeBool|GetThemeColor|GetThemeInt(ptr, i32, i32, i32, ptr) => -2147467259
+//= i32 AdjustWindowRect(ptr, i32, i32)
+//= i32 AppendMenuA(i64, i32, i64, ptr)
+//= i32 InsertMenuA(i64, i32, i32, i64, ptr)
+//= i64 CallWindowProcA(i64, i64, i32, i64, i64) = w_CallWindowProcW
+//= i32 ChangeDisplaySettingsA(ptr, i32)
+//= i32 ChangeDisplaySettingsW(ptr, i32)
+//= i32 ChangeDisplaySettingsExA(ptr, ptr, i64, i32, ptr)
+//= i32 ChangeDisplaySettingsExW(ptr, ptr, i64, i32, ptr)
+//= i32 EnumDisplaySettingsA(ptr, i32, ptr)
+//= i32 ClipCursor(ptr)
+//= i32 GetClipCursor(ptr)
+//= i32 CloseWindow(i64)
+//= i64 GetTopWindow(i64)
+//= i32 RegisterHotKey(i64, i32, i32, i32)
+//= i32 UnregisterHotKey(i64, i32)
+//= i32 PostThreadMessageA|PostThreadMessageW(i32, i32, i64, i64) = w_PostThreadMessageW
+//= i32 DrawFrameControl(i64, ptr, i32, i32) => 1
+//= i32 FlashWindow(i64, i32) => 0
+//= i32 GetCaretBlinkTime() => 530
+//= i32 GetDoubleClickTime() => 500
+//= i32 LockWindowUpdate(i64) => 1
+//= i32 WaitForInputIdle(i64, i32) => 0
+//= i32 WinHelpA(i64, ptr, i32, i64) => 0
+//= i64 ExtractIconA(ptr, ptr, i32) => 0
+//= i64 SetWindowsHookExA(i32, i64, ptr, i32) => 1
+//= i64 WindowFromPoint(i64) => 0
+//= i32 GetClassNameA(i64, ptr, i32)
+//= i32 GetWindowTextA(i64, ptr, i32)
+//= i32 GetWindowTextLengthA(i64) = w_GetWindowTextLengthW
+//= i32 SetWindowTextA(i64, ptr)
+//= i32 GetWindowLongA(i64, i32) = w_GetWindowLongW
+//= i32 SetWindowLongA(i64, i32, i32) = w_SetWindowLongW
+//= i64 FindWindowA(ptr, ptr)
+//= i64 FindWindowExA(i64, i64, ptr, ptr)
+//= i32 SetPropA(i64, ptr, i64)
+//= i64 GetPropA(i64, ptr)
+//= i64 RemovePropA(i64, ptr)
+//= i32 GetKeyNameTextA(i32, ptr, i32)
+//= i64 LoadBitmapA(ptr, ptr)
+//= i32 MapVirtualKeyA(i32, i32) = w_MapVirtualKeyW
+//= i32 RegisterWindowMessageA|RegisterClipboardFormatA(ptr) = w_RegisterWindowMessageA
+//= i32 ShellAboutA(i64, ptr, ptr, i64)
+
 
 #include "windows_api.h"
 #include <unistd.h>
@@ -2668,3 +2711,157 @@ uint32_t w_MapVirtualKeyW(uint32_t code, uint32_t kind) {
     return code;
 }
 int w_IsCharAlphaNumericW(uint16_t c) { return [NSCharacterSet.alphanumericCharacterSet characterIsMember:c]; }
+
+// ---- As 32-bit programs have them too --------------------------------------
+
+// A name, or a number that stands for one.
+static const utf16 *named(const void *p) { return (uintptr_t)p < 0x10000 ? p : bl_widen(p); }
+static void named_done(const utf16 *w) {
+    if ((uintptr_t)w >= 0x10000) free((void *)w);
+}
+// Narrow text cut to fit the room; its length.
+static int fit(const utf16 *from, char *to, int room) {
+    if (room < 1) return 0;
+    char *s = bl_narrow(from);
+    int n = snprintf(to, room, "%s", s);
+    free(s);
+    return n < room ? n : room - 1;
+}
+int w_AdjustWindowRect(rect *r, uint32_t style, int menu) { return w_AdjustWindowRectEx(r, style, menu, 0); }
+// Bitmaps and owner-drawn items have no text.
+static utf16 *item_text(uint32_t flags, const char *text) {
+    return !(flags & 0x904) && (uintptr_t)text >= 0x10000 ? bl_widen(text) : NULL;
+}
+int w_AppendMenuA(uint64_t menu, uint32_t flags, uint64_t id, const char *text) {
+    utf16 *w = item_text(flags, text);
+    int r = w_AppendMenuW(menu, flags, id, w);
+    free(w);
+    return r;
+}
+int w_InsertMenuA(uint64_t menu, uint32_t before, uint32_t flags, uint64_t id, const char *text) {
+    utf16 *w = item_text(flags, text);
+    int r = w_InsertMenuW(menu, before, flags, id, w);
+    free(w);
+    return r;
+}
+// The size of the screen is asked for in a DEVMODE, whose narrow form has the
+// numbers 64 bytes before the wide one.
+static int change_mode(const uint8_t *mode, uint32_t flags, int at) {
+    uint32_t size[2] = {0, 0}, fields = 0;
+    if (mode) {
+        memcpy(&fields, mode + at - 68, 4);
+        memcpy(size, mode + at, 8);
+        if (!(fields & 0x180000)) return 0;
+        if (size[0] < 320 || size[1] < 200 || size[0] > 8192 || size[1] > 8192) return -2;
+    }
+    return flags & 2 ? 0 : w_SetDisplayMode(size[0], size[1]);
+}
+int w_ChangeDisplaySettingsA(const uint8_t *mode, uint32_t flags) { return change_mode(mode, flags, 108); }
+int w_ChangeDisplaySettingsW(const uint8_t *mode, uint32_t flags) { return change_mode(mode, flags, 172); }
+int w_ChangeDisplaySettingsExA(const char *device, const uint8_t *mode, uint64_t window, uint32_t flags, void *parameter) {
+    return change_mode(mode, flags, 108);
+}
+int w_ChangeDisplaySettingsExW(const utf16 *device, const uint8_t *mode, uint64_t window, uint32_t flags, void *parameter) {
+    return change_mode(mode, flags, 172);
+}
+int w_EnumDisplaySettingsA(const char *device, uint32_t n, uint8_t *to) {
+    static const uint16_t sizes[][2] = {{640, 480}, {800, 600}, {1024, 768}, {1280, 720}, {1280, 1024}, {1600, 1200}, {1920, 1080}};
+    uint32_t width = n == 0xffffffff ? w_GetSystemMetrics(0) : 1920, height = n == 0xffffffff ? w_GetSystemMetrics(1) : 1080, bits = 32;
+    if (n < 0xfffffffe) {
+        if (n >= 2 * sizeof sizes / sizeof *sizes) return 0;
+        width = sizes[n / 2][0], height = sizes[n / 2][1], bits = n & 1 ? 32 : 16;
+    }
+    uint16_t size;
+    memcpy(&size, to + 36, 2);
+    if (size < 124) size = 124;
+    memset(to + 40, 0, 84);
+    memcpy(to, "display", 8);
+    uint32_t fields = 0x005c0000, rate = 60;
+    memcpy(to + 40, &fields, 4);
+    memcpy(to + 104, &bits, 4);
+    memcpy(to + 108, &width, 4);
+    memcpy(to + 112, &height, 4);
+    memcpy(to + 120, &rate, 4);
+    return 1;
+}
+int w_CloseWindow(uint64_t h) { return w_ShowWindow(h, 6), 1; }
+uint64_t w_GetTopWindow(uint64_t h) { return h ? w_GetWindow(h, 5) : w_GetForegroundWindow(); }
+// There is one queue for messages.
+int w_PostThreadMessageW(uint32_t thread, uint32_t message, uint64_t w, int64_t l) { return w_PostMessageW(0, message, w, l); }
+int w_GetClassNameA(uint64_t h, char *to, int room) {
+    utf16 w[256] = {0};
+    w_GetClassNameW(h, w, 256);
+    return fit(w, to, room);
+}
+int w_GetWindowTextA(uint64_t h, char *to, int room) {
+    utf16 w[1024] = {0};
+    w_GetWindowTextW(h, w, 1024);
+    return fit(w, to, room);
+}
+int w_SetWindowTextA(uint64_t h, const char *text) {
+    utf16 *w = text ? bl_widen(text) : NULL;
+    int r = w_SetWindowTextW(h, w);
+    free(w);
+    return r;
+}
+uint64_t w_FindWindowExA(uint64_t parent, uint64_t after, const void *class, const void *title) {
+    const utf16 *c = class ? named(class) : NULL, *t = title ? named(title) : NULL;
+    uint64_t h = w_FindWindowExW(parent, after, c, t);
+    named_done(c);
+    named_done(t);
+    return h;
+}
+uint64_t w_FindWindowA(const void *class, const void *title) { return w_FindWindowExA(0, 0, class, title); }
+int w_SetPropA(uint64_t h, const void *name, uint64_t value) {
+    const utf16 *w = named(name);
+    int r = w_SetPropW(h, w, value);
+    named_done(w);
+    return r;
+}
+uint64_t w_GetPropA(uint64_t h, const void *name) {
+    const utf16 *w = named(name);
+    uint64_t r = w_GetPropW(h, w);
+    named_done(w);
+    return r;
+}
+uint64_t w_RemovePropA(uint64_t h, const void *name) {
+    const utf16 *w = named(name);
+    uint64_t r = w_RemovePropW(h, w);
+    named_done(w);
+    return r;
+}
+uint64_t w_LoadBitmapA(void *module, const char *name) { return w_LoadImageA(module, name, 0, 0, 0, 0); }
+uint32_t w_RegisterWindowMessageA(const char *name) {
+    utf16 *w = bl_widen(name);
+    uint32_t r = w_RegisterWindowMessageW(w);
+    free(w);
+    return r;
+}
+int w_ShellAboutA(uint64_t window, const char *app, const char *other, uint64_t icon) {
+    utf16 *a = app ? bl_widen(app) : NULL, *o = other ? bl_widen(other) : NULL;
+    int r = w_ShellAboutW(window, a, o, icon);
+    free(a), free(o);
+    return r;
+}
+
+// ---- As 32-bit programs have them too --------------------------------------
+
+int w_GetKeyNameTextA(uint32_t lparam, char *to, int room) {
+    static const char *const keys[] = {"", "Esc", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=", "Backspace", "Tab", "Q", "W", "E",
+        "R", "T", "Y", "U", "I", "O", "P", "[", "]", "Enter", "Ctrl", "A", "S", "D", "F", "G", "H", "J", "K", "L", ";", "'", "`", "Shift", "\\",
+        "Z", "X", "C", "V", "B", "N", "M", ",", ".", "/", "Right Shift", "Num *", "Alt", "Space", "Caps Lock", "F1", "F2", "F3", "F4", "F5",
+        "F6", "F7", "F8", "F9", "F10", "Pause", "Scroll Lock", "Num 7", "Num 8", "Num 9", "Num -", "Num 4", "Num 5", "Num 6", "Num +",
+        "Num 1", "Num 2", "Num 3", "Num 0", "Num Del", "", "", "", "F11", "F12"};
+    uint32_t scan = lparam >> 16 & 0xff;
+    const char *name = scan < sizeof keys / sizeof *keys ? keys[scan] : "";
+    if (lparam >> 24 & 1) {
+        static const struct { uint32_t scan; const char *name; } extended[] = {{0x1c, "Num Enter"}, {0x1d, "Right Ctrl"}, {0x35, "Num /"},
+            {0x38, "Right Alt"}, {0x47, "Home"}, {0x48, "Up"}, {0x49, "Page Up"}, {0x4b, "Left"}, {0x4d, "Right"}, {0x4f, "End"},
+            {0x50, "Down"}, {0x51, "Page Down"}, {0x52, "Insert"}, {0x53, "Delete"}};
+        for (size_t i = 0; i < sizeof extended / sizeof *extended; i++)
+            if (extended[i].scan == scan) name = extended[i].name;
+    }
+    if (room < 1) return 0;
+    int n = snprintf(to, room, "%s", name);
+    return n < room ? n : room - 1;
+}

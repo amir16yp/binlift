@@ -41,6 +41,7 @@ fn host_type(t: &str) -> &str {
     match t {
         "wstr" | "path" | "wpath" | "file" | "cpu" | "va" => "ptr",
         "ok" => "i32",
+        "q64" => "i64",
         "s8" => "i8",
         "s16" => "i16",
         "jump" => "void",
@@ -224,6 +225,10 @@ pub fn take_arguments32(api: &Api, externs: &mut BTreeMap<String, String>) -> St
                     }
                 }
             }
+            // Numbers of 64 bits are two slots.
+            "i64" if t == "q64" => {
+                let _ = writeln!(o, "  %a{n} = load i64, ptr %a{n}.p, align 4");
+            }
             // Handles and sizes are a slot, and -1 stays -1.
             "i64" => {
                 let _ = writeln!(o, "  %a{n}.g = load i32, ptr %a{n}.p, align 4\n  %a{n} = sext i32 %a{n}.g to i64");
@@ -238,13 +243,12 @@ pub fn take_arguments32(api: &Api, externs: &mut BTreeMap<String, String>) -> St
             _ => "",
         };
         args.push(format!("{kind} {widen}%a{n}"));
-        slot += if kind == "double" { 2 } else { 1 };
+        slot += if kind == "double" || t == "q64" { 2 } else { 1 };
     }
     if *blocks {
         o += "  call void @bl.leave()\n";
     }
     let kind = host_type(ret);
-    assert!(kind != "float", "{}: returns a float", api.name);
     let assign = if kind == "void" { "" } else { "%r = " };
     if let Some(value) = constant {
         if kind != "void" {
@@ -273,10 +277,24 @@ pub fn take_arguments32(api: &Api, externs: &mut BTreeMap<String, String>) -> St
     let result = match kind {
         "void" => None,
         // 32-bit code returns decimals on the FPU stack.
+        "float" => {
+            declare("void", "bl32.push", "ptr, double");
+            let _ = writeln!(o, "  %d = fpext float {value} to double\n  call void @bl32.push(ptr %cpu, double %d)");
+            None
+        }
         "double" => {
             declare("void", "bl32.push", "ptr, double");
             let _ = writeln!(o, "  call void @bl32.push(ptr %cpu, double {value})");
             None
+        }
+        // And numbers of 64 bits in EDX:EAX.
+        "i64" if ret == "q64" => {
+            let _ = writeln!(
+                o,
+                "  %w = and i64 {value}, 4294967295\n  %up = lshr i64 {value}, 32\n  %d.p = getelementptr i8, ptr %cpu, i64 {}\n  store i64 %up, ptr %d.p",
+                offset(gpr(2))
+            );
+            Some("%w")
         }
         "ptr" => {
             declare("i32", "bl32.guest", "ptr");

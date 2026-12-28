@@ -51,6 +51,13 @@
 //= i32 ImageList_GetImageCount(ptr) => 0
 //= ptr ImageList_LoadImageW(ptr, ptr, i32, i32, i32, i32, i32) => 1
 //= i64 CreateStatusWindowW(i32, ptr, i64, i32)
+//= i32 SetDlgItemTextA(i64, i32, ptr)
+//= i32 GetDlgItemTextA(i64, i32, ptr, i32)
+//= i64 CreateDialogIndirectParamA(ptr, ptr, i64, i64, i64) = w_CreateDialogIndirectParamW
+//= i64 DialogBoxIndirectParamA(ptr, ptr, i64, i64, i64) = w_DialogBoxIndirectParamW
+//= i32 IsDialogMessageA(i64, ptr) = w_IsDialogMessageW
+//= i32 ImageList_Add(ptr, i64, i64) => 0
+//= i32 ImageList_LoadImageA(ptr, ptr, i32, i32, i32, i32, i32) => 1
 
 #include "windows_api.h"
 
@@ -894,4 +901,17 @@ int w_ChooseColorW(struct colour *c) {
         c->result = (uint32_t)(s.redComponent * 255) | (uint32_t)(s.greenComponent * 255) << 8 | (uint32_t)(s.blueComponent * 255) << 16;
         return 1;
     }
+}
+
+// ---- As 32-bit programs have them too --------------------------------------
+
+extern int w_GetWindowTextA(uint64_t, char *, int), w_SetWindowTextA(uint64_t, const char *);
+int w_SetDlgItemTextA(uint64_t dialog, int id, const char *text) {
+    uint64_t h = w_child_of(dialog, id);
+    return h ? w_SetWindowTextA(h, text) : 0;
+}
+int w_GetDlgItemTextA(uint64_t dialog, int id, char *to, int room) {
+    if (room > 0) *to = 0;
+    uint64_t h = w_child_of(dialog, id);
+    return h ? w_GetWindowTextA(h, to, room) : 0;
 }

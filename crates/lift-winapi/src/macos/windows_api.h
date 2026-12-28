@@ -12,6 +12,18 @@ typedef uint64_t handle;
 typedef struct { int left, top, right, bottom; } rect;
 typedef struct { int x, y; } point;
 
+// A pointer, or a number as large as one, as the program's memory holds it.
+#ifdef BL32
+typedef uint32_t stored;
+extern uint32_t bl_guest_of(const void *) __asm("_bl32.guest");
+static inline stored as_stored(const void *p) { return bl_guest_of(p); }
+static inline void *unstored(stored v) { return v < 0x10000 ? (void *)(uintptr_t)v : (void *)(0x10000000000ull | v); }
+#else
+typedef uint64_t stored;
+static inline stored as_stored(const void *p) { return (uint64_t)p; }
+static inline void *unstored(stored v) { return (void *)v; }
+#endif
+
 // ---- The core --------------------------------------------------------------
 
 // Address and size of the program's image.

@@ -2298,6 +2298,14 @@ int w_wglGetPixelFormatAttribfvARB(handle dc, int number, int plane, uint32_t co
 }
 // Those that have what is asked for, the ones with the samples wanted first.
 //= i32 wglChoosePixelFormatARB|wglChoosePixelFormatEXT(i64, ptr, ptr, i32, ptr, ptr) = w_wglChoosePixelFormatARB
+//= i32 wglCreateLayerContext(i64, i32) => 0
+//= i32 wglDescribeLayerPlane(i64, i32, i32, i32, ptr) => 0
+//= i32 wglGetLayerPaletteEntries|wglSetLayerPaletteEntries(i64, i32, i32, i32, ptr) => 0
+//= i32 wglRealizeLayerPalette(i64, i32, i32) => 0
+//= i32 wglSwapLayerBuffers(i64, i32) => 0
+//= ptr wglGetExtensionsStringEXT() = w_wglGetExtensionsStringEXT
+//= void glGetVertexAttribPointervNV(i32, i32, ptr) = glGetVertexAttribPointerv
+//= void glShaderSourceARB(i32, i32, ptr, ptr) = glShaderSource
 int w_wglChoosePixelFormatARB(handle dc, const int *ints, const float *floats, uint32_t room, int *formats, uint32_t *count) {
     int samples = 0;
     for (const int *a = ints; a && *a; a += 2) {
@@ -2312,3 +2320,7 @@ int w_wglChoosePixelFormatARB(handle dc, const int *ints, const float *floats, u
     *count = found;
     return 1;
 }
+
+// ---- As 32-bit programs have them too --------------------------------------
+
+const char *w_wglGetExtensionsStringEXT(void) { return w_wglGetExtensionsStringARB(0); }
