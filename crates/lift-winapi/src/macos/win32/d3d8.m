@@ -35,6 +35,31 @@ static void *as_texture(struct texture *t) {
     set_table(t, "IDirect3DTexture8", names, 19, &table);
     return t;
 }
+// The table of a texture by its shape.
+static void *as_any(struct texture *t) {
+    static const char *const cube[] = {RESOURCE_NAMES, "SetLOD", "GetLOD", "GetLevelCount", "GetLevelDesc", "GetCubeMapSurface",
+        "LockRect", "UnlockRect", "AddDirtyRect"};
+    static const char *const volume[] = {RESOURCE_NAMES, "SetLOD", "GetLOD", "GetLevelCount", "GetLevelDesc", "GetVolumeLevel",
+        "LockBox", "UnlockBox", "AddDirtyBox"};
+    static uint32_t tables[2];
+    if (t->shape == FLAT) return as_texture(t);
+    set_table(t, t->shape == CUBE ? "IDirect3DCubeTexture8" : "IDirect3DVolumeTexture8", t->shape == CUBE ? cube : volume, 19,
+              &tables[t->shape == VOLUME]);
+    return t;
+}
+static void *as_chain(struct swapchain *c) {
+    static const char *const names[] = {"QueryInterface", "AddRef", "Release", "Present", "GetBackBuffer"};
+    static uint32_t table;
+    set_table(c, "IDirect3DSwapChain8", names, 5, &table);
+    return c;
+}
+static void *as_volume(struct volume *v) {
+    static const char *const names[] = {"QueryInterface", "AddRef", "Release", "GetDevice", "SetPrivateData", "GetPrivateData",
+        "FreePrivateData", "GetContainer", "GetDesc", "LockBox", "UnlockBox"};
+    static uint32_t table;
+    set_table(v, "IDirect3DVolume8", names, 11, &table);
+    return v;
+}
 static void *as_buffer(struct buffer *b, bool index) {
     static const char *const names[] = {RESOURCE_NAMES, "Lock", "Unlock", "GetDesc"};
     static uint32_t tables[2];
@@ -57,9 +82,9 @@ int x_Direct3DCreate8(uint32_t version) {
     set_table(f, "IDirect3D8", names, 16, &table);
     return bl_guest(f);
 }
-//= i32 IDirect3D8_AddRef|IDirect3DDevice8_AddRef|IDirect3DSurface8_AddRef|IDirect3DTexture8_AddRef|IDirect3DVertexBuffer8_AddRef|IDirect3DIndexBuffer8_AddRef(ptr) = w_d3d9_AddRef
-//= i32 IDirect3D8_Release|IDirect3DDevice8_Release|IDirect3DSurface8_Release|IDirect3DTexture8_Release|IDirect3DVertexBuffer8_Release|IDirect3DIndexBuffer8_Release(ptr) = w_d3d9_Release
-//= i32 IDirect3D8_QueryInterface|IDirect3DDevice8_QueryInterface|IDirect3DSurface8_QueryInterface|IDirect3DTexture8_QueryInterface|IDirect3DVertexBuffer8_QueryInterface|IDirect3DIndexBuffer8_QueryInterface(ptr, ptr, ptr) = x_d3d8_QueryInterface
+//= i32 IDirect3D8_AddRef|IDirect3DDevice8_AddRef|IDirect3DSurface8_AddRef|IDirect3DTexture8_AddRef|IDirect3DVertexBuffer8_AddRef|IDirect3DIndexBuffer8_AddRef|IDirect3DCubeTexture8_AddRef|IDirect3DVolumeTexture8_AddRef|IDirect3DSwapChain8_AddRef|IDirect3DVolume8_AddRef(ptr) = w_d3d9_AddRef
+//= i32 IDirect3D8_Release|IDirect3DDevice8_Release|IDirect3DSurface8_Release|IDirect3DTexture8_Release|IDirect3DVertexBuffer8_Release|IDirect3DIndexBuffer8_Release|IDirect3DCubeTexture8_Release|IDirect3DVolumeTexture8_Release|IDirect3DSwapChain8_Release|IDirect3DVolume8_Release(ptr) = w_d3d9_Release
+//= i32 IDirect3D8_QueryInterface|IDirect3DDevice8_QueryInterface|IDirect3DSurface8_QueryInterface|IDirect3DTexture8_QueryInterface|IDirect3DVertexBuffer8_QueryInterface|IDirect3DIndexBuffer8_QueryInterface|IDirect3DCubeTexture8_QueryInterface|IDirect3DVolumeTexture8_QueryInterface|IDirect3DSwapChain8_QueryInterface|IDirect3DVolume8_QueryInterface(ptr, ptr, ptr) = x_d3d8_QueryInterface
 int x_d3d8_QueryInterface(struct object *o, const void *iid, uint32_t *to) {
     o->refs++;
     out(to, o);
@@ -172,11 +197,9 @@ int x_d3d8_cursor(struct device *d, uint32_t x, uint32_t y, void *surface) { ret
 //= void IDirect3DDevice8_SetCursorPosition(ptr, i32, i32, i32) = w_IDirect3DDevice9_SetCursorPosition
 //= i32 IDirect3DDevice8_ShowCursor(ptr, i32) = w_IDirect3DDevice9_ShowCursor
 //= void IDirect3DDevice8_SetGammaRamp(ptr, i32, ptr) = x_d3d8_gamma
-void x_d3d8_gamma(struct device *d, uint32_t flags, const void *ramp) {}
+void x_d3d8_gamma(struct device *d, uint32_t flags, const void *ramp) { w_IDirect3DDevice9_SetGammaRamp(d, 0, flags, ramp); }
 //= void IDirect3DDevice8_GetGammaRamp(ptr, ptr)
-void x_IDirect3DDevice8_GetGammaRamp(struct device *d, uint16_t *ramp) {
-    for (int i = 0; i < 768; i++) ramp[i] = (i & 255) * 257;
-}
+void x_IDirect3DDevice8_GetGammaRamp(struct device *d, uint16_t *ramp) { w_IDirect3DDevice9_GetGammaRamp(d, 0, ramp); }
 //= i32 IDirect3DDevice8_Reset(ptr, ptr)
 int x_IDirect3DDevice8_Reset(struct device *d, uint32_t *p) {
     struct present wide = present_of(p);
@@ -224,15 +247,19 @@ int x_IDirect3DDevice8_CreateTexture(struct device *d, uint32_t width, uint32_t 
 }
 //= i32 IDirect3DDevice8_CreateVolumeTexture(ptr, i32, i32, i32, i32, i32, i32, i32, ptr)
 int x_IDirect3DDevice8_CreateVolumeTexture(struct device *d, int w, int h, int depth, int levels, int usage, int format, int pool, uint32_t *to) {
-    ONCE("volume textures of version 8 are not implemented\n");
+    struct texture *t;
+    int r = w_IDirect3DDevice9_CreateVolumeTexture(d, w, h, depth, levels, usage, format, pool, &t, NULL);
     *to = 0;
-    return INVALIDCALL;
+    if (!r) out(to, as_any(t));
+    return r;
 }
 //= i32 IDirect3DDevice8_CreateCubeTexture(ptr, i32, i32, i32, i32, i32, ptr)
 int x_IDirect3DDevice8_CreateCubeTexture(struct device *d, int edge, int levels, int usage, int format, int pool, uint32_t *to) {
-    ONCE("cube textures of version 8 are not implemented\n");
+    struct texture *t;
+    int r = w_IDirect3DDevice9_CreateCubeTexture(d, edge, levels, usage, format, pool, &t, NULL);
     *to = 0;
-    return INVALIDCALL;
+    if (!r) out(to, as_any(t));
+    return r;
 }
 //= i32 IDirect3DDevice8_CreateVertexBuffer(ptr, i32, i32, i32, i32, ptr)
 int x_IDirect3DDevice8_CreateVertexBuffer(struct device *d, uint32_t length, uint32_t usage, uint32_t fvf, uint32_t pool, uint32_t *to) {
@@ -274,9 +301,17 @@ int x_IDirect3DDevice8_CreateImageSurface(struct device *d, int width, int heigh
 //= i32 IDirect3DDevice8_CopyRects(ptr, ptr, ptr, i32, ptr, ptr)
 int x_IDirect3DDevice8_CopyRects(struct device *d, struct surface *from, const rect *rects, uint32_t count, struct surface *to, const point *at) {
     uint8_t *source = bytes_of(from), *target = bytes_of(to);
-    if (!source || !target || from->format != to->format) {
-        ONCE("CopyRects of what is drawn to, or between formats, is not implemented\n");
-        return INVALIDCALL;
+    // What is drawn to is kept by the renderer, which copies it.
+    if (!source || !target || from->usage & 1 || to->usage & 1 || from->format != to->format) {
+        if (!count) return copy_surface(d, from, NULL, to, NULL, 0);
+        for (uint32_t i = 0; i < count; i++) {
+            rect r = rects[i];
+            point p = at ? at[i] : (point){r.left, r.top};
+            rect onto = {p.x, p.y, p.x + r.right - r.left, p.y + r.bottom - r.top};
+            int result = copy_surface(d, from, &r, to, &onto, 0);
+            if (result) return result;
+        }
+        return 0;
     }
     rect all = {0, 0, from->width, from->height};
     if (!count) rects = &all, count = 1, at = NULL;
@@ -293,14 +328,7 @@ int x_IDirect3DDevice8_CopyRects(struct device *d, struct surface *from, const r
     if (to->texture) to->texture->changed = true;
     return 0;
 }
-//= i32 IDirect3DDevice8_UpdateTexture(ptr, ptr, ptr)
-int x_IDirect3DDevice8_UpdateTexture(struct device *d, struct texture *from, struct texture *to) {
-    if (!from || !to || from->format != to->format) return INVALIDCALL;
-    for (int l = 0; l < from->levels && l < to->levels; l++)
-        memcpy(to->bytes[l], from->bytes[l], (size_t)rows_of(from->format, level_size(from->height, l)) * pitch_of(from->format, level_size(from->width, l)));
-    to->changed = true;
-    return 0;
-}
+//= i32 IDirect3DDevice8_UpdateTexture(ptr, ptr, ptr) = w_IDirect3DDevice9_UpdateTexture
 
 //= i32 IDirect3DDevice8_BeginScene(ptr) = w_IDirect3DDevice9_BeginScene
 //= i32 IDirect3DDevice8_EndScene(ptr) = w_IDirect3DDevice9_EndScene
@@ -315,11 +343,7 @@ int x_IDirect3DDevice8_UpdateTexture(struct device *d, struct texture *from, str
 //= i32 IDirect3DDevice8_LightEnable(ptr, i32, i32) = w_IDirect3DDevice9_LightEnable
 //= i32 IDirect3DDevice8_SetRenderState(ptr, i32, i32) = w_IDirect3DDevice9_SetRenderState
 //= i32 IDirect3DDevice8_GetRenderState(ptr, i32, ptr) = w_IDirect3DDevice9_GetRenderState
-//= i32 IDirect3DDevice8_SetClipPlane(ptr, i32, ptr) = x_d3d8_clip
-int x_d3d8_clip(struct device *d, uint32_t n, const float *plane) {
-    ONCE("clip planes are not implemented\n");
-    return 0;
-}
+//= i32 IDirect3DDevice8_SetClipPlane(ptr, i32, ptr) = w_IDirect3DDevice9_SetClipPlane
 //= i32 IDirect3DDevice8_SetTexture(ptr, i32, ptr) = w_IDirect3DDevice9_SetTexture
 
 // Version 8 keeps the sampler's settings with the stage.
@@ -357,7 +381,7 @@ int x_IDirect3DDevice8_SetStreamSource(struct device *d, uint32_t n, struct buff
 // A vertex shader of version 8 says where its registers come from in a list of
 // tokens, and may have no code, to feed the fixed stages. Its handle has the
 // top bit, which no format of vertices has.
-static struct vertex_shader { struct declaration *layout; struct shader *code; float (*constants)[4]; int first, count; } shaders[256];
+static struct vertex_shader { struct declaration *layout; struct shader *code; float (*constants)[4]; uint32_t defined[3]; uint32_t *tokens; uint32_t length; } shaders[256];
 #define SHADER 0x80000001u
 static struct vertex_shader *shader_of(uint32_t h) {
     uint32_t i = (h - SHADER) / 2;
@@ -374,6 +398,7 @@ int x_IDirect3DDevice8_CreateVertexShader(struct device *d, const uint32_t *toke
     struct vertex_shader v = {object_new(sizeof(struct declaration), DECLARATION, NULL)};
     uint8_t declared[17] = {0};
     uint32_t stream = 0, offset = 0;
+    const uint32_t *start = tokens;
     for (; tokens && *tokens != 0xffffffff; tokens++) {
         uint32_t t = *tokens, kind = t >> 29;
         if (kind == 1) stream = t & 15, offset = 0;
@@ -388,9 +413,10 @@ int x_IDirect3DDevice8_CreateVertexShader(struct device *d, const uint32_t *toke
             }
             offset += sizes[type];
         } else if (kind == 4) {   // constants
-            int count = t >> 25 & 15;
-            if (!v.count) v.first = t & 127, v.count = count, v.constants = malloc(count * 16), memcpy(v.constants, tokens + 1, count * 16);
-            else ONCE("a vertex shader declares constants twice\n");
+            int count = t >> 25 & 15, first = t & 127;
+            if (!v.constants) v.constants = calloc(96, 16);
+            for (int i = 0; i < count && first + i < 96; i++)
+                memcpy(v.constants[first + i], tokens + 1 + 4 * i, 16), v.defined[(first + i) / 32] |= 1u << (first + i) % 32;
             tokens += 4 * count;
         }
     }
@@ -398,6 +424,7 @@ int x_IDirect3DDevice8_CreateVertexShader(struct device *d, const uint32_t *toke
         int r = create_shader(d, function, &v.code, false, declared);
         if (r) return r;
     }
+    if (start) v.length = (tokens - start + 1) * 4, v.tokens = memcpy(malloc(v.length), start, v.length);
     shaders[slot] = v;
     *to = SHADER + 2 * slot;
     return 0;
@@ -412,7 +439,8 @@ int x_IDirect3DDevice8_SetVertexShader(struct device *d, uint32_t handle) {
     w_IDirect3DDevice9_SetFVF(d, 0);
     w_IDirect3DDevice9_SetVertexDeclaration(d, v->layout);
     w_IDirect3DDevice9_SetVertexShader(d, v->code);
-    if (v->count) w_IDirect3DDevice9_SetVertexShaderConstantF(d, v->first, (const float *)v->constants, v->count);
+    for (int i = 0; i < 96; i++)
+        if (v->defined[i / 32] & 1u << i % 32) w_IDirect3DDevice9_SetVertexShaderConstantF(d, i, v->constants[i], 1);
     d->s.fvf = 0;
     current = handle;
     return 0;
@@ -429,6 +457,7 @@ int x_IDirect3DDevice8_DeleteVertexShader(struct device *d, uint32_t handle) {
     w_d3d9_Release(&v->layout->o);
     if (v->code) w_d3d9_Release(&v->code->o);
     free(v->constants);
+    free(v->tokens);
     *v = (struct vertex_shader){0};
     return 0;
 }
@@ -468,12 +497,12 @@ int x_d3d8_lock(struct buffer *b, uint32_t offset, uint32_t size, uint32_t *to, 
 //= i32 IDirect3DVertexBuffer8_Unlock|IDirect3DIndexBuffer8_Unlock(ptr) = w_IDirect3DVertexBuffer9_Unlock
 //= i32 IDirect3DVertexBuffer8_GetDesc(ptr, ptr) = w_IDirect3DVertexBuffer9_GetDesc
 //= i32 IDirect3DIndexBuffer8_GetDesc(ptr, ptr) = w_IDirect3DIndexBuffer9_GetDesc
-//= i32 IDirect3DTexture8_GetLevelCount(ptr) = w_IDirect3DTexture9_GetLevelCount
+//= i32 IDirect3DTexture8_GetLevelCount|IDirect3DCubeTexture8_GetLevelCount|IDirect3DVolumeTexture8_GetLevelCount(ptr) = w_IDirect3DTexture9_GetLevelCount
 //= i32 IDirect3DTexture8_UnlockRect(ptr, i32) = w_IDirect3DTexture9_UnlockRect
 //= i32 IDirect3DSurface8_UnlockRect(ptr) = w_IDirect3DSurface9_UnlockRect
-//= i32 IDirect3DTexture8_SetPriority|IDirect3DTexture8_SetLOD|IDirect3DVertexBuffer8_SetPriority|IDirect3DIndexBuffer8_SetPriority(ptr, i32) = x_d3d8_zero
-//= i32 IDirect3DTexture8_GetPriority|IDirect3DTexture8_GetLOD|IDirect3DVertexBuffer8_GetPriority(ptr) = x_d3d8_nothing
-//= void IDirect3DTexture8_PreLoad|IDirect3DVertexBuffer8_PreLoad|IDirect3DIndexBuffer8_PreLoad(ptr) = x_d3d8_preload
+//= i32 IDirect3DTexture8_SetPriority|IDirect3DTexture8_SetLOD|IDirect3DVertexBuffer8_SetPriority|IDirect3DIndexBuffer8_SetPriority|IDirect3DCubeTexture8_SetPriority|IDirect3DCubeTexture8_SetLOD|IDirect3DVolumeTexture8_SetPriority|IDirect3DVolumeTexture8_SetLOD(ptr, i32) = x_d3d8_zero
+//= i32 IDirect3DTexture8_GetPriority|IDirect3DTexture8_GetLOD|IDirect3DVertexBuffer8_GetPriority|IDirect3DIndexBuffer8_GetPriority|IDirect3DCubeTexture8_GetPriority|IDirect3DCubeTexture8_GetLOD|IDirect3DVolumeTexture8_GetPriority|IDirect3DVolumeTexture8_GetLOD(ptr) = x_d3d8_nothing
+//= void IDirect3DTexture8_PreLoad|IDirect3DVertexBuffer8_PreLoad|IDirect3DIndexBuffer8_PreLoad|IDirect3DCubeTexture8_PreLoad|IDirect3DVolumeTexture8_PreLoad(ptr) = x_d3d8_preload
 //= i32 IDirect3DTexture8_AddDirtyRect(ptr, ptr) = x_d3d8_dirty
 int x_d3d8_zero(void *o, uint32_t v) { return 0; }
 int x_d3d8_nothing(void *o) { return 0; }
@@ -521,111 +550,230 @@ int x_IDirect3DSurface8_LockRect(struct surface *s, struct locked32 *to, const r
     return narrow_lock(w_IDirect3DSurface9_LockRect(s, &l, part, flags), &l, to);
 }
 
-// ---- Not written ------------------------------------------------------------
+// ---- Cube and volume textures -----------------------------------------------
 
-//= void IDirect3D8_RegisterSoftwareDevice(ptr)
-void x_IDirect3D8_RegisterSoftwareDevice(void *o) { fprintf(stderr, "binlift: the program called IDirect3D8_RegisterSoftwareDevice, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_GetCreationParameters(ptr)
-void x_IDirect3DDevice8_GetCreationParameters(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_GetCreationParameters, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_CreateAdditionalSwapChain(ptr)
-void x_IDirect3DDevice8_CreateAdditionalSwapChain(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_CreateAdditionalSwapChain, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_GetRasterStatus(ptr)
-void x_IDirect3DDevice8_GetRasterStatus(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_GetRasterStatus, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_GetFrontBuffer(ptr)
-void x_IDirect3DDevice8_GetFrontBuffer(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_GetFrontBuffer, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_GetMaterial(ptr)
-void x_IDirect3DDevice8_GetMaterial(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_GetMaterial, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_GetLight(ptr)
-void x_IDirect3DDevice8_GetLight(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_GetLight, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_GetLightEnable(ptr)
-void x_IDirect3DDevice8_GetLightEnable(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_GetLightEnable, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_GetClipPlane(ptr)
-void x_IDirect3DDevice8_GetClipPlane(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_GetClipPlane, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_BeginStateBlock(ptr)
-void x_IDirect3DDevice8_BeginStateBlock(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_BeginStateBlock, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_EndStateBlock(ptr)
-void x_IDirect3DDevice8_EndStateBlock(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_EndStateBlock, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_ApplyStateBlock(ptr)
-void x_IDirect3DDevice8_ApplyStateBlock(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_ApplyStateBlock, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_CaptureStateBlock(ptr)
-void x_IDirect3DDevice8_CaptureStateBlock(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_CaptureStateBlock, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_DeleteStateBlock(ptr)
-void x_IDirect3DDevice8_DeleteStateBlock(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_DeleteStateBlock, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_CreateStateBlock(ptr)
-void x_IDirect3DDevice8_CreateStateBlock(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_CreateStateBlock, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_SetClipStatus(ptr)
-void x_IDirect3DDevice8_SetClipStatus(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_SetClipStatus, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_GetClipStatus(ptr)
-void x_IDirect3DDevice8_GetClipStatus(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_GetClipStatus, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_GetTexture(ptr)
-void x_IDirect3DDevice8_GetTexture(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_GetTexture, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_GetInfo(ptr)
-void x_IDirect3DDevice8_GetInfo(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_GetInfo, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_SetPaletteEntries(ptr)
-void x_IDirect3DDevice8_SetPaletteEntries(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_SetPaletteEntries, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_GetPaletteEntries(ptr)
-void x_IDirect3DDevice8_GetPaletteEntries(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_GetPaletteEntries, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_SetCurrentTexturePalette(ptr)
-void x_IDirect3DDevice8_SetCurrentTexturePalette(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_SetCurrentTexturePalette, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_GetCurrentTexturePalette(ptr)
-void x_IDirect3DDevice8_GetCurrentTexturePalette(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_GetCurrentTexturePalette, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_ProcessVertices(ptr)
-void x_IDirect3DDevice8_ProcessVertices(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_ProcessVertices, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_GetVertexShaderConstant(ptr)
-void x_IDirect3DDevice8_GetVertexShaderConstant(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_GetVertexShaderConstant, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_GetVertexShaderDeclaration(ptr)
-void x_IDirect3DDevice8_GetVertexShaderDeclaration(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_GetVertexShaderDeclaration, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_GetVertexShaderFunction(ptr)
-void x_IDirect3DDevice8_GetVertexShaderFunction(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_GetVertexShaderFunction, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_GetStreamSource(ptr)
-void x_IDirect3DDevice8_GetStreamSource(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_GetStreamSource, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_GetIndices(ptr)
-void x_IDirect3DDevice8_GetIndices(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_GetIndices, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_GetPixelShader(ptr)
-void x_IDirect3DDevice8_GetPixelShader(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_GetPixelShader, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_GetPixelShaderConstant(ptr)
-void x_IDirect3DDevice8_GetPixelShaderConstant(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_GetPixelShaderConstant, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_GetPixelShaderFunction(ptr)
-void x_IDirect3DDevice8_GetPixelShaderFunction(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_GetPixelShaderFunction, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_DrawRectPatch(ptr)
-void x_IDirect3DDevice8_DrawRectPatch(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_DrawRectPatch, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_DrawTriPatch(ptr)
-void x_IDirect3DDevice8_DrawTriPatch(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_DrawTriPatch, which is not implemented\n"); exit(70); }
-//= void IDirect3DDevice8_DeletePatch(ptr)
-void x_IDirect3DDevice8_DeletePatch(void *o) { fprintf(stderr, "binlift: the program called IDirect3DDevice8_DeletePatch, which is not implemented\n"); exit(70); }
-//= void IDirect3DSurface8_GetDevice(ptr)
-void x_IDirect3DSurface8_GetDevice(void *o) { fprintf(stderr, "binlift: the program called IDirect3DSurface8_GetDevice, which is not implemented\n"); exit(70); }
-//= void IDirect3DSurface8_SetPrivateData(ptr)
-void x_IDirect3DSurface8_SetPrivateData(void *o) { fprintf(stderr, "binlift: the program called IDirect3DSurface8_SetPrivateData, which is not implemented\n"); exit(70); }
-//= void IDirect3DSurface8_GetPrivateData(ptr)
-void x_IDirect3DSurface8_GetPrivateData(void *o) { fprintf(stderr, "binlift: the program called IDirect3DSurface8_GetPrivateData, which is not implemented\n"); exit(70); }
-//= void IDirect3DSurface8_FreePrivateData(ptr)
-void x_IDirect3DSurface8_FreePrivateData(void *o) { fprintf(stderr, "binlift: the program called IDirect3DSurface8_FreePrivateData, which is not implemented\n"); exit(70); }
-//= void IDirect3DSurface8_GetContainer(ptr)
-void x_IDirect3DSurface8_GetContainer(void *o) { fprintf(stderr, "binlift: the program called IDirect3DSurface8_GetContainer, which is not implemented\n"); exit(70); }
-//= void IDirect3DTexture8_GetDevice(ptr)
-void x_IDirect3DTexture8_GetDevice(void *o) { fprintf(stderr, "binlift: the program called IDirect3DTexture8_GetDevice, which is not implemented\n"); exit(70); }
-//= void IDirect3DTexture8_SetPrivateData(ptr)
-void x_IDirect3DTexture8_SetPrivateData(void *o) { fprintf(stderr, "binlift: the program called IDirect3DTexture8_SetPrivateData, which is not implemented\n"); exit(70); }
-//= void IDirect3DTexture8_GetPrivateData(ptr)
-void x_IDirect3DTexture8_GetPrivateData(void *o) { fprintf(stderr, "binlift: the program called IDirect3DTexture8_GetPrivateData, which is not implemented\n"); exit(70); }
-//= void IDirect3DTexture8_FreePrivateData(ptr)
-void x_IDirect3DTexture8_FreePrivateData(void *o) { fprintf(stderr, "binlift: the program called IDirect3DTexture8_FreePrivateData, which is not implemented\n"); exit(70); }
-//= void IDirect3DVertexBuffer8_GetDevice(ptr)
-void x_IDirect3DVertexBuffer8_GetDevice(void *o) { fprintf(stderr, "binlift: the program called IDirect3DVertexBuffer8_GetDevice, which is not implemented\n"); exit(70); }
-//= void IDirect3DVertexBuffer8_SetPrivateData(ptr)
-void x_IDirect3DVertexBuffer8_SetPrivateData(void *o) { fprintf(stderr, "binlift: the program called IDirect3DVertexBuffer8_SetPrivateData, which is not implemented\n"); exit(70); }
-//= void IDirect3DVertexBuffer8_GetPrivateData(ptr)
-void x_IDirect3DVertexBuffer8_GetPrivateData(void *o) { fprintf(stderr, "binlift: the program called IDirect3DVertexBuffer8_GetPrivateData, which is not implemented\n"); exit(70); }
-//= void IDirect3DVertexBuffer8_FreePrivateData(ptr)
-void x_IDirect3DVertexBuffer8_FreePrivateData(void *o) { fprintf(stderr, "binlift: the program called IDirect3DVertexBuffer8_FreePrivateData, which is not implemented\n"); exit(70); }
-//= void IDirect3DIndexBuffer8_GetDevice(ptr)
-void x_IDirect3DIndexBuffer8_GetDevice(void *o) { fprintf(stderr, "binlift: the program called IDirect3DIndexBuffer8_GetDevice, which is not implemented\n"); exit(70); }
-//= void IDirect3DIndexBuffer8_SetPrivateData(ptr)
-void x_IDirect3DIndexBuffer8_SetPrivateData(void *o) { fprintf(stderr, "binlift: the program called IDirect3DIndexBuffer8_SetPrivateData, which is not implemented\n"); exit(70); }
-//= void IDirect3DIndexBuffer8_GetPrivateData(ptr)
-void x_IDirect3DIndexBuffer8_GetPrivateData(void *o) { fprintf(stderr, "binlift: the program called IDirect3DIndexBuffer8_GetPrivateData, which is not implemented\n"); exit(70); }
-//= void IDirect3DIndexBuffer8_FreePrivateData(ptr)
-void x_IDirect3DIndexBuffer8_FreePrivateData(void *o) { fprintf(stderr, "binlift: the program called IDirect3DIndexBuffer8_FreePrivateData, which is not implemented\n"); exit(70); }
-//= void IDirect3DIndexBuffer8_GetPriority(ptr)
-void x_IDirect3DIndexBuffer8_GetPriority(void *o) { fprintf(stderr, "binlift: the program called IDirect3DIndexBuffer8_GetPriority, which is not implemented\n"); exit(70); }
+//= i32 IDirect3DCubeTexture8_GetType(ptr) = x_d3d8_cube_type
+int x_d3d8_cube_type(void *o) { return 5; }
+//= i32 IDirect3DVolumeTexture8_GetType(ptr) = x_d3d8_volume_type
+int x_d3d8_volume_type(void *o) { return 4; }
+//= i32 IDirect3DCubeTexture8_GetLevelDesc(ptr, i32, ptr) = x_IDirect3DTexture8_GetLevelDesc
+//= i32 IDirect3DCubeTexture8_GetCubeMapSurface(ptr, i32, i32, ptr)
+int x_IDirect3DCubeTexture8_GetCubeMapSurface(struct texture *t, uint32_t face, uint32_t level, uint32_t *to) {
+    struct surface *s;
+    int r = w_IDirect3DCubeTexture9_GetCubeMapSurface(t, face, level, &s);
+    *to = 0;
+    if (!r) out(to, as_surface(s));
+    return r;
+}
+//= i32 IDirect3DCubeTexture8_LockRect(ptr, i32, i32, ptr, ptr, i32)
+int x_IDirect3DCubeTexture8_LockRect(struct texture *t, uint32_t face, uint32_t level, struct locked32 *to, const rect *part, uint32_t flags) {
+    struct locked l;
+    return narrow_lock(w_IDirect3DCubeTexture9_LockRect(t, face, level, &l, part, flags), &l, to);
+}
+//= i32 IDirect3DCubeTexture8_UnlockRect(ptr, i32, i32) = w_IDirect3DCubeTexture9_UnlockRect
+//= i32 IDirect3DCubeTexture8_AddDirtyRect(ptr, i32, ptr) = x_d3d8_face_dirty
+int x_d3d8_face_dirty(struct texture *t, uint32_t face, const rect *r) { return t->changed = true, 0; }
+// D3DVOLUME_DESC of version 8: format, kind, usage, pool, size and the three sides.
+static void describe_volume(struct texture *t, uint32_t level, uint32_t *to) {
+    int w = level_size(t->width, level), h = level_size(t->height, level), depth = level_size(t->depth, level);
+    memcpy(to, (uint32_t[]){t->format, 2, t->usage, 1, pitch_of(t->format, w) * rows_of(t->format, h) * depth, w, h, depth}, 32);
+}
+//= i32 IDirect3DVolumeTexture8_GetLevelDesc(ptr, i32, ptr)
+int x_IDirect3DVolumeTexture8_GetLevelDesc(struct texture *t, uint32_t level, uint32_t *to) {
+    if (level >= t->levels) return INVALIDCALL;
+    describe_volume(t, level, to);
+    return 0;
+}
+//= i32 IDirect3DVolumeTexture8_LockBox(ptr, i32, ptr, ptr, i32) = w_IDirect3DVolumeTexture9_LockBox
+//= i32 IDirect3DVolumeTexture8_UnlockBox(ptr, i32) = w_IDirect3DVolumeTexture9_UnlockBox
+//= i32 IDirect3DVolumeTexture8_AddDirtyBox(ptr, ptr) = x_d3d8_dirty
+//= i32 IDirect3DVolumeTexture8_GetVolumeLevel(ptr, i32, ptr)
+int x_IDirect3DVolumeTexture8_GetVolumeLevel(struct texture *t, uint32_t level, uint32_t *to) {
+    struct volume *v;
+    int r = w_IDirect3DVolumeTexture9_GetVolumeLevel(t, level, &v);
+    *to = 0;
+    if (!r) out(to, as_volume(v));
+    return r;
+}
+//= i32 IDirect3DVolume8_GetDesc(ptr, ptr)
+int x_IDirect3DVolume8_GetDesc(struct volume *v, uint32_t *to) { return describe_volume(v->texture, v->level, to), 0; }
+//= i32 IDirect3DVolume8_LockBox(ptr, ptr, ptr, i32) = w_IDirect3DVolume9_LockBox
+//= i32 IDirect3DVolume8_UnlockBox(ptr) = w_IDirect3DVolume9_UnlockBox
+
+// ---- What resources keep for the program ------------------------------------
+
+//= i32 IDirect3DSurface8_GetDevice|IDirect3DTexture8_GetDevice|IDirect3DCubeTexture8_GetDevice|IDirect3DVolumeTexture8_GetDevice|IDirect3DVertexBuffer8_GetDevice|IDirect3DIndexBuffer8_GetDevice|IDirect3DVolume8_GetDevice(ptr, ptr) = x_d3d8_device
+int x_d3d8_device(struct object *o, uint32_t *to) {
+    current_device->o.refs++;
+    out(to, current_device);
+    return 0;
+}
+//= i32 IDirect3DSurface8_SetPrivateData|IDirect3DTexture8_SetPrivateData|IDirect3DCubeTexture8_SetPrivateData|IDirect3DVolumeTexture8_SetPrivateData|IDirect3DVertexBuffer8_SetPrivateData|IDirect3DIndexBuffer8_SetPrivateData|IDirect3DVolume8_SetPrivateData(ptr, ptr, ptr, i32, i32) = x_d3d8_set_private
+int x_d3d8_set_private(struct object *o, const uint32_t *id, const void *data, uint32_t size, uint32_t flags) {
+    return set_private(o, id, data, size, flags);
+}
+//= i32 IDirect3DSurface8_GetPrivateData|IDirect3DTexture8_GetPrivateData|IDirect3DCubeTexture8_GetPrivateData|IDirect3DVolumeTexture8_GetPrivateData|IDirect3DVertexBuffer8_GetPrivateData|IDirect3DIndexBuffer8_GetPrivateData|IDirect3DVolume8_GetPrivateData(ptr, ptr, ptr, ptr) = x_d3d8_get_private
+int x_d3d8_get_private(struct object *o, const uint32_t *id, void *to, uint32_t *size) { return get_private(o, id, to, size); }
+//= i32 IDirect3DSurface8_FreePrivateData|IDirect3DTexture8_FreePrivateData|IDirect3DCubeTexture8_FreePrivateData|IDirect3DVolumeTexture8_FreePrivateData|IDirect3DVertexBuffer8_FreePrivateData|IDirect3DIndexBuffer8_FreePrivateData|IDirect3DVolume8_FreePrivateData(ptr, ptr) = x_d3d8_free_private
+int x_d3d8_free_private(struct object *o, const uint32_t *id) { return free_private(o, id); }
+//= i32 IDirect3DSurface8_GetContainer(ptr, ptr, ptr)
+int x_IDirect3DSurface8_GetContainer(struct surface *s, const void *iid, uint32_t *to) {
+    struct object *o = NULL;
+    int r = w_IDirect3DSurface9_GetContainer(s, iid, &o);
+    *to = 0;
+    if (!r && o) out(to, o);
+    return r;
+}
+//= i32 IDirect3DVolume8_GetContainer(ptr, ptr, ptr)
+int x_IDirect3DVolume8_GetContainer(struct volume *v, const void *iid, uint32_t *to) {
+    v->texture->o.refs++;
+    out(to, v->texture);
+    return 0;
+}
+
+// ---- What can be asked of the device ----------------------------------------
+
+//= i32 IDirect3D8_RegisterSoftwareDevice(ptr, ptr) = w_IDirect3D9_RegisterSoftwareDevice
+//= i32 IDirect3DDevice8_GetCreationParameters(ptr, ptr)
+int x_IDirect3DDevice8_GetCreationParameters(struct device *d, uint32_t *to) {
+    to[0] = 0, to[1] = 1, to[2] = (uint32_t)d->window, to[3] = 0x40;
+    return 0;
+}
+//= i32 IDirect3DDevice8_GetInfo(ptr, i32, ptr, i32) = x_d3d8_info
+int x_d3d8_info(struct device *d, uint32_t what, void *to, uint32_t size) { return 1; }   // there is nothing to tell
+//= i32 IDirect3DDevice8_CreateAdditionalSwapChain(ptr, ptr, ptr)
+int x_IDirect3DDevice8_CreateAdditionalSwapChain(struct device *d, uint32_t *p, uint32_t *to) {
+    struct present wide = present_of(p);
+    struct swapchain *c;
+    int r = w_IDirect3DDevice9_CreateAdditionalSwapChain(d, &wide, &c);
+    *to = 0;
+    if (r) return r;
+    p[0] = wide.width, p[1] = wide.height;
+    out(to, as_chain(c));
+    return 0;
+}
+//= i32 IDirect3DSwapChain8_Present(ptr, ptr, ptr, i64, ptr)
+int x_IDirect3DSwapChain8_Present(struct swapchain *c, const rect *from, const rect *to, handle window, const void *dirty) {
+    return w_IDirect3DSwapChain9_Present(c, from, to, window, dirty, 0);
+}
+//= i32 IDirect3DSwapChain8_GetBackBuffer(ptr, i32, i32, ptr)
+int x_IDirect3DSwapChain8_GetBackBuffer(struct swapchain *c, uint32_t n, uint32_t type, uint32_t *to) {
+    struct surface *s = NULL;
+    int r = w_IDirect3DSwapChain9_GetBackBuffer(c, n, type, &s);
+    *to = 0;
+    if (!r) out(to, as_surface(s));
+    return r;
+}
+//= i32 IDirect3DDevice8_GetRasterStatus(ptr, ptr)
+int x_IDirect3DDevice8_GetRasterStatus(struct device *d, uint32_t *to) { return w_IDirect3DDevice9_GetRasterStatus(d, 0, to); }
+//= i32 IDirect3DDevice8_GetFrontBuffer(ptr, ptr)
+int x_IDirect3DDevice8_GetFrontBuffer(struct device *d, struct surface *to) { return w_IDirect3DDevice9_GetFrontBufferData(d, 0, to); }
+//= i32 IDirect3DDevice8_GetMaterial(ptr, ptr) = w_IDirect3DDevice9_GetMaterial
+//= i32 IDirect3DDevice8_GetLight(ptr, i32, ptr) = w_IDirect3DDevice9_GetLight
+//= i32 IDirect3DDevice8_GetLightEnable(ptr, i32, ptr) = w_IDirect3DDevice9_GetLightEnable
+//= i32 IDirect3DDevice8_GetClipPlane(ptr, i32, ptr) = w_IDirect3DDevice9_GetClipPlane
+//= i32 IDirect3DDevice8_SetClipStatus(ptr, ptr) = w_IDirect3DDevice9_SetClipStatus
+//= i32 IDirect3DDevice8_GetClipStatus(ptr, ptr) = w_IDirect3DDevice9_GetClipStatus
+//= i32 IDirect3DDevice8_SetPaletteEntries(ptr, i32, ptr) = w_IDirect3DDevice9_SetPaletteEntries
+//= i32 IDirect3DDevice8_GetPaletteEntries(ptr, i32, ptr) = w_IDirect3DDevice9_GetPaletteEntries
+//= i32 IDirect3DDevice8_SetCurrentTexturePalette(ptr, i32) = w_IDirect3DDevice9_SetCurrentTexturePalette
+//= i32 IDirect3DDevice8_GetCurrentTexturePalette(ptr, ptr) = w_IDirect3DDevice9_GetCurrentTexturePalette
+//= i32 IDirect3DDevice8_DrawRectPatch(ptr, i32, ptr, ptr) = w_IDirect3DDevice9_DrawRectPatch
+//= i32 IDirect3DDevice8_DrawTriPatch(ptr, i32, ptr, ptr) = w_IDirect3DDevice9_DrawTriPatch
+//= i32 IDirect3DDevice8_DeletePatch(ptr, i32) = w_IDirect3DDevice9_DeletePatch
+//= i32 IDirect3DDevice8_ProcessVertices(ptr, i32, i32, i32, ptr, i32)
+int x_IDirect3DDevice8_ProcessVertices(struct device *d, uint32_t first, uint32_t at, uint32_t count, struct buffer *to, uint32_t flags) {
+    return w_IDirect3DDevice9_ProcessVertices(d, first, at, count, to, NULL, flags);
+}
+// A state block of version 8 is named by a number: here its address.
+//= i32 IDirect3DDevice8_BeginStateBlock(ptr) = w_IDirect3DDevice9_BeginStateBlock
+//= i32 IDirect3DDevice8_EndStateBlock(ptr, ptr)
+int x_IDirect3DDevice8_EndStateBlock(struct device *d, uint32_t *to) {
+    struct stateblock *b = NULL;
+    int r = w_IDirect3DDevice9_EndStateBlock(d, &b);
+    *to = r ? 0 : bl_guest(b);
+    return r;
+}
+//= i32 IDirect3DDevice8_CreateStateBlock(ptr, i32, ptr)
+int x_IDirect3DDevice8_CreateStateBlock(struct device *d, uint32_t type, uint32_t *to) {
+    struct stateblock *b = NULL;
+    int r = w_IDirect3DDevice9_CreateStateBlock(d, type, &b);
+    *to = r ? 0 : bl_guest(b);
+    return r;
+}
+//= i32 IDirect3DDevice8_ApplyStateBlock(ptr, i32)
+int x_IDirect3DDevice8_ApplyStateBlock(struct device *d, uint32_t block) {
+    return block ? w_IDirect3DStateBlock9_Apply(H(block)) : INVALIDCALL;
+}
+//= i32 IDirect3DDevice8_CaptureStateBlock(ptr, i32)
+int x_IDirect3DDevice8_CaptureStateBlock(struct device *d, uint32_t block) {
+    return block ? w_IDirect3DStateBlock9_Capture(H(block)) : INVALIDCALL;
+}
+//= i32 IDirect3DDevice8_DeleteStateBlock(ptr, i32)
+int x_IDirect3DDevice8_DeleteStateBlock(struct device *d, uint32_t block) {
+    if (!block) return INVALIDCALL;
+    w_d3d9_Release(H(block));
+    return 0;
+}
+//= i32 IDirect3DDevice8_GetTexture(ptr, i32, ptr)
+int x_IDirect3DDevice8_GetTexture(struct device *d, uint32_t stage, uint32_t *to) {
+    struct texture *t = NULL;
+    w_IDirect3DDevice9_GetTexture(d, stage, &t);
+    *to = 0;
+    if (t) out(to, as_any(t));
+    return 0;
+}
+//= i32 IDirect3DDevice8_GetStreamSource(ptr, i32, ptr, ptr)
+int x_IDirect3DDevice8_GetStreamSource(struct device *d, uint32_t n, uint32_t *to, uint32_t *stride) {
+    struct buffer *b = NULL;
+    uint32_t offset;
+    int r = w_IDirect3DDevice9_GetStreamSource(d, n, &b, &offset, stride);
+    if (!r) *to = bl_guest(b);
+    return r;
+}
+//= i32 IDirect3DDevice8_GetIndices(ptr, ptr, ptr)
+int x_IDirect3DDevice8_GetIndices(struct device *d, uint32_t *to, uint32_t *base) {
+    struct buffer *b = NULL;
+    w_IDirect3DDevice9_GetIndices(d, &b);
+    *to = bl_guest(b), *base = base_vertex;
+    return 0;
+}
+//= i32 IDirect3DDevice8_GetVertexShaderConstant(ptr, i32, ptr, i32)
+int x_IDirect3DDevice8_GetVertexShaderConstant(struct device *d, uint32_t start, float *to, uint32_t count) {
+    if (start >= 256 || count > 256 - start) return INVALIDCALL;
+    memcpy(to, d->s.vs_constants[start], count * 16);
+    return 0;
+}
+//= i32 IDirect3DDevice8_GetPixelShaderConstant(ptr, i32, ptr, i32)
+int x_IDirect3DDevice8_GetPixelShaderConstant(struct device *d, uint32_t start, float *to, uint32_t count) {
+    if (start >= 224 || count > 224 - start) return INVALIDCALL;
+    memcpy(to, d->s.ps_constants[start], count * 16);
+    return 0;
+}
+static int give_bytes(const void *bytes, uint32_t length, void *to, uint32_t *size) {
+    uint32_t room = *size;
+    *size = length;
+    if (!to) return 0;
+    if (room < length) return 0x887602bb;   // more data
+    memcpy(to, bytes, length);
+    return 0;
+}
+//= i32 IDirect3DDevice8_GetVertexShaderDeclaration(ptr, i32, ptr, ptr)
+int x_IDirect3DDevice8_GetVertexShaderDeclaration(struct device *d, uint32_t handle, void *to, uint32_t *size) {
+    struct vertex_shader *v = shader_of(handle);
+    return v ? give_bytes(v->tokens, v->length, to, size) : INVALIDCALL;
+}
+//= i32 IDirect3DDevice8_GetVertexShaderFunction(ptr, i32, ptr, ptr)
+int x_IDirect3DDevice8_GetVertexShaderFunction(struct device *d, uint32_t handle, void *to, uint32_t *size) {
+    struct vertex_shader *v = shader_of(handle);
+    return v && v->code ? w_IDirect3DVertexShader9_GetFunction(v->code, to, size) : INVALIDCALL;
+}
+//= i32 IDirect3DDevice8_GetPixelShader(ptr, ptr)
+int x_IDirect3DDevice8_GetPixelShader(struct device *d, uint32_t *to) {
+    *to = bl_guest(d->s.ps);
+    return 0;
+}
+//= i32 IDirect3DDevice8_GetPixelShaderFunction(ptr, i32, ptr, ptr)
+int x_IDirect3DDevice8_GetPixelShaderFunction(struct device *d, uint32_t handle, void *to, uint32_t *size) {
+    return handle ? w_IDirect3DPixelShader9_GetFunction(H(handle), to, size) : INVALIDCALL;
+}

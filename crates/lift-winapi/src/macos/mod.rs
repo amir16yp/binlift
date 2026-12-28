@@ -32,18 +32,22 @@ pub static MACOS32: System = System {
     families: families! {
         "win32-kernel", "win32/kernel.c", "kernel32 for 32-bit programs", "", "";
         "win32-kernel2", "win32/kernel2.c", "more of kernel32 for 32-bit programs", "", "";
+        "win32-misc", "win32/misc.c", "processes and questions about the system for 32-bit programs", "", "";
         "win32-crt", "win32/crt.c", "the C library for 32-bit programs", "", "";
         "win32-user", "win32/user.c", "user32, shell32 and advapi32 for 32-bit programs", "", "";
         "win32-gdi", "win32/gdi.m" shares "drawing.m", "GDI for 32-bit programs", "", "";
         "win32-dinput", "win32/dinput.m", "DirectInput 8 for 32-bit programs", "", "";
-        "win32-d3d8", "win32/d3d8.m" + "win32/d3d9.m" shares "d3d9.m", "Direct3D 8 and 9 to Metal for 32-bit programs", "-framework Metal -framework QuartzCore", "";
+        "win32-d3d8", "win32/d3d8.m" + "win32/d3d9.m" + "win32/d3dim.m" shares "d3d9.m", "Direct3D 1 to 9 to Metal for 32-bit programs", "-framework Metal -framework QuartzCore", "";
         "win32-shell", "win32/shell.m", "COM and the rest of the shell for 32-bit programs", "-framework Cocoa", "";
-        "win32-winmm", "win32/winmm.m", "winmm for 32-bit programs", "-framework AudioToolbox -framework AVFoundation", "";
+        "win32-winmm", "win32/winmm.m" + "win32/audio.m", "winmm and msacm32 for 32-bit programs", "-framework AudioToolbox -framework AVFoundation -framework CoreMIDI -framework CoreAudio -framework GameController", "";
         "win32-dsound", "win32/dsound.m", "DirectSound 8 for 32-bit programs", "-framework AudioToolbox", "";
+        "win32-ddraw", "win32/ddraw.m", "DirectDraw for 32-bit programs", "", "";
+        "win32-opengl", "win32/opengl.m" shares "opengl.m", "OpenGL and WGL for 32-bit programs", "", "";
     },
     support: families! {
         "win-resources", "resources.m", "resources", "", "";
         "win-windows", "windows.m", "windows", "-framework Cocoa -framework QuartzCore", "";
+        "win-opengl", "opengl.m", "OpenGL", "-framework OpenGL -framework Cocoa -framework IOSurface -framework CoreText", "";
         "win-drawing", "drawing.m", "GDI", "-framework Cocoa", "";
         "win-controls", "controls.m", "controls", "-framework Cocoa", "";
         "win-registry", "registry.m", "the registry", "-framework Foundation", "";
@@ -88,7 +92,7 @@ pub static MACOS: System = System {
         "win-drawing", "drawing.m", "GDI to CoreGraphics and CoreText", "-framework Cocoa", "windows";
         "win-controls", "controls.m", "standard controls, dialogs, menus and accelerators to AppKit", "-framework Cocoa", "windows";
         "win-gdiplus", "gdiplus.m", "GDI+ to CoreGraphics", "-framework Cocoa", "windows";
-        "win-opengl", "opengl.m", "OpenGL and WGL to macOS's OpenGL, on Metal", "-framework OpenGL -framework Cocoa", "opengl";
+        "win-opengl", "opengl.m", "OpenGL and WGL to macOS's OpenGL, on Metal", "-framework OpenGL -framework Cocoa -framework IOSurface -framework CoreText", "opengl";
         "win-d3d9", "d3d9.m", "Direct3D 9 to Metal", "-framework Metal -framework QuartzCore -framework Cocoa", "d3d9";
         "win-shell", "shell.m", "the shell: paths, folders, opening things and versions", "-framework Cocoa", "shell";
         "win-system", "system.m", "folders, drives, variables and mapped files", "-framework Foundation", "system";

@@ -149,24 +149,24 @@ pub fn write(l: &Lifted, dir: &Path, runtime: Option<&Path>) -> Result<Manifest>
         }
         port.adapt(&l.image, &mut modules);
         for (file, text) in port.support() {
-            fs::write(code.join(file), text)?;
+            update(code.join(file), text)?;
         }
         fs::write(dir.join("imports.txt"), port.report(&l.image).0)?;
         let libraries: Vec<&str> = port.libraries.iter().map(|x| x.stem()).collect();
         for (stem, (_, library)) in libraries.iter().zip(&l.libraries) {
             write_library(library, &dir.join("libs").join(stem))?;
         }
-        build::install_port(dir, &program_name(&m.title), &port.links(), !libraries.is_empty(), runtime)?;
+        build::install_port(dir, &program_name(&m.title), &port.links(), !l.libraries.is_empty(), runtime)?;
     }
     progress::step(format_args!("writing {} LLVM modules", modules.len()));
-    fs::write(dir.join("main.ll"), &modules[0])?;
+    update(dir.join("main.ll"), &modules[0])?;
     for (n, text) in modules[1..].iter().enumerate() {
-        fs::write(code.join(format!("{n:03}.ll")), text)?;
+        update(code.join(format!("{n:03}.ll")), text)?;
     }
     fs::write(dir.join("manifest.json"), serde_json::to_string_pretty(&m)?)?;
     let piece = |p: &Piece| DataPiece { file: p.file.clone(), addr: p.addr, len: p.size };
     if !windows {
-        fs::write(dir.join("data.c"), lift_llvm::data(&m.pieces.iter().map(piece).collect::<Vec<_>>()))?;
+        update(dir.join("data.c"), lift_llvm::data(&m.pieces.iter().map(piece).collect::<Vec<_>>()))?;
     }
     if let Some(name) = &m.runtime {
         if let Some(rom) = l.image.segment(lift_n64::ROM).filter(|_| l.image.platform == lift_core::PlatformId::N64) {
@@ -222,7 +222,7 @@ fn write_library(l: &Lifted, dir: &Path) -> Result<()> {
     }
     fs::write(dir.join("data.c"), lift_llvm::data(&data))?;
     let modules = l.llvm();
-    fs::write(dir.join("main.ll"), &modules[0])?;
+    update(dir.join("main.ll"), &modules[0])?;
     for (n, text) in modules[1..].iter().enumerate() {
         fs::write(dir.join("code").join(format!("{n:03}.ll")), rebuild::with_memory(text))?;
     }
@@ -237,4 +237,14 @@ pub fn program_name(title: &str) -> String {
     } else {
         name
     }
+}
+
+/// Write a file that is to be compiled, and leave it alone if it already holds
+/// that: the build script only compiles again what is newer than its object.
+fn update(path: impl AsRef<std::path::Path>, text: impl AsRef<[u8]>) -> std::io::Result<()> {
+    let (path, text) = (path.as_ref(), text.as_ref());
+    if fs::read(path).is_ok_and(|old| old == text) {
+        return Ok(());
+    }
+    fs::write(path, text)
 }

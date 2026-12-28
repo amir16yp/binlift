@@ -306,6 +306,17 @@ extern void *w_window_surface(handle);
 //= i32 IDirect3DQuery9_GetDataSize(ptr)
 //= i32 IDirect3DQuery9_Issue(ptr, i32)
 //= i32 IDirect3DQuery9_GetData(ptr, ptr, i32, i32)
+//= i32 IDirect3DVolume9_QueryInterface(ptr, ptr, ptr) = w_d3d9_QueryInterface
+//= i32 IDirect3DVolume9_AddRef(ptr) = w_d3d9_AddRef
+//= i32 IDirect3DVolume9_Release(ptr) = w_d3d9_Release
+//= i32 IDirect3DVolume9_GetDevice(ptr, ptr)
+//= i32 IDirect3DVolume9_SetPrivateData(ptr, ptr, ptr, i32, i32)
+//= i32 IDirect3DVolume9_GetPrivateData(ptr, ptr, ptr, ptr)
+//= i32 IDirect3DVolume9_FreePrivateData(ptr, ptr)
+//= i32 IDirect3DVolume9_GetContainer(ptr, ptr, ptr)
+//= i32 IDirect3DVolume9_GetDesc(ptr, ptr)
+//= i32 IDirect3DVolume9_LockBox(ptr, ptr, ptr, i32)
+//= i32 IDirect3DVolume9_UnlockBox(ptr)
 //= i32 IDirect3DSwapChain9_QueryInterface(ptr, ptr, ptr) = w_d3d9_QueryInterface
 //= i32 IDirect3DSwapChain9_AddRef(ptr) = w_d3d9_AddRef
 //= i32 IDirect3DSwapChain9_Release(ptr) = w_d3d9_Release
@@ -317,7 +328,7 @@ extern void *w_window_surface(handle);
 //= i32 IDirect3DSwapChain9_GetDevice(ptr, ptr)
 //= i32 IDirect3DSwapChain9_GetPresentParameters(ptr, ptr)
 
-enum { FACTORY = 1, DEVICE, BUFFER, TEXTURE, SURFACE, DECLARATION, VSHADER, PSHADER, STATEBLOCK, QUERY, SWAPCHAIN };
+enum { FACTORY = 1, DEVICE, BUFFER, TEXTURE, SURFACE, DECLARATION, VSHADER, PSHADER, STATEBLOCK, QUERY, SWAPCHAIN, VOLUME_LEVEL };
 
 // What every object begins with. The first member is the table.
 struct object { void **table; int refs, type; };
@@ -400,6 +411,7 @@ struct state {
     bool lit[32];
     uint32_t fvf;
     float clip[6][4];
+    uint32_t clip_status[2];
     float vs_constants[256][4], ps_constants[224][4];
     int vs_integers[16][4], ps_integers[16][4], vs_booleans[16], ps_booleans[16];
     // Objects come last: they are counted, not copied.
@@ -446,10 +458,15 @@ struct device {
     // fractions of them are multiplied to get those back.
     float scale[17];
     NSMutableDictionary *pipelines, *depths, *samplers, *fixed;
+    // The palettes that were set, by their numbers, and which counts.
+    NSMutableDictionary *palettes;
+    uint32_t palette;
     struct swapchain *chain;
     struct device *next;
 };
-struct swapchain { struct object o; struct device *device; };
+// The device's own, or one that was added for another window, with a picture of
+// its own to draw to.
+struct swapchain { struct object o; struct device *device; struct surface *back; struct present present; };
 struct query { struct object o; uint32_t type; };
 
 // The device that objects were last made by, which is what they are asked for.
@@ -1398,6 +1415,8 @@ static void hold(struct object **slot, struct object *o) {
 #define HOLD(slot, o) hold((struct object **)&(slot), (struct object *)(o))
 static struct object **objects_of(struct state *s) { return (struct object **)((uint8_t *)s + OBJECTS_AT); }
 
+struct volume { struct object o; struct texture *texture; uint32_t level; };
+static void release_texture_of(struct object *o);
 int w_d3d9_Release(struct object *o) {
     if (!o) return 0;
     int left = --o->refs;
@@ -1435,6 +1454,15 @@ int w_d3d9_Release(struct object *o) {
         free(s->code);
         break;
     }
+    case SWAPCHAIN: {
+        struct swapchain *c = (struct swapchain *)o;
+        if (c->back) w_d3d9_Release(&c->back->o);
+        break;
+    }
+    case VOLUME_LEVEL:
+        // The texture was kept for as long as its level was.
+        release_texture_of(o);
+        break;
     case STATEBLOCK: {
         struct stateblock *b = (struct stateblock *)o;
         for (size_t i = 0; i < OBJECTS; i++) w_d3d9_Release(objects_of(&b->values)[i]);
@@ -1448,6 +1476,7 @@ int w_d3d9_Release(struct object *o) {
         [d->depths release];
         [d->samplers release];
         [d->fixed release];
+        [d->palettes release];
         [d->queue release];
         [d->gpu release];
         if (current_device == d) current_device = NULL;
@@ -2519,9 +2548,34 @@ int w_IDirect3DDevice9_ShowCursor(struct device *d, int show) { return 1; }
 void w_IDirect3DDevice9_SetCursorPosition(struct device *d, int x, int y, uint32_t flags) {}
 // A cursor of its own is not shown: the program's window keeps the system's.
 int w_IDirect3DDevice9_SetCursorProperties(struct device *d, uint32_t x, uint32_t y, struct surface *s) { return 0; }
-void w_IDirect3DDevice9_SetGammaRamp(struct device *d, uint32_t chain, uint32_t flags, const void *ramp) {}
+// The ramp is of the whole screen: D3DGAMMARAMP, 256 values each of red, green
+// and blue. It is taken away while another program is in front, and macOS takes
+// it away when this one ends.
+static uint16_t gamma_ramp[768];
+static bool gamma_set;
+static void apply_gamma(void) {
+    if (!gamma_set || getenv("BINLIFT_HIDDEN")) return;
+    CGGammaValue table[3][256];
+    for (int c = 0; c < 3; c++)
+        for (int i = 0; i < 256; i++) table[c][i] = gamma_ramp[c * 256 + i] / 65535.0f;
+    CGSetDisplayTransferByTable(CGMainDisplayID(), 256, table[0], table[1], table[2]);
+}
+void w_IDirect3DDevice9_SetGammaRamp(struct device *d, uint32_t chain, uint32_t flags, const void *ramp) {
+    static bool watching;
+    if (!watching) {
+        watching = true;
+        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        [center addObserverForName:@"NSApplicationDidResignActiveNotification" object:nil queue:nil
+                        usingBlock:^(NSNotification *n) { if (gamma_set) CGDisplayRestoreColorSyncSettings(); }];
+        [center addObserverForName:@"NSApplicationDidBecomeActiveNotification" object:nil queue:nil
+                        usingBlock:^(NSNotification *n) { apply_gamma(); }];
+    }
+    memcpy(gamma_ramp, ramp, sizeof gamma_ramp);
+    gamma_set = true;
+    apply_gamma();
+}
 int w_IDirect3DDevice9_GetGammaRamp(struct device *d, uint32_t chain, uint16_t *ramp) {
-    for (int i = 0; i < 768; i++) ramp[i] = (i & 255) * 257;
+    for (int i = 0; i < 768; i++) ramp[i] = gamma_set ? gamma_ramp[i] : (i & 255) * 257;
     return 0;
 }
 int w_IDirect3DDevice9_SetDialogBoxMode(struct device *d, int on) { return 0; }
@@ -2530,8 +2584,29 @@ int w_IDirect3DDevice9_GetSoftwareVertexProcessing(struct device *d) { return 0;
 int w_IDirect3DDevice9_SetNPatchMode(struct device *d, float segments) { return 0; }
 int w_IDirect3DDevice9_GetNPatchMode(struct device *d) { return 0; }
 // Textures with palettes are not offered, so a palette changes nothing.
-int w_IDirect3DDevice9_SetPaletteEntries(struct device *d, uint32_t n, const void *entries) { return 0; }
-int w_IDirect3DDevice9_SetCurrentTexturePalette(struct device *d, uint32_t n) { return 0; }
+int w_IDirect3DDevice9_SetPaletteEntries(struct device *d, uint32_t n, const void *entries) {
+    if (!d->palettes) d->palettes = [NSMutableDictionary new];
+    @autoreleasepool { d->palettes[@(n)] = [NSData dataWithBytes:entries length:1024]; }
+    return 0;
+}
+int w_IDirect3DDevice9_GetPaletteEntries(struct device *d, uint32_t n, void *entries) {
+    @autoreleasepool {
+        NSData *data = d->palettes[@(n)];
+        if (!data) return INVALIDCALL;
+        memcpy(entries, data.bytes, 1024);
+    }
+    return 0;
+}
+int w_IDirect3DDevice9_SetCurrentTexturePalette(struct device *d, uint32_t n) { return d->palette = n, 0; }
+int w_IDirect3DDevice9_GetCurrentTexturePalette(struct device *d, uint32_t *to) { return *to = d->palette, 0; }
+int w_IDirect3DDevice9_SetClipStatus(struct device *d, const uint32_t *status) {
+    memcpy(d->s.clip_status, status, 8);
+    return 0;
+}
+int w_IDirect3DDevice9_GetClipStatus(struct device *d, uint32_t *status) {
+    memcpy(status, d->s.clip_status, 8);
+    return 0;
+}
 int w_IDirect3DDevice9_ValidateDevice(struct device *d, uint32_t *passes) {
     *passes = 1;
     return 0;
@@ -2543,25 +2618,55 @@ int w_IDirect3DDevice9_GetRasterStatus(struct device *d, uint32_t chain, uint32_
 
 // The one swap chain that there is.
 int w_IDirect3DDevice9_GetNumberOfSwapChains(struct device *d) { return 1; }
-int w_IDirect3DDevice9_GetSwapChain(struct device *d, uint32_t n, struct swapchain **to) {
+static void **chain_table(void) {
     static void **table;
     static const char *const names[] = {"QueryInterface", "AddRef", "Release", "Present", "GetFrontBufferData", "GetBackBuffer",
         "GetRasterStatus", "GetDisplayMode", "GetDevice", "GetPresentParameters"};
-    if (n) return INVALIDCALL;
     if (!table) table = table_of("IDirect3DSwapChain9", names, 10);
+    return table;
+}
+int w_IDirect3DDevice9_CreateAdditionalSwapChain(struct device *d, struct present *p, struct swapchain **to) {
+    int width = p->width, height = p->height;
+    if (!width || !height) {
+        rect area = {0};
+        w_GetClientRect(p->window ?: d->window, &area);
+        width = area.right ?: 1, height = area.bottom ?: 1;
+        p->width = width, p->height = height;
+    }
+    struct surface *back;
+    int r = w_IDirect3DDevice9_CreateRenderTarget(d, width, height, d->back->format, 0, 0, 0, &back, NULL);
+    if (r) return r;
+    struct swapchain *c = object_new(sizeof *c, SWAPCHAIN, chain_table());
+    c->device = d, c->back = back, c->present = *p;
+    give(to, c);
+    c->o.refs--;
+    return 0;
+}
+int w_IDirect3DDevice9_GetSwapChain(struct device *d, uint32_t n, struct swapchain **to) {
+    if (n) return INVALIDCALL;
     if (!d->chain) {
-        d->chain = object_new(sizeof *d->chain, SWAPCHAIN, table);
+        d->chain = object_new(sizeof *d->chain, SWAPCHAIN, chain_table());
         d->chain->device = d;
     }
     give(to, d->chain);
     return 0;
 }
 int w_IDirect3DSwapChain9_Present(struct swapchain *c, const rect *from, const rect *to, handle window, const void *dirty, uint32_t flags) {
-    return w_IDirect3DDevice9_Present(c->device, from, to, window, dirty);
+    struct device *d = c->device;
+    if (!c->back) return w_IDirect3DDevice9_Present(d, from, to, window, dirty);
+    // The chain's picture stands in for the device's while it is shown.
+    submit(d, false);
+    struct surface *back = d->back;
+    struct present present = d->present;
+    d->back = c->back, d->present = c->present;
+    int r = w_IDirect3DDevice9_Present(d, from, to, window ?: c->present.window, dirty);
+    submit(d, false);
+    d->back = back, d->present = present;
+    return r;
 }
-int w_IDirect3DSwapChain9_GetFrontBufferData(struct swapchain *c, struct surface *to) { return read_back(c->device, c->device->back, to); }
+int w_IDirect3DSwapChain9_GetFrontBufferData(struct swapchain *c, struct surface *to) { return read_back(c->device, c->back ?: c->device->back, to); }
 int w_IDirect3DSwapChain9_GetBackBuffer(struct swapchain *c, uint32_t n, uint32_t type, struct surface **to) {
-    give(to, c->device->back);
+    give(to, c->back ?: c->device->back);
     return 0;
 }
 int w_IDirect3DSwapChain9_GetRasterStatus(struct swapchain *c, uint32_t *to) { return w_IDirect3DDevice9_GetRasterStatus(c->device, 0, to); }
@@ -2570,7 +2675,7 @@ int w_IDirect3DSwapChain9_GetDisplayMode(struct swapchain *c, uint32_t *to) {
     return 0;
 }
 int w_IDirect3DSwapChain9_GetPresentParameters(struct swapchain *c, struct present *to) {
-    *to = c->device->present;
+    *to = c->back ? c->present : c->device->present;
     return 0;
 }
 
@@ -3321,22 +3426,139 @@ int w_IDirect3DDevice9_DrawIndexedPrimitiveUP(struct device *d, uint32_t type, u
     return result;
 }
 
+// ---- What is seldom asked for -----------------------------------------------
+
+// There is no other renderer to register, and no surfaces of patches, which the
+// capabilities do not offer.
+int w_IDirect3D9_RegisterSoftwareDevice(struct object *f, void *initialize) { return NOTAVAILABLE; }
+int w_IDirect3DDevice9_DrawRectPatch(struct device *d, uint32_t n, const float *segments, const void *info) { return INVALIDCALL; }
+int w_IDirect3DDevice9_DrawTriPatch(struct device *d, uint32_t n, const float *segments, const void *info) { return INVALIDCALL; }
+int w_IDirect3DDevice9_DeletePatch(struct device *d, uint32_t n) { return INVALIDCALL; }
+
+// Vertices of the fixed stages, transformed here into a buffer of vertices that
+// are drawn as they are. Lit colors and vertex shaders are not worked out.
+int w_IDirect3DDevice9_ProcessVertices(struct device *d, uint32_t first, uint32_t at, uint32_t count, struct buffer *to,
+                                       struct declaration *as, uint32_t flags) {
+    struct buffer *from = d->s.buffers[0];
+    uint32_t fvf = d->s.fvf, out = to ? to->fvf : 0, stride = d->streams[0].stride;
+    if (!from || !to || d->s.vs || (out & 0x400e) != 4 || (fvf & 0x400e) != 2 || !stride) return INVALIDCALL;
+    struct layout in = {0}, made = {0};
+    layout_of_fvf(fvf, &in), layout_of_fvf(out, &made);
+    uint32_t size = 16 + (out & 0x10 ? 12 : 0) + (out & 0x20 ? 4 : 0) + (out & 0x40 ? 4 : 0) + (out & 0x80 ? 4 : 0);
+    for (uint32_t i = 0; i < (out >> 8 & 15); i++) size += (const int[]){8, 12, 16, 4}[out >> (16 + 2 * i) & 3];
+    if ((uint64_t)d->streams[0].offset + (uint64_t)(first + count) * stride > from->length || (uint64_t)(at + count) * size > to->length)
+        return INVALIDCALL;
+    matrix wv = times(&d->s.world, &d->s.view), wvp = times(&wv, &d->s.projection);
+    const uint8_t *source = from->bytes + d->streams[0].offset + (size_t)first * stride;
+    uint8_t *target = to->bytes + (size_t)at * size;
+    for (uint32_t n = 0; n < count; n++, source += stride, target += size) {
+        const float *p = (const float *)source, *m = wvp.m;
+        float v[4];
+        for (int i = 0; i < 4; i++) v[i] = p[0] * m[i] + p[1] * m[4 + i] + p[2] * m[8 + i] + m[12 + i];
+        float r = v[3] != 0 ? 1 / v[3] : 1;
+        float position[4] = {d->s.viewport.x + (v[0] * r + 1) * d->s.viewport.width / 2,
+                             d->s.viewport.y + (1 - v[1] * r) * d->s.viewport.height / 2,
+                             d->s.viewport.near + v[2] * r * (d->s.viewport.far - d->s.viewport.near), r};
+        memcpy(target, position, 16);
+        if (flags & 1) continue;   // the rest is not to be copied
+        // The two colors and the texture coordinates, where both have them.
+        for (int k = 2; k < 12; k++) {
+            if (!made.at[k].format) continue;
+            int length = k < 4 ? 4 : (const int[]){8, 12, 16, 4}[out >> (16 + 2 * (k - 4)) & 3];
+            if (in.at[k].format) memcpy(target + made.at[k].offset, source + in.at[k].offset, length);
+            else if (k == 2) memset(target + made.at[k].offset, 255, 4);
+            else memset(target + made.at[k].offset, 0, length);
+        }
+    }
+    to->changed = true;
+    return 0;
+}
+
+// A level of a volume texture by itself.
+static void release_texture_of(struct object *o) { w_d3d9_Release(&((struct volume *)o)->texture->o); }
+int w_IDirect3DVolumeTexture9_GetVolumeLevel(struct texture *t, uint32_t level, struct volume **to) {
+    static void **table;
+    static const char *const names[] = {"QueryInterface", "AddRef", "Release", "GetDevice", "SetPrivateData", "GetPrivateData",
+        "FreePrivateData", "GetContainer", "GetDesc", "LockBox", "UnlockBox"};
+    if (level >= t->levels) return INVALIDCALL;
+    if (!table) table = table_of("IDirect3DVolume9", names, 11);
+    struct volume *v = object_new(sizeof *v, VOLUME_LEVEL, table);
+    v->texture = t, v->level = level, t->o.refs++;
+    give(to, v);
+    v->o.refs--;
+    return 0;
+}
+int w_IDirect3DVolume9_GetContainer(struct volume *v, const void *iid, struct object **to) {
+    give(to, v->texture);
+    return 0;
+}
+int w_IDirect3DVolume9_GetDesc(struct volume *v, uint32_t *to) { return w_IDirect3DVolumeTexture9_GetLevelDesc(v->texture, v->level, to); }
+int w_IDirect3DVolume9_LockBox(struct volume *v, struct locked_box *to, const uint32_t *part, uint32_t flags) {
+    return w_IDirect3DVolumeTexture9_LockBox(v->texture, v->level, to, part, flags);
+}
+int w_IDirect3DVolume9_UnlockBox(struct volume *v) { return w_IDirect3DVolumeTexture9_UnlockBox(v->texture, v->level); }
+ANY_RESOURCE(IDirect3DVolume9)
+
+#ifdef BL32
+// A surface as GDI draws to it: a bitmap with its pixels, which go back when
+// the device context is given up. One of a surface at a time.
+extern uint64_t w_CreateCompatibleDC(uint64_t), w_CreateDIBSection(uint64_t, const void *, uint32_t, void **, uint64_t, uint32_t);
+extern uint64_t w_SelectObject(uint64_t, uint64_t);
+extern int w_DeleteDC(uint64_t), w_DeleteObject(uint64_t);
+static struct held { struct surface *surface; uint64_t dc, bitmap, was; uint8_t *pixels; } held_dcs[16];
+int w_IDirect3DSurface9_GetDC(struct surface *s, uint32_t *to) {
+    int bits = s->format == 21 || s->format == 22 ? 32 : s->format == 20 ? 24 : s->format == 23 || s->format == 25 || s->format == 24 ? 16 : 0;
+    struct held *h = NULL;
+    for (int i = 0; i < 16; i++) {
+        if (held_dcs[i].surface == s) return INVALIDCALL;
+        if (!h && !held_dcs[i].surface) h = &held_dcs[i];
+    }
+    uint8_t *bytes = s->texture ? s->texture->bytes[slot_of(s->face, s->level)] : s->bytes;
+    if (!bits || !h || !bytes) return INVALIDCALL;
+    struct { uint32_t size; int32_t width, height; uint16_t planes, bits; uint32_t compression, more[5], masks[3]; }
+        info = {40, s->width, -s->height, 1, bits};
+    if (bits == 16) {
+        info.compression = 3;
+        info.masks[0] = s->format == 23 ? 0xf800 : 0x7c00, info.masks[1] = s->format == 23 ? 0x07e0 : 0x03e0, info.masks[2] = 0x1f;
+    }
+    void *pixels = NULL;
+    uint64_t dc = w_CreateCompatibleDC(0), bitmap = w_CreateDIBSection(dc, &info, 0, &pixels, 0, 0);
+    if (!bitmap || !pixels) {
+        w_DeleteDC(dc);
+        return INVALIDCALL;
+    }
+    int pitch = pitch_of(s->format, s->width), row = (s->width * bits + 31) / 32 * 4;
+    for (int y = 0; y < s->height; y++) memcpy((uint8_t *)pixels + y * row, bytes + y * pitch, s->width * bits / 8);
+    *h = (struct held){s, dc, bitmap, w_SelectObject(dc, bitmap), pixels};
+    *to = (uint32_t)dc;
+    return 0;
+}
+int w_IDirect3DSurface9_ReleaseDC(struct surface *s, uint32_t dc) {
+    for (int i = 0; i < 16; i++) {
+        struct held *h = &held_dcs[i];
+        if (h->surface != s || (uint32_t)h->dc != dc) continue;
+        int bits = s->format == 21 || s->format == 22 ? 32 : s->format == 20 ? 24 : 16;
+        int pitch = pitch_of(s->format, s->width), row = (s->width * bits + 31) / 32 * 4;
+        uint8_t *bytes = s->texture ? s->texture->bytes[slot_of(s->face, s->level)] : s->bytes;
+        for (int y = 0; y < s->height; y++) memcpy(bytes + y * pitch, h->pixels + y * row, s->width * bits / 8);
+        if (s->texture) s->texture->changed = true;
+        w_SelectObject(h->dc, h->was);
+        w_DeleteObject(h->bitmap);
+        w_DeleteDC(h->dc);
+        h->surface = NULL;
+        return 0;
+    }
+    return INVALIDCALL;
+}
+#endif
+
 // ---- Not written ------------------------------------------------------------
 
 #define MISSING(name) int w_##name(void *o, ...) { return missing(#name); }
-MISSING(IDirect3D9_RegisterSoftwareDevice)
-MISSING(IDirect3DDevice9_CreateAdditionalSwapChain)
-MISSING(IDirect3DDevice9_GetPaletteEntries)
-MISSING(IDirect3DDevice9_GetCurrentTexturePalette)
-MISSING(IDirect3DDevice9_SetClipStatus)
-MISSING(IDirect3DDevice9_GetClipStatus)
-MISSING(IDirect3DDevice9_ProcessVertices)
-MISSING(IDirect3DDevice9_DrawRectPatch)
-MISSING(IDirect3DDevice9_DrawTriPatch)
-MISSING(IDirect3DDevice9_DeletePatch)
+#ifndef BL32
 MISSING(IDirect3DSurface9_GetDC)
 MISSING(IDirect3DSurface9_ReleaseDC)
-MISSING(IDirect3DVolumeTexture9_GetVolumeLevel)
+#endif
 
 static void **device_table(void) {
     static void **table;

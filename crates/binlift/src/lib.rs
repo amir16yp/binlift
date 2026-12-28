@@ -50,6 +50,9 @@ pub struct Lifted {
     /// The DLLs that come with such a program, each lifted by itself, by file
     /// name. Those that others need come first.
     pub libraries: Vec<(String, Lifted)>,
+    /// The DLLs of a 32-bit program, which are lifted along with it, each at
+    /// its own place in the one image: what each is like by itself.
+    pub modules: Vec<(String, Image)>,
     /// This is one of those.
     pub library: bool,
     /// Leave guest memory accesses of a program ported to another system to the
@@ -76,7 +79,7 @@ pub fn select_transforms(spec: &str) -> Result<Vec<&'static dyn Transform>> {
 }
 
 pub fn lift(bytes: &[u8], options: &Options, transforms: &[&'static dyn Transform]) -> Result<Lifted> {
-    lift_with(bytes, options, transforms, None)
+    lift_with(bytes, options, transforms, None, &[])
 }
 
 /// [lift], naming the PDB of a Windows program whose own record of it is
@@ -86,6 +89,7 @@ pub fn lift_with(
     options: &Options,
     transforms: &[&'static dyn Transform],
     pdb: Option<&std::path::Path>,
+    together: &[(String, Vec<u8>)],
 ) -> Result<Lifted> {
     progress::step("loading the program");
     let mut image = registry::load(bytes)?;
@@ -94,6 +98,21 @@ pub fn lift_with(
     };
     let platform = registry::platform(image.platform);
     let mut options = options.clone();
+    let mut modules = Vec::new();
+    for (name, bytes) in together {
+        let module = registry::load(bytes).with_context(|| format!("cannot load {name}"))?;
+        anyhow::ensure!(module.isa == image.isa, "{name} is for another processor than the program");
+        options.entries.extend(module.functions.iter().map(|f| f.at));
+        if module.is_executable(module.entry.addr) {
+            options.entries.push(module.entry);
+        }
+        image.segments.extend(module.segments.iter().cloned());
+        image.volatile.extend(module.volatile.iter().cloned());
+        image.functions.extend(module.functions.iter().cloned());
+        modules.push((name.clone(), module));
+    }
+    image.segments.sort_by_key(|s| s.addr);
+    image.volatile.sort_by_key(|r| r.start);
     options.watch = Some(progress::detail);
     let mut ram = observe::Ram::default();
     let loaded = observe::add_code(&mut image, arch, platform, &options, &mut ram)?;
@@ -131,7 +150,7 @@ pub fn lift_with(
     let cx = Context { arch, image: &image, facts: &facts };
     let applied = transforms.iter().map(|t| (t.name(), t.run(&mut program, &cx))).collect();
     let reports = transforms.iter().filter_map(|t| Some((t.name(), t.report(&program, &cx)?))).collect();
-    Ok(Lifted { image, arch, platform, program, overlays, companion, applied, reports, data, assets, notes: Default::default(), port: None, libraries: vec![], library: false, fast_memory: false, keep_flags: false })
+    Ok(Lifted { image, arch, platform, program, overlays, companion, applied, reports, data, assets, notes: Default::default(), port: None, libraries: vec![], modules, library: false, fast_memory: false, keep_flags: false })
 }
 
 /// Where a packed Windows program goes once it has unpacked itself: its first
@@ -203,6 +222,56 @@ pub fn rebase(bytes: Vec<u8>, system: &System) -> Result<Vec<u8>> {
         return Ok(bytes);
     }
     Ok(pe.rebased(&bytes, system.base).unwrap_or(bytes))
+}
+
+/// The DLLs and plugins that a 32-bit program at `file` brings with it, to be
+/// lifted into one image with it. Each stays at the address it was linked for
+/// if that is free, and is moved otherwise.
+pub fn together(file: &Path, bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
+    use lift_formats::pe::{Pe, MACHINE_I386};
+    let folder = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let list = |folder: &Path| -> Result<Vec<PathBuf>> {
+        let entries = std::fs::read_dir(folder).with_context(|| format!("cannot read {}", folder.display()))?;
+        let mut all: Vec<PathBuf> = entries.map(|e| Ok(e?.path())).collect::<Result<_>>()?;
+        all.sort();
+        Ok(all)
+    };
+    let kind = |p: &Path| p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let here = list(folder)?;
+    let mut found: Vec<PathBuf> = here.iter().filter(|p| p.is_file() && kind(p) == "dll").cloned().collect();
+    // Plugins are in folders of their own, under names of their own.
+    for sub in here.iter().filter(|p| p.is_dir()) {
+        found.extend(list(sub)?.into_iter().filter(|p| matches!(kind(p).as_str(), "asi" | "m3d" | "flt")));
+    }
+    let program = Pe::parse(bytes).context("not a PE file")?;
+    let span = |pe: &Pe| pe.image_base..pe.image_base + (pe.size_of_image as u64).next_multiple_of(0x1_0000);
+    let mut taken = vec![span(&program)];
+    let mut out = Vec::new();
+    for path in found {
+        let name = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        if lift_winapi::is_system(&name) {
+            continue;
+        }
+        let mut bytes = std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
+        let Some(pe) = Pe::parse(&bytes).filter(|pe| pe.machine == MACHINE_I386) else { continue };
+        let free = |r: &std::ops::Range<u64>, taken: &[std::ops::Range<u64>]| {
+            r.end <= 0x7000_0000 && taken.iter().all(|t| r.end <= t.start || t.end <= r.start)
+        };
+        let mut at = span(&pe);
+        if !free(&at, &taken) {
+            let length = at.end - at.start;
+            let base = (0x1000_0000..0x7000_0000)
+                .step_by(0x10_0000)
+                .find(|&b| free(&(b..b + length), &taken))
+                .with_context(|| format!("there is no room for {name}"))?;
+            bytes = pe.rebased(&bytes, base).with_context(|| format!("{name} has no relocation table to move it by"))?;
+            at = base..base + length;
+        }
+        taken.push(at);
+        progress::step(format_args!("lifting {name} with the program, at {:#x}", taken[taken.len() - 1].start));
+        out.push((name, bytes));
+    }
+    Ok(out)
 }
 
 /// Images of libraries follow that of the program, this far apart.
@@ -303,7 +372,9 @@ impl Lifted {
     /// product name of the system for programs that check it.
     pub fn port(&mut self, system: &'static System, families: Vec<&'static Family>, identity: Option<&str>) {
         let identity = lift_winapi::identity::product(identity).to_string();
-        let libraries = self.libraries.iter().map(|(name, l)| Library::new(name, &l.image)).collect();
+        let separate = self.libraries.iter().map(|(name, l)| Library::new(name, &l.image));
+        let merged = self.modules.iter().map(|(name, image)| Library::new(name, image));
+        let libraries = separate.chain(merged).collect();
         let port = Port::new(system, families, std::env::consts::ARCH, identity, &self.image, libraries);
         let cx = Context { arch: self.arch, image: &self.image, facts: &Default::default() };
         for f in &port.families {

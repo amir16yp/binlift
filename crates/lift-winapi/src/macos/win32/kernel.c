@@ -1,5 +1,7 @@
 // kernel32 for 32-bit programs. The structures here have the layout that such a
 // program gives them, with every pointer and handle four bytes.
+#include <signal.h>
+#include <sys/wait.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -38,10 +40,12 @@ extern const uint64_t bl_image[3] __asm("_bl.image");
 
 // ---- Handles ----------------------------------------------------------------
 
-enum { FILE_ = 1, EVENT, THREAD, FIND, HEAP, MAPPING };
+enum { FILE_ = 1, EVENT, THREAD, FIND, HEAP, MAPPING, MUTEX, SEMAPHORE, PROCESS };
 struct object {
     int kind;
     bool signalled, manual, finished;
+    struct bl_control control;
+    struct posted *posted;
     int descriptor;
     uint32_t id, code, start, parameter;
     DIR *directory;
@@ -50,6 +54,9 @@ struct object {
     size_t size;
     uint8_t *memory;
     int users;
+    // Who holds a mutex, and how often; how much of a semaphore is left.
+    uint32_t owner;
+    int count, most;
 };
 #define HANDLES 4096
 #define FIRST 0x10000000
@@ -351,7 +358,10 @@ void x_ExitProcess(int code) {
 }
 //= i32 TerminateProcess(i64, i32)
 int x_TerminateProcess(int64_t process, int code) {
-    if (process != -1) return 0;
+    if (process != -1) {
+        struct object *o = object(process, PROCESS);
+        return o && !kill(o->id, SIGKILL);
+    }
     fflush(NULL);
     _exit(code);
 }
@@ -394,7 +404,7 @@ int x_IsProcessorFeaturePresent(int feature) { return feature == 3 || feature ==
 static char *module_name(void) { return bl_argv[0]; }
 int64_t x_GetModuleHandleA(const char *name);
 // The system's own libraries that there is something for.
-static const char *const libraries[] = {"kernel32", "user32", "gdi32", "advapi32", "shell32", "d3d8", "dinput8", "dsound"};
+static const char *const libraries[] = {"kernel32", "user32", "gdi32", "advapi32", "shell32", "d3d8", "dinput8", "dsound", "ddraw", "opengl32", "glu32"};
 #define LIBRARY 0x70000000
 static int64_t library(const char *name) {
     const char *file = strrchr(name, '\\');
@@ -408,23 +418,40 @@ static int64_t library(const char *name) {
 int64_t x_GetModuleHandleA(const char *name) {
     if (!name) return bl_guest((void *)bl_image[0]);
     int64_t h = library(name);
+    if (!h) h = bl_module_find(name);
     if (!h) bl_error(126);
     return h;
 }
 //= i64 LoadLibraryA(ptr)
-int64_t x_LoadLibraryA(const char *name) { return x_GetModuleHandleA(name); }
+int64_t x_LoadLibraryA(const char *name) {
+    if (name && !library(name)) {
+        int64_t h = bl_module_open(name);
+        if (h) return h;
+    }
+    return x_GetModuleHandleA(name);
+}
 //= i32 FreeLibrary(i64)
-int x_FreeLibrary(int64_t module) { return 1; }
+int x_FreeLibrary(int64_t module) {
+    bl_module_close(module);
+    return 1;
+}
 //= i32 GetProcAddress(i64, ptr)
 int x_GetProcAddress(int64_t module, const char *name) {
-    guest f = (uintptr_t)name < 0x10000 ? 0 : bl_named(name);
+    guest f = bl_module_export(module, name);
+    if (!f && (uintptr_t)name >= 0x10000) f = bl_named(name);
     if (!f) bl_error(127);
     return f;
 }
 //= i32 GetModuleFileNameA(i64, ptr, i32)
 int x_GetModuleFileNameA(int64_t module, char *to, int room) {
     if (room < 1) return 0;
-    snprintf(to, room, "%s", module_name());
+    const char *own = module > 0 ? bl_module_name(module) : NULL;
+    if (own && (uint32_t)module != (uint32_t)bl_image[0]) {
+        const char *program = module_name(), *file = strrchr(program, '\\');
+        snprintf(to, room, "%.*s%s", (int)(file ? file + 1 - program : 0), program, own);
+    } else {
+        snprintf(to, room, "%s", module_name());
+    }
     return strlen(to);
 }
 //= ptr GetCommandLineA()
@@ -470,8 +497,61 @@ int x_FreeEnvironmentStringsA(void *p) {
     return 1;
 }
 int x_FreeEnvironmentStringsW(void *p) { return x_FreeEnvironmentStringsA(p); }
+static const char *variable(const char *name) {
+    size_t length = strlen(name);
+    for (const char *e = environment; *e; e += strlen(e) + 1)
+        if (!strncasecmp(e, name, length) && e[length] == '=') return e + length + 1;
+    bl_error(203);
+    return NULL;
+}
+//= i32 GetEnvironmentVariableA(ptr, ptr, i32)
+int x_GetEnvironmentVariableA(const char *name, char *to, uint32_t room) {
+    const char *value = variable(name);
+    if (!value) return 0;
+    size_t n = strlen(value);
+    if (n >= room) return n + 1;
+    memcpy(to, value, n + 1);
+    return n;
+}
+//= i32 GetEnvironmentVariableW(ptr, ptr, i32)
+int x_GetEnvironmentVariableW(const utf16 *name, utf16 *to, uint32_t room) {
+    char *narrow = bl_narrow(name);
+    const char *value = variable(narrow);
+    guest_free(narrow);
+    if (!value) return 0;
+    size_t n = strlen(value);
+    if (n >= room) return n + 1;
+    for (size_t i = 0; i <= n; i++) to[i] = (uint8_t)value[i];
+    return n;
+}
 //= i32 SetEnvironmentVariableA(ptr, ptr)
-int x_SetEnvironmentVariableA(const char *name, const char *value) { return 1; }
+int x_SetEnvironmentVariableA(const char *name, const char *value) {
+    if (!name || !*name || strchr(name + 1, '=')) {
+        bl_error(87);
+        return 0;
+    }
+    char made[sizeof environment];
+    size_t n = 0, length = strlen(name);
+    for (const char *e = environment; *e; e += strlen(e) + 1)
+        if (strncasecmp(e, name, length) || e[length] != '=') memcpy(made + n, e, strlen(e) + 1), n += strlen(e) + 1;
+    if (value) {
+        if (n + length + strlen(value) + 3 > sizeof made) {
+            bl_error(8);
+            return 0;
+        }
+        n += sprintf(made + n, "%s=%s", name, value) + 1;
+    }
+    made[n++] = 0;
+    memcpy(environment, made, n);
+    return 1;
+}
+//= i32 SetEnvironmentVariableW(ptr, ptr)
+int x_SetEnvironmentVariableW(const utf16 *name, const utf16 *value) {
+    char *a = bl_narrow(name), *b = value ? bl_narrow(value) : NULL;
+    int r = x_SetEnvironmentVariableA(a, b);
+    guest_free(a), guest_free(b);
+    return r;
+}
 
 struct version { uint32_t size, major, minor, build, platform; char pack[128]; };
 //= i32 GetVersionExA(ptr)
@@ -553,16 +633,41 @@ int x_InterlockedExchange(int *p, int v) { return __atomic_exchange_n(p, v, __AT
 
 extern void bl_enter(void) __asm("_bl.enter");
 extern void bl_leave(void) __asm("_bl.leave");
-static void *run_thread(void *arg) {
-    struct object *o = arg;
-    bl_enter();
-    void *cpu = bl_thread_start(o->id, 0);
-    o->code = bl_callback(cpu, o->start, o->parameter, 0, 0, 0);
-    bl_thread_end(cpu);
+static _Thread_local struct object *exiting;
+extern int w_PostMessageW(uint64_t, uint32_t, uint64_t, int64_t);
+static _Thread_local void *exiting_cpu;
+static void end_thread(struct object *o) {
+    bl_thread_end(exiting_cpu);
     o->finished = o->signalled = true;
     bl_count_threads(-1);
     bl_changed_signal();
     bl_leave();
+}
+// The messages that were posted to a thread itself, and the number of the
+// first one.
+struct posted {
+    struct { uint32_t message, wparam, lparam; } all[64];
+    unsigned first, last;
+};
+// The first thread has no object.
+static struct bl_control first_control;
+static uint32_t first_id;
+static struct posted first_posted;
+__attribute__((constructor)) static void first_thread(void) { bl_control = &first_control; }
+void bl_first_thread(uint32_t id) { first_id = id; }
+static void die_here(void) {
+    if (!exiting) exit(0);
+    end_thread(exiting);
+    pthread_exit(NULL);
+}
+static void *run_thread(void *arg) {
+    struct object *o = arg;
+    exiting = o, bl_control = &o->control;
+    bl_enter();
+    void *cpu = bl_thread_start(o->id, 0);
+    exiting = o, exiting_cpu = cpu;
+    o->code = bl_callback(cpu, o->start, o->parameter, 0, 0, 0);
+    end_thread(o);
     return NULL;
 }
 //= i64 CreateThread(ptr, i32, i32, i32, i32, ptr)
@@ -570,7 +675,8 @@ int64_t x_CreateThread(void *security, uint32_t stack, uint32_t start, uint32_t 
     int h = new_object(THREAD);
     struct object *o = &objects[h - FIRST];
     o->start = start, o->parameter = parameter, o->id = bl_new_id(), o->manual = true;
-    if (flags & 4) ONCE("threads that start suspended run at once\n");
+    o->control.suspended = (flags & 4) != 0;
+    bl_die_here = die_here;
     if (id) *id = o->id;
     bl_count_threads(1);
     pthread_attr_t a;
@@ -584,6 +690,79 @@ int64_t x_CreateThread(void *security, uint32_t stack, uint32_t start, uint32_t 
         return 0;
     }
     return h;
+}
+// -2 stands for the thread that asks.
+static struct bl_control *control_of(int64_t h) {
+    if (h == -2) return bl_control;
+    struct object *o = object(h, THREAD);
+    return o && !o->finished ? &o->control : NULL;
+}
+//= i32 GetExitCodeThread(i64, ptr)
+int x_GetExitCodeThread(int64_t h, uint32_t *to) {
+    if (h == -2) return *to = 259, 1;
+    struct object *o = object(h, THREAD);
+    if (!o) return 0;
+    *to = o->finished ? o->code : 259;   // still running
+    return 1;
+}
+//= i32 SuspendThread(i64)
+int x_SuspendThread(int64_t h) {
+    struct bl_control *c = control_of(h);
+    if (!c) return -1;
+    bl_die_here = die_here;
+    int before = c->suspended++;
+    while (c == bl_control && c->suspended > 0 && !c->killed) bl_changed_wait(-1);
+    return before;
+}
+//= i32 ResumeThread(i64)
+int x_ResumeThread(int64_t h) {
+    struct bl_control *c = control_of(h);
+    if (!c) return -1;
+    int before = c->suspended;
+    if (before) c->suspended--;
+    bl_changed_signal();
+    return before;
+}
+//= i32 TerminateThread(i64, i32)
+int x_TerminateThread(int64_t h, uint32_t code) {
+    struct bl_control *c = control_of(h);
+    if (!c) return 0;
+    bl_die_here = die_here;
+    struct object *o = h == -2 ? exiting : object(h, THREAD);
+    if (o) o->code = code;
+    c->killed = true;
+    bl_changed_signal();
+    if (c == bl_control) die_here();
+    return 1;
+}
+//= i32 PostThreadMessageA|PostThreadMessageW(i32, i32, i32, i32) = x_PostThreadMessage
+int x_PostThreadMessage(uint32_t id, uint32_t message, uint32_t wparam, uint32_t lparam) {
+    struct posted *p = NULL;
+    // The first thread's are those of the windows' queue.
+    if (id == first_id) return w_PostMessageW(0, message, wparam, (int32_t)lparam);
+    for (int i = 1; i < HANDLES; i++)
+        if (objects[i].kind == THREAD && objects[i].id == id && !objects[i].finished) {
+            if (!objects[i].posted) objects[i].posted = calloc(1, sizeof *p);
+            p = objects[i].posted;
+        }
+    if (!p || p->last - p->first >= 64) return 0;
+    p->all[p->last % 64].message = message, p->all[p->last % 64].wparam = wparam, p->all[p->last % 64].lparam = lparam;
+    p->last++;
+    bl_changed_signal();
+    return 1;
+}
+// For a thread that asks for messages: one that was posted to it. Returns
+// whether there is one, waiting for it if told to.
+int bl_thread_message(uint32_t *message, uint32_t *wparam, uint32_t *lparam, int wait, int remove) {
+    if (!exiting) return -1;
+    while (!exiting->posted || exiting->posted->first == exiting->posted->last) {
+        if (!wait) return 0;
+        bl_changed_wait(10);
+    }
+    struct posted *p = exiting->posted;
+    *message = p->all[p->first % 64].message, *wparam = p->all[p->first % 64].wparam, *lparam = p->all[p->first % 64].lparam;
+    if (remove) p->first++;
+    return 1;
 }
 //= i32 SetThreadPriority(i64, i32)
 int x_SetThreadPriority(int64_t thread, int priority) { return 1; }
@@ -613,21 +792,145 @@ int x_ResetEvent(int64_t h) {
     if (o) o->signalled = false;
     return o != NULL;
 }
-//= i32 WaitForSingleObject(i64, i32)
-int x_WaitForSingleObject(int64_t h, uint32_t timeout) {
-    struct object *o = object(h, 0);
-    if (!o) {
-        bl_error(6);
+// Take what is waited for, if it is to be had.
+static bool take_object(struct object *o) {
+    uint32_t me = ((const uint32_t *)bl_teb)[9];
+    switch (o->kind) {
+    case MUTEX:
+        if (o->owner && o->owner != me) return false;
+        o->owner = me, o->count++;
+        return true;
+    case SEMAPHORE:
+        if (!o->count) return false;
+        o->count--;
+        return true;
+    default:
+        if (!o->signalled) return false;
+        if (!o->manual) o->signalled = false;
+        return true;
+    }
+}
+// Another program that this one started: its number is in `id`.
+static void look_after(struct object *o) {
+    int status;
+    if (o->finished || waitpid(o->id, &status, WNOHANG) <= 0) return;
+    o->code = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    o->finished = o->signalled = true;
+}
+int bl_process_handle(uint32_t id) {
+    int h = new_object(PROCESS);
+    if (h) objects[h - FIRST].id = id;
+    return h;
+}
+// The handle of one that was started, or 0.
+int bl_process_of(uint32_t id) {
+    for (int i = 1; i < HANDLES; i++)
+        if (objects[i].kind == PROCESS && objects[i].id == id) return FIRST + i;
+    return 0;
+}
+//= i32 GetExitCodeProcess(i64, ptr)
+int x_GetExitCodeProcess(int64_t h, uint32_t *to) {
+    if (h == -1) return *to = 259, 1;
+    struct object *o = object(h, PROCESS);
+    if (!o) return 0;
+    look_after(o);
+    *to = o->finished ? o->code : 259;
+    return 1;
+}
+static bool ready(const struct object *o) {
+    uint32_t me = ((const uint32_t *)bl_teb)[9];
+    return o->kind == MUTEX ? !o->owner || o->owner == me : o->kind == SEMAPHORE ? o->count > 0 : o->signalled;
+}
+//= i32 WaitForMultipleObjects(i32, ptr, i32, i32)
+int x_WaitForMultipleObjects(uint32_t count, const uint32_t *handles, int all, uint32_t timeout) {
+    if (!count || count > 64) {
+        bl_error(87);
         return -1;
     }
     uint64_t end = milliseconds() + timeout;
-    while (!o->signalled) {
+    for (;;) {
+        uint32_t ready_count = 0, first = count;
+        for (uint32_t i = 0; i < count; i++) {
+            struct object *o = object(handles[i], 0);
+            if (!o) {
+                bl_error(6);
+                return -1;
+            }
+            if (o->kind == PROCESS) look_after(o);
+            if (ready(o)) {
+                ready_count++;
+                if (first == count) first = i;
+            }
+        }
+        if (all ? ready_count == count : first < count) {
+            for (uint32_t i = all ? 0 : first; i < (all ? count : first + 1); i++) take_object(object(handles[i], 0));
+            return all ? 0 : first;
+        }
         uint64_t now = milliseconds();
         if (timeout != 0xffffffff && now >= end) return 258;
         bl_changed_wait(timeout == 0xffffffff || end - now > 10 ? 10 : end - now);
     }
-    if (!o->manual) o->signalled = false;
-    return 0;
+}
+//= i32 WaitForSingleObject(i64, i32)
+int x_WaitForSingleObject(int64_t h, uint32_t timeout) {
+    uint32_t one = h;
+    return x_WaitForMultipleObjects(1, &one, 0, timeout);
+}
+//= i64 CreateMutexA(ptr, i32, ptr)
+int64_t x_CreateMutexA(void *security, int held, const char *name) {
+    int h = new_object(MUTEX);
+    if (h && held) take_object(&objects[h - FIRST]);
+    bl_error(0);
+    return h;
+}
+//= i32 ReleaseMutex(i64)
+int x_ReleaseMutex(int64_t h) {
+    struct object *o = object(h, MUTEX);
+    if (!o || !o->count) return 0;
+    if (!--o->count) o->owner = 0, bl_changed_signal();
+    return 1;
+}
+//= i64 CreateSemaphoreA(ptr, i32, i32, ptr)
+int64_t x_CreateSemaphoreA(void *security, int initial, int most, const char *name) {
+    int h = new_object(SEMAPHORE);
+    if (h) objects[h - FIRST].count = initial, objects[h - FIRST].most = most;
+    bl_error(0);
+    return h;
+}
+//= i32 ReleaseSemaphore(i64, i32, ptr)
+int x_ReleaseSemaphore(int64_t h, int by, int *before) {
+    struct object *o = object(h, SEMAPHORE);
+    if (!o || by <= 0 || by > o->most - o->count) return 0;
+    if (before) *before = o->count;
+    o->count += by;
+    bl_changed_signal();
+    return 1;
+}
+// The handle of another use of the same thing is the same number: closing one
+// closes both, which programs that only wait on the copy do not notice.
+//= i32 DuplicateHandle(i64, i64, i64, ptr, i32, i32, i32)
+int x_DuplicateHandle(int64_t from, int64_t h, int64_t to, uint32_t *copy, uint32_t access, int inherit, uint32_t options) {
+    if (copy) *copy = h == -2 ? ((const uint32_t *)bl_teb)[9] : h;
+    return 1;
+}
+//= i32 GetFileSize(i64, ptr)
+int x_GetFileSize(int64_t h, uint32_t *high) {
+    struct stat s;
+    if (fstat(descriptor(h), &s)) {
+        bl_fail();
+        return -1;
+    }
+    if (high) *high = s.st_size >> 32;
+    return (uint32_t)s.st_size;
+}
+//= void ExitThread(i32)
+void x_ExitThread(uint32_t code) {
+    if (exiting) {
+        exiting->code = code;
+        end_thread(exiting);
+        pthread_exit(NULL);
+    }
+    exit(code);
 }
 //= void Sleep(i32)
 void x_Sleep(uint32_t ms) {
@@ -762,10 +1065,26 @@ int x_WideCharToMultiByte(uint32_t page, uint32_t flags, const utf16 *from, int 
     return need;
 }
 static utf16 map(uint32_t flags, utf16 c) { return flags & 0x100 ? text_lower(c) : flags & 0x200 ? text_upper(c) : c; }
+// A sort key: bytes that compare as the string does. First the letters without
+// their case, then, unless that is to be ignored, the case of each.
+static int sort_key(uint32_t flags, const utf16 *from, int count, uint8_t *to, int room) {
+    if (count && !from[count - 1]) count--;
+    int n = 0;
+#define PUT(b) do { if (room) { if (n >= room) return bl_error(122), 0; to[n] = (b); } n++; } while (0)
+    for (int i = 0; i < count; i++) {
+        uint32_t c = text_lower(from[i]);
+        PUT(2 + c / (254 * 254)); PUT(2 + c / 254 % 254); PUT(2 + c % 254);
+    }
+    PUT(1);
+    for (int i = 0; i < count && !(flags & 1); i++) PUT(from[i] == text_lower(from[i]) ? 2 : 3);
+    PUT(0);
+#undef PUT
+    return n;
+}
 //= i32 LCMapStringW(i32, i32, ptr, i32, ptr, i32)
 int x_LCMapStringW(uint32_t locale, uint32_t flags, const utf16 *from, int count, utf16 *to, int room) {
     int n = count < 0 ? (int)bl_wcslen(from) + 1 : count;
-    if (flags & 0x400) ONCE("sort keys are not implemented\n");
+    if (flags & 0x400) return sort_key(flags, from, n, (uint8_t *)to, room);
     if (!room) return n;
     if (room < n) return 0;
     for (int i = 0; i < n; i++) to[i] = map(flags, from[i]);
@@ -774,6 +1093,13 @@ int x_LCMapStringW(uint32_t locale, uint32_t flags, const utf16 *from, int count
 //= i32 LCMapStringA(i32, i32, ptr, i32, ptr, i32)
 int x_LCMapStringA(uint32_t locale, uint32_t flags, const char *from, int count, char *to, int room) {
     int n = count < 0 ? (int)strlen(from) + 1 : count;
+    if (flags & 0x400) {
+        utf16 *wide = malloc((n + 1) * 2);
+        for (int i = 0; i < n; i++) wide[i] = (uint8_t)from[i];
+        int r = sort_key(flags, wide, n, (uint8_t *)to, room);
+        free(wide);
+        return r;
+    }
     if (!room) return n;
     if (room < n) return 0;
     for (int i = 0; i < n; i++) to[i] = map(flags, (uint8_t)from[i]);

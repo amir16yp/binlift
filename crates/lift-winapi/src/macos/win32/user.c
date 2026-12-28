@@ -48,7 +48,8 @@ extern int dialog_message(void *, const char *, const char *, int) __asm("_dialo
 //= i32 ClientToScreen(i64, ptr) = w_ClientToScreen
 //= i32 SetCursorPos(i32, i32) = w_SetCursorPos
 //= i32 ShowCursor(i32) = w_ShowCursor
-//= i32 ClipCursor(ptr) => 1
+//= i32 ClipCursor(ptr) = w_ClipCursor
+//= i32 GetClipCursor(ptr) = w_GetClipCursor
 //= i16 GetKeyState(i32) = w_GetKeyState
 //= i64 SetCapture(i64) = w_SetCapture
 //= i32 ReleaseCapture() = w_ReleaseCapture
@@ -175,7 +176,20 @@ static struct message widen_message(const struct message32 *m) {
     return (struct message){m->window, m->message, 0, m->wparam, (int32_t)m->lparam, m->time, m->x, m->y, 0};
 }
 //= i32 GetMessageA(ptr, i64, i32, i32)
+extern int bl_thread_message(uint32_t *, uint32_t *, uint32_t *, int, int);
+// A thread without windows is given what was posted to it itself.
+static int thread_message(struct message32 *to, int wait, int remove) {
+    uint32_t message, wparam, lparam;
+    int r = bl_thread_message(&message, &wparam, &lparam, wait, remove);
+    if (r != 1) return r;
+    memset(to, 0, sizeof *to);
+    struct message m = {0};
+    m.message = message, m.wparam = wparam, m.lparam = (int32_t)lparam;
+    narrow_message(to, &m);
+    return 1;
+}
 int x_GetMessageA(struct message32 *to, uint64_t window, uint32_t first, uint32_t last) {
+    if (!window && thread_message(to, 1, 1) == 1) return to->message != 0x12;
     struct message m = {0};
     int r = w_GetMessageW(&m, window, first, last);
     narrow_message(to, &m);
@@ -183,6 +197,7 @@ int x_GetMessageA(struct message32 *to, uint64_t window, uint32_t first, uint32_
 }
 //= i32 PeekMessageA(ptr, i64, i32, i32, i32)
 int x_PeekMessageA(struct message32 *to, uint64_t window, uint32_t first, uint32_t last, uint32_t how) {
+    if (!window && thread_message(to, 0, how & 1) == 1) return 1;
     struct message m = {0};
     int r = w_PeekMessageW(&m, window, first, last, how);
     if (r) narrow_message(to, &m);
@@ -530,8 +545,31 @@ int x_wvsprintfA(char *to, const char *f, const uint32_t *slots) { return format
 //= i32 FlashWindow(i64, i32) => 0
 //= i32 GetDoubleClickTime() => 500
 //= i32 GetCaretBlinkTime() => 530
-//= i32 ChangeDisplaySettingsA|ChangeDisplaySettingsW(ptr, i32) => 0
-//= i32 ChangeDisplaySettingsExA(ptr, ptr, i64, i32, ptr) => 0
+// DEVMODE names the size at 108, or at 172 where its names are of two bytes a
+// letter. None restores the screen; 2 only asks whether it could be done.
+extern int w_SetDisplayMode(int, int);
+static int change_mode(const uint8_t *mode, uint32_t flags, int at) {
+    uint32_t size[2] = {0, 0}, fields = 0;
+    if (mode) {
+        memcpy(&fields, mode + at - 68, 4);
+        memcpy(size, mode + at, 8);
+        if (!(fields & 0x180000)) return 0;
+        if (size[0] < 320 || size[1] < 200 || size[0] > 8192 || size[1] > 8192) return -2;
+    }
+    return flags & 2 ? 0 : w_SetDisplayMode(size[0], size[1]);
+}
+//= i32 ChangeDisplaySettingsA(ptr, i32)
+int x_ChangeDisplaySettingsA(const uint8_t *mode, uint32_t flags) { return change_mode(mode, flags, 108); }
+//= i32 ChangeDisplaySettingsW(ptr, i32)
+int x_ChangeDisplaySettingsW(const uint8_t *mode, uint32_t flags) { return change_mode(mode, flags, 172); }
+//= i32 ChangeDisplaySettingsExA(ptr, ptr, i64, i32, ptr)
+int x_ChangeDisplaySettingsExA(const char *device, const uint8_t *mode, uint64_t window, uint32_t flags, void *parameter) {
+    return change_mode(mode, flags, 108);
+}
+//= i32 ChangeDisplaySettingsExW(ptr, ptr, i64, i32, ptr)
+int x_ChangeDisplaySettingsExW(const void *device, const uint8_t *mode, uint64_t window, uint32_t flags, void *parameter) {
+    return change_mode(mode, flags, 172);
+}
 //= i32 LockWindowUpdate(i64) => 1
 //= i32 MessageBeep(i32) = x_MessageBeep
 //= i64 DialogBoxParamW(ptr, ptr, i64, i32, i32) = x_DialogBoxParamW

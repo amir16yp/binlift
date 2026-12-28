@@ -89,9 +89,11 @@ int x_IDirect3DDevice9_GetSwapChain(struct device *d, uint32_t n, uint32_t *to) 
 
 //= i32 IDirect3DDevice9_CreateAdditionalSwapChain(ptr, ptr, ptr)
 int x_IDirect3DDevice9_CreateAdditionalSwapChain(struct device *d, uint32_t *present, uint32_t *to) {
+    struct present wide = present_of9(present);
     void *p = NULL;
-    int r = w_IDirect3DDevice9_CreateAdditionalSwapChain(d, (void *)present, (void *)&p);
+    int r = w_IDirect3DDevice9_CreateAdditionalSwapChain(d, &wide, (void *)&p);
     if (to) *to = bl_guest(p);
+    if (!r) present_back(present, &wide);
     return r;
 }
 
@@ -437,5 +439,27 @@ int x_IDirect3DVolumeTexture9_LockBox(struct texture *t, uint32_t level, uint32_
     struct locked_box l;
     int r = w_IDirect3DVolumeTexture9_LockBox(t, level, &l, box, flags);
     if (!r) to[0] = l.pitch, to[1] = l.slice, to[2] = bl_guest(l.bits);
+    return r;
+}
+
+//= i32 IDirect3DVolumeTexture9_GetVolumeLevel(ptr, i32, ptr)
+int x_IDirect3DVolumeTexture9_GetVolumeLevel(struct texture *t, uint32_t level, uint32_t *to) {
+    void *p = NULL;
+    int r = w_IDirect3DVolumeTexture9_GetVolumeLevel(t, level, (void *)&p);
+    if (to) *to = bl_guest(p);
+    return r;
+}
+//= i32 IDirect3DVolume9_GetDevice(ptr, ptr)
+int x_IDirect3DVolume9_GetDevice(struct object *o, uint32_t *to) {
+    void *p = NULL;
+    int r = w_IDirect3DVolume9_GetDevice(o, (void *)&p);
+    if (to) *to = bl_guest(p);
+    return r;
+}
+//= i32 IDirect3DVolume9_GetContainer(ptr, ptr, ptr)
+int x_IDirect3DVolume9_GetContainer(struct volume *v, const void *iid, uint32_t *to) {
+    void *p = NULL;
+    int r = w_IDirect3DVolume9_GetContainer(v, iid, (void *)&p);
+    if (to) *to = bl_guest(p);
     return r;
 }

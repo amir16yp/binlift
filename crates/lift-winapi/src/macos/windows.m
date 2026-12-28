@@ -408,6 +408,8 @@ static int caption(void) {
 int w_GetSystemMetrics(int n) {
     double k = screen_scale();
     CGSize s = NSScreen.mainScreen.frame.size;
+    if (bl_mode_width && (n == 0 || n == 16 || n == 78)) return bl_mode_width;
+    if (bl_mode_height && (n == 1 || n == 17 || n == 79)) return bl_mode_height;
     switch (n) {
     case 0: case 78: return s.width * k;
     case 1: case 79: return s.height * k;
@@ -433,19 +435,30 @@ int w_GetSystemMetrics(int n) {
 }
 int w_GetSystemMetricsForDpi(int n, uint32_t dpi) { return w_GetSystemMetrics(n) * dpi / w_GetDpi(); }
 
+// Where a display mode begins on the screen, in its own pixels.
+static point mode_origin(void) {
+    if (!bl_mode_width) return (point){0, 0};
+    double k = screen_scale();
+    CGSize s = NSScreen.screens.firstObject.frame.size;
+    return (point){lround((s.width * k - bl_mode_width) / 2), lround((s.height * k - bl_mode_height) / 2)};
+}
 // Points from the bottom of the main screen, to pixels from its top.
 static rect from_screen(NSRect r) {
     double k = screen_scale(), h = NSScreen.screens.firstObject.frame.size.height;
-    return (rect){lround(r.origin.x * k), lround((h - NSMaxY(r)) * k), lround(NSMaxX(r) * k), lround((h - r.origin.y) * k)};
+    point o = mode_origin();
+    return (rect){lround(r.origin.x * k) - o.x, lround((h - NSMaxY(r)) * k) - o.y, lround(NSMaxX(r) * k) - o.x,
+                  lround((h - r.origin.y) * k) - o.y};
 }
 static NSRect to_screen(rect r) {
     double k = screen_scale(), h = NSScreen.screens.firstObject.frame.size.height;
-    return NSMakeRect(r.left / k, h - r.bottom / k, (r.right - r.left) / k, (r.bottom - r.top) / k);
+    point o = mode_origin();
+    return NSMakeRect((r.left + o.x) / k, h - (r.bottom + o.y) / k, (r.right - r.left) / k, (r.bottom - r.top) / k);
 }
 int w_GetMonitorInfoW(uint64_t h, uint32_t *to) {
     rect *r = (rect *)(to + 1);
     r[0] = from_screen(NSScreen.mainScreen.frame);
     r[1] = from_screen(NSScreen.mainScreen.visibleFrame);
+    if (bl_mode_width) r[0] = r[1] = (rect){0, 0, bl_mode_width, bl_mode_height};
     to[9] = 1;
     if (to[0] >= 104) {
         static const char name[] = "\\\\.\\DISPLAY1";
@@ -539,24 +552,75 @@ static int64_t tell(struct window *w, uint32_t m, uint64_t a, int64_t b) {
 int64_t w_SendMessageW(uint64_t h, uint32_t m, uint64_t w, int64_t l) { return tell(get(h), m, w, l); }
 int64_t w_CallWindowProcW(uint64_t proc, uint64_t h, uint32_t m, uint64_t w, int64_t l) { return invoke(proc, h, m, w, l); }
 
+// The part of the screen that the program keeps the cursor in.
+static rect clipping;
+static bool clipped;
+static void warp(int x, int y) {
+    double k = screen_scale();
+    point o = mode_origin();
+    CGWarpMouseCursorPosition(CGPointMake((x + o.x) / k, (y + o.y) / k));
+    // Or the mouse stands still for a moment after each time.
+    CGAssociateMouseAndMouseCursorPosition(true);
+}
+// Back into that part, while the program is in front.
+static void confine(point *p) {
+    if (!clipped) return;
+    int x = MAX(clipping.left, MIN(p->x, clipping.right - 1)), y = MAX(clipping.top, MIN(p->y, clipping.bottom - 1));
+    if (x == p->x && y == p->y) return;
+    p->x = x, p->y = y;
+    if (NSApp.isActive && !getenv("BINLIFT_HIDDEN")) warp(x, y);
+}
+// A program that hides the cursor and keeps putting it back is reading how far
+// the mouse moves. Then the cursor is left where it is, and the position it is
+// told is where it put it plus what the mouse has done since: warping the
+// cursor and asking for it again gives movements that never were.
+static bool steered;
+static point put;
+static double put_at[2];
+static double motion[3];
+static int shown;
+static void hold_mouse(bool);
 int w_GetCursorPos(point *to) {
+    if (steered) {
+        *to = (point){put.x + (int)(motion[0] - put_at[0]), put.y + (int)(motion[1] - put_at[1])};
+        return 1;
+    }
     rect r = from_screen((NSRect){NSEvent.mouseLocation, {0, 0}});
     *to = (point){r.left, r.top};
+    confine(to);
+    return 1;
+}
+int w_ClipCursor(const rect *to) {
+    clipped = to != NULL;
+    if (to) clipping = *to;
+    return 1;
+}
+int w_GetClipCursor(rect *to) {
+    *to = clipped ? clipping : (rect){0, 0, w_GetSystemMetrics(0), w_GetSystemMetrics(1)};
     return 1;
 }
 int w_SetCursorPos(int x, int y) {
     if (getenv("BINLIFT_HIDDEN")) return 1;
-    double k = screen_scale();
-    CGWarpMouseCursorPosition(CGPointMake(x / k, y / k));
-    // Or the mouse stands still for a moment after each time.
-    CGAssociateMouseAndMouseCursorPosition(true);
+    bool steer = shown < 0 && NSApp.isActive;
+    if (!steer || !steered) warp(x, y);
+    put = (point){x, y}, put_at[0] = motion[0], put_at[1] = motion[1];
+    if (steer && !steered) {
+        steered = true;
+        hold_mouse(true);
+    }
     return 1;
 }
 int w_ShowCursor(int show) {
-    static int shown;
     if (show ? ++shown == 0 : --shown == -1) {
-        if (show) [NSCursor unhide];
-        else [NSCursor hide];
+        if (show) {
+            if (steered) {
+                steered = false;
+                hold_mouse(false);
+                if (NSApp.isActive) warp(put.x, put.y);
+            }
+            [NSCursor unhide];
+        } else
+            [NSCursor hide];
     }
     return shown;
 }
@@ -940,6 +1004,38 @@ static void host_style(struct window *w) {
     place_buttons(w);
     setting = false;
 }
+// A mode of 0 by 0 is the screen's own.
+int w_SetDisplayMode(int width, int height) {
+    static NSWindow *backdrop;
+    if (width == bl_mode_width && height == bl_mode_height) return 0;
+    start();
+    @autoreleasepool {
+        bl_mode_width = width, bl_mode_height = height;
+        bool shown = !getenv("BINLIFT_HIDDEN");
+        if (shown) {
+            // What is behind a picture of other proportions is black.
+            if (width && !backdrop) {
+                backdrop = [[NSWindow alloc] initWithContentRect:NSScreen.screens.firstObject.frame styleMask:NSWindowStyleMaskBorderless
+                                                         backing:NSBackingStoreBuffered defer:NO];
+                backdrop.backgroundColor = NSColor.blackColor;
+                backdrop.ignoresMouseEvents = YES;
+                backdrop.releasedWhenClosed = NO;
+            }
+            NSApp.presentationOptions = width ? NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar
+                                              : NSApplicationPresentationDefault;
+            if (width) [backdrop orderFront:nil];
+            else [backdrop orderOut:nil];
+        }
+        for (struct window *w = windows; w; w = w->next) {
+            if (!w->host) continue;
+            setting = true;
+            [w->host setFrame:to_screen(w->frame) display:YES];
+            setting = false;
+            if (width && w->visible && shown) [w->host orderFront:nil];
+        }
+    }
+    return 0;
+}
 // Give the picture the size of the window, keeping what it shows.
 static void fit_picture(struct window *w) {
     int width = MAX(1, w->frame.right - w->frame.left), height = MAX(1, w->frame.bottom - w->frame.top);
@@ -966,11 +1062,14 @@ static void moved(struct window *w, rect old, uint32_t flags) {
     tell(w, WM_WINDOWPOSCHANGED, 0, (int64_t)&p);
 }
 
+// Called after a key or the mouse has done something.
+void (*bl_input_hook)(void);
 // The keys and buttons as of the last event that the program got.
 static NSEventModifierFlags held;
 static NSUInteger pressed;
 static void note(NSEvent *e) {
     held = e.modifierFlags;
+    if (bl_input_hook) dispatch_async(dispatch_get_main_queue(), ^{ if (bl_input_hook) bl_input_hook(); });
     switch (e.type) {
     case NSEventTypeLeftMouseDown: pressed |= 1; break;
     case NSEventTypeLeftMouseUp: pressed &= ~1ul; break;
@@ -980,6 +1079,30 @@ static void note(NSEvent *e) {
     case NSEventTypeOtherMouseUp: pressed &= ~4ul; break;
     default: break;
     }
+}
+// How far the mouse itself has moved, in pixels, and its wheels have turned,
+// since the program began: what reads the mouse directly goes by these, which
+// go on when the cursor is at the edge of the screen.
+void w_mouse_motion(int32_t to[3]) {
+    for (int i = 0; i < 3; i++) to[i] = (int32_t)motion[i];
+}
+// One that has the mouse for itself sees no cursor, which stays where it is.
+static bool exclusive;
+static void hold_mouse(bool held_) {
+    static bool is;
+    if (is == held_ || getenv("BINLIFT_HIDDEN")) return;
+    is = held_;
+    CGAssociateMouseAndMouseCursorPosition(!held_);
+    if (held_) [NSCursor hide];
+    else [NSCursor unhide];
+}
+void w_mouse_exclusive(int on) {
+    exclusive = on;
+    hold_mouse(on && NSApp.isActive);
+}
+static void moved_by(NSEvent *e) {
+    double k = screen_scale();
+    motion[0] += e.deltaX * k, motion[1] += e.deltaY * k;
 }
 static int modifiers(void) {
     NSEventModifierFlags f = held;
@@ -1057,9 +1180,10 @@ static struct window *child_at(struct window *w, int x, int y) {
     }
     w_PostMessageW(w->self, m - WM_MOUSEMOVE + WM_NCMOUSEMOVE, hit, two(sx, sy));
 }
-- (void)mouseMoved:(NSEvent *)e { [self mouse:e message:WM_MOUSEMOVE extra:0]; }
-- (void)mouseDragged:(NSEvent *)e { [self mouse:e message:WM_MOUSEMOVE extra:0]; }
-- (void)rightMouseDragged:(NSEvent *)e { [self mouse:e message:WM_MOUSEMOVE extra:0]; }
+- (void)mouseMoved:(NSEvent *)e { moved_by(e); [self mouse:e message:WM_MOUSEMOVE extra:0]; }
+- (void)mouseDragged:(NSEvent *)e { moved_by(e); [self mouse:e message:WM_MOUSEMOVE extra:0]; }
+- (void)rightMouseDragged:(NSEvent *)e { moved_by(e); [self mouse:e message:WM_MOUSEMOVE extra:0]; }
+- (void)otherMouseDragged:(NSEvent *)e { moved_by(e); [self mouse:e message:WM_MOUSEMOVE extra:0]; }
 - (void)mouseDown:(NSEvent *)e { [self mouse:e message:0x201 extra:0]; }
 - (void)mouseUp:(NSEvent *)e { [self mouse:e message:0x202 extra:0]; }
 - (void)rightMouseDown:(NSEvent *)e { [self mouse:e message:0x204 extra:0]; }
@@ -1075,6 +1199,8 @@ static struct window *child_at(struct window *w, int x, int y) {
     static double x, y;
     double k = e.hasPreciseScrollingDeltas ? 3 : 120;
     x += e.scrollingDeltaX * k, y += e.scrollingDeltaY * k;
+    motion[2] += trunc(y);
+    if (bl_input_hook) bl_input_hook();
     if (fabs(y) >= 1) [self mouse:e message:WM_MOUSEWHEEL extra:(int)y];
     if (fabs(x) >= 1) [self mouse:e message:WM_MOUSEHWHEEL extra:-(int)x];
     x -= trunc(x), y -= trunc(y);
@@ -1119,6 +1245,26 @@ static int key_of(NSEvent *e) {
 }
 static utf16 typed[256];
 static bool down[256];
+// Keys that are asked for whichever window has the keyboard. Those of other
+// programs' windows are not seen.
+static struct hot_key { uint64_t window; int id; uint32_t modifiers, key; bool used; } hot_keys[64];
+int w_RegisterHotKey(uint64_t window, int id, uint32_t modifiers, uint32_t key) {
+    struct hot_key *empty = NULL;
+    for (int i = 0; i < 64; i++) {
+        struct hot_key *k = &hot_keys[i];
+        if (!k->used) empty = empty ?: k;
+        else if (k->window == window && k->id == id) empty = k;
+        else if (k->key == key && k->modifiers == (modifiers & 15)) return 0;
+    }
+    if (!empty) return 0;
+    *empty = (struct hot_key){window, id, modifiers & 15, key, true};
+    return 1;
+}
+int w_UnregisterHotKey(uint64_t window, int id) {
+    for (int i = 0; i < 64; i++)
+        if (hot_keys[i].used && hot_keys[i].window == window && hot_keys[i].id == id) return hot_keys[i].used = false, 1;
+    return 0;
+}
 - (void)key:(NSEvent *)e up:(bool)up {
     if (!window) return;
     note(e);
@@ -1136,6 +1282,13 @@ static bool down[256];
     if (v == 0x2e || v == 0x0c) typed[v] = 0;
     int64_t l = 1 | (int64_t)e.keyCode << 16 | (up ? 0xc0000000 : 0) | (!up && e.isARepeat ? 0x40000000 : 0);
     uint64_t to = focus ?: window->self;
+    uint32_t held = (alt ? 1 : 0) | (e.modifierFlags & (NSEventModifierFlagControl | NSEventModifierFlagCommand) ? 2 : 0)
+                  | (e.modifierFlags & NSEventModifierFlagShift ? 4 : 0);
+    for (int i = 0; i < 64 && !up; i++)
+        if (hot_keys[i].used && hot_keys[i].key == v && (hot_keys[i].modifiers & 7) == held) {
+            w_PostMessageW(hot_keys[i].window, 0x312, hot_keys[i].id, hot_keys[i].modifiers | (int64_t)v << 16);
+            return;
+        }
     w_PostMessageW(to, (up ? WM_KEYUP : WM_KEYDOWN) + (alt && !typed[v] ? 4 : 0), v, l);
 }
 - (void)keyDown:(NSEvent *)e { [self key:e up:false]; }
@@ -1190,6 +1343,7 @@ static bool down[256];
     return NSMakeSize(MIN(MAX(size.width, p[3].x / k), p[4].x / k), MIN(MAX(size.height, p[3].y / k), p[4].y / k));
 }
 - (void)windowDidBecomeKey:(NSNotification *)n {
+    hold_mouse(exclusive || steered);
     if (active == window->self) return;
     active = window->self;
     tell(window, WM_ACTIVATEAPP, 1, 0);
@@ -1197,6 +1351,7 @@ static bool down[256];
     tell(window, WM_ACTIVATE, 1, 0);
 }
 - (void)windowDidResignKey:(NSNotification *)n {
+    hold_mouse(false);
     if (!window || active != window->self) return;
     active = 0;
     memset(down, 0, sizeof down);

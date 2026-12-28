@@ -108,6 +108,7 @@ void delete_dc(handle);
 CTFontRef make_font(const utf16 *face, int height, int weight, bool italic);
 // The scale of the main screen: the pixels per point.
 double screen_scale(void);
+extern int bl_mode_width, bl_mode_height;
 #endif
 
 // For 32-bit programs, what is allocated here may be given to the program, so

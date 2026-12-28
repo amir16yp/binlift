@@ -162,7 +162,14 @@ impl Pe {
     }
 
     pub fn is_code(&self, rva: u32) -> bool {
-        self.section(rva).is_some_and(|s| s.characteristics & SECTION_EXECUTE != 0)
+        self.section(rva).is_some_and(|s| self.holds_code(s))
+    }
+
+    /// Whether a section holds code. The one a program starts in does even if it
+    /// does not say so: Windows has run such programs, and some tools that
+    /// unpack a program leave it like that.
+    fn holds_code(&self, s: &Section) -> bool {
+        s.characteristics & SECTION_EXECUTE != 0 || self.section(self.entry).is_some_and(|e| e.rva == s.rva)
     }
 
     /// Exported functions, with their names where they have one.
@@ -333,17 +340,23 @@ impl Pe {
         // Without the table it can still be moved if it holds no address at
         // all, which the header tells apart from the table having been removed.
         const STRIPPED: u16 = 1;
-        if !self.wide || self.directory(directory::RELOCATION).is_none() && self.characteristics & STRIPPED != 0 {
+        if self.directory(directory::RELOCATION).is_none() && self.characteristics & STRIPPED != 0 {
             return None;
         }
         let mut out = b.to_vec();
         let by = base.wrapping_sub(self.image_base);
         for rva in self.relocations(b) {
             let at = self.offset(rva)?;
-            let v = u64le(b, at)?.wrapping_add(by);
-            out[at..at + 8].copy_from_slice(&v.to_le_bytes());
+            if self.wide {
+                let v = u64le(b, at)?.wrapping_add(by);
+                out[at..at + 8].copy_from_slice(&v.to_le_bytes());
+            } else {
+                let v = u32le(b, at)?.wrapping_add(by as u32);
+                out[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            }
         }
-        out[self.optional + 24..self.optional + 32].copy_from_slice(&base.to_le_bytes());
+        let (at, size) = if self.wide { (24, 8) } else { (28, 4) };
+        out[self.optional + at..self.optional + at + size].copy_from_slice(&base.to_le_bytes()[..size]);
         Some(out)
     }
 
@@ -394,8 +407,11 @@ impl Pe {
                     name: String::from_utf8_lossy(&s.name).trim_end_matches('\0').into(),
                     addr: self.image_base + s.rva as u64,
                     bytes,
-                    executable: s.characteristics & SECTION_EXECUTE != 0,
-                    read_only: s.characteristics & SECTION_WRITE == 0,
+                    executable: self.holds_code(s),
+                    // Code that does not say so was left that way by a tool, and
+                    // that it says it is written means as little.
+                    read_only: s.characteristics & SECTION_WRITE == 0
+                        || (self.holds_code(s) && s.characteristics & SECTION_EXECUTE == 0),
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;

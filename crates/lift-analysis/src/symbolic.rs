@@ -402,6 +402,7 @@ impl<'a> Path<'a> {
                 _ => None,
             };
             let window = masked.map_or(MAX_INDEX.min(leaf_ty.mask().saturating_add(1)), |m| m + 1);
+            let first_case = masked.map_or_else(|| self.first_case(leaf, leaf_ty), |_| 0);
             let mut values: Vec<Option<u64>> = vec![None; self.nodes.len()];
             let mut feasible = Vec::new();
             let mut bounded = true;
@@ -415,8 +416,8 @@ impl<'a> Path<'a> {
                 for n in 0..self.nodes.len() {
                     let value = || self.eval_node(self.nodes[n], |i| values[i], Image::read_table_from);
                     values[n] = match under {
-                        _ if n == leaf => Some(x),
-                        Some((a, c, mask)) if n == a => Some(x.wrapping_sub(c) & mask),
+                        _ if n == leaf => Some(x + first_case),
+                        Some((a, c, mask)) if n == a => Some((x + first_case).wrapping_sub(c) & mask),
                         _ => value(),
                     };
                 }
@@ -612,6 +613,22 @@ impl<'a> Path<'a> {
         checked.sort_by_key(|c| std::cmp::Reverse(c.0));
         checked.dedup_by_key(|c| c.0);
         self.cuts(roots, checked)
+    }
+
+    /// Where to begin trying values of `leaf`: cases that are numbered from
+    /// past what is tried begin where the check takes their first from it, as
+    /// in `case 0x1001:` of a window's messages or of an API's constants.
+    fn first_case(&self, leaf: Id, ty: Ty) -> u64 {
+        let checked = self.conds.iter().flat_map(|&(c, _)| self.cone(c)).filter_map(|i| {
+            let Node::Cmp(_, _, a, b) = self.nodes[i] else { return None };
+            [a, b].into_iter().find(|&v| self.constant(v).is_none())
+        });
+        let less = checked.filter_map(|v| match self.nodes[v] {
+            Node::Bin(BinOp::Add, _, x, c) if x == leaf => self.constant(c).map(|c| c.wrapping_neg() & ty.mask()),
+            _ => None,
+        });
+        // The least of them: more is taken off to test for cases after.
+        less.min().filter(|&n| n >= MAX_INDEX - MAX_INDEX / 4 && n <= ty.mask() / 2).unwrap_or(0)
     }
 
     /// Like [`Self::checked_values`], for a mask of low bits, which bounds what

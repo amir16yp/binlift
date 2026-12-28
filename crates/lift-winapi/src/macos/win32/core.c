@@ -231,7 +231,17 @@ char **bl_argv;
 
 void bl_enter(void) __asm("_bl.enter");
 void bl_leave(void) __asm("_bl.leave");
-void bl_enter(void) { pthread_mutex_lock(&lock); }
+_Thread_local struct bl_control *bl_control;
+void (*bl_die_here)(void);
+// With the lock held: wait while this thread is suspended, and end it if
+// another has ended it.
+static void gate(void) {
+    struct bl_control *c = bl_control;
+    if (!c) return;
+    while (c->suspended > 0 && !c->killed) pthread_cond_wait(&changed, &lock);
+    if (c->killed && bl_die_here) bl_die_here();
+}
+void bl_enter(void) { pthread_mutex_lock(&lock), gate(); }
 void bl_leave(void) { pthread_mutex_unlock(&lock); }
 void blrt_tick(void *cpu) {
     *(int32_t *)((char *)cpu + ${budget}) = 200000;
@@ -245,6 +255,7 @@ uint32_t bl_new_id(void) { return __atomic_fetch_add(&next_id, 4, __ATOMIC_SEQ_C
 void bl_changed_wait(int64_t milliseconds) {
     if (milliseconds < 0) {
         pthread_cond_wait(&changed, &lock);
+        gate();
         return;
     }
     struct timeval now;
@@ -252,6 +263,7 @@ void bl_changed_wait(int64_t milliseconds) {
     int64_t ns = now.tv_usec * 1000ll + (milliseconds % 1000) * 1000000;
     struct timespec until = {now.tv_sec + milliseconds / 1000 + ns / 1000000000, ns % 1000000000};
     pthread_cond_timedwait(&changed, &lock, &until);
+    gate();
 }
 void bl_changed_signal(void) { pthread_cond_broadcast(&changed); }
 
@@ -280,6 +292,13 @@ void *bl_thread_start(uint32_t id, size_t stack_size) {
     ESP(cpu) = bl_guest(stack + stack_size - 256);
     *(int32_t *)((char *)cpu + ${budget}) = 200000;
     *(uint64_t *)((char *)cpu + ${fs_base}) = bl_guest(teb);
+    // Loading a segment register reads a descriptor table, which programs of
+    // Windows have no part in: theirs is empty, so nothing changes. The
+    // selectors are those that Windows has: ES, CS, SS, DS, FS and GS.
+    static uint8_t *no_descriptors;
+    if (!no_descriptors) no_descriptors = guest_pages(0, 0x10000);
+    *(uint64_t *)((char *)cpu + ${gdt_base}) = bl_guest(no_descriptors);
+    memcpy((char *)cpu + ${selectors}, (uint16_t[6]){0x23, 0x1b, 0x23, 0x23, 0x3b, 0}, 12);
     teb[0] = 0xffffffff;   // no exception handlers
     teb[1] = bl_guest(stack + stack_size), teb[2] = bl_guest(stack);
     teb[6] = bl_guest(teb), teb[8] = 4, teb[9] = id;
@@ -357,7 +376,22 @@ uint64_t bl_callback(void *cpu, uint64_t f, uint64_t a, uint64_t b, uint64_t c, 
     *depth = 0;
     uint32_t top = ((esp - 64) & ~15u) - 32;
     uint32_t *stack = H(top);
-    stack[0] = RETURN, stack[1] = a, stack[2] = b, stack[3] = c, stack[4] = d;
+    stack[0] = RETURN, stack[1] = a, stack[2] = b, stack[3] = c, stack[4] = d, stack[5] = 0;
+    ESP(cpu) = top;
+    EIP(cpu) = f;
+    blrt_call_indirect(cpu, RETURN);
+    ESP(cpu) = esp, EIP(cpu) = eip;
+    *depth = was;
+    return (uint64_t)(int64_t)(int32_t)EAX(cpu);
+}
+// The same with six arguments.
+uint64_t bl_callback6(void *cpu, uint64_t f, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t g) {
+    uint32_t esp = ESP(cpu), eip = EIP(cpu);
+    int32_t *depth = (int32_t *)((char *)cpu + ${depth}), was = *depth;
+    *depth = 0;
+    uint32_t top = ((esp - 64) & ~15u) - 32;
+    uint32_t *stack = H(top);
+    stack[0] = RETURN, stack[1] = a, stack[2] = b, stack[3] = c, stack[4] = d, stack[5] = e, stack[6] = g;
     ESP(cpu) = top;
     EIP(cpu) = f;
     blrt_call_indirect(cpu, RETURN);
@@ -385,6 +419,88 @@ int bl_result(int r) {
     return !r;
 }
 
+// ---- DLLs -------------------------------------------------------------------
+
+// Those that came with the program are in its image. Loading one starts it, and
+// when it is loaded again after being freed, it has its data as at first.
+struct module { const char *name; uint32_t base, size, entry, at_start; };
+extern const struct module modules[] __asm("_bl.modules");
+extern const uint64_t module_count __asm("_bl.module_count");
+extern const struct { const char *name; uint32_t module, ordinal, at; } module_exports[] __asm("_bl.module_exports");
+extern const uint64_t module_export_count __asm("_bl.module_export_count");
+static struct { int users; bool used; } module_state[64];
+
+static guest import_value(const void *value);
+static int module_of(uint32_t address) {
+    for (uint64_t i = 0; i < module_count && i < 64; i++)
+        if (address - modules[i].base < modules[i].size) return i;
+    return -1;
+}
+// The one that a name or path is of, or -1.
+static int module_named(const char *name) {
+    const char *file = name + strlen(name);
+    while (file > name && file[-1] != '\\' && file[-1] != '/') file--;
+    size_t n = strlen(file);
+    for (uint64_t i = 0; i < module_count && i < 64; i++)
+        if (!strcasecmp(file, modules[i].name) || (!strchr(file, '.') && !strncasecmp(file, modules[i].name, n) &&
+                                                   !strcasecmp(modules[i].name + n, ".dll")))
+            return i;
+    return -1;
+}
+static void restore(int i) {
+    const struct module *m = &modules[i];
+    memset(H(m->base), 0, m->size);
+    for (uint64_t r = 0; r < the_program->data->count; r++)
+        if (the_program->data->rows[r].to - m->base < m->size || (the_program->data->rows[r].to - GUEST_BASE) - m->base < m->size)
+            memcpy(H(the_program->data->rows[r].to), the_program->data->rows[r].bytes, the_program->data->rows[r].length);
+    for (uint64_t k = 0; k < import_count; k++)
+        if ((uint32_t)imports[k].slot - m->base < m->size) *(uint32_t *)H(imports[k].slot) = import_value(imports[k].value);
+}
+// The handle of a module, which is its address, or 0 if there is no such one.
+uint32_t bl_module_find(const char *name) __asm("_bl32.module_find");
+uint32_t bl_module_find(const char *name) {
+    int i = module_named(name);
+    return i < 0 ? 0 : modules[i].base;
+}
+uint32_t bl_module_open(const char *name) __asm("_bl32.module_open");
+uint32_t bl_module_open(const char *name) {
+    int i = module_named(name);
+    if (i < 0) return 0;
+    if (!module_state[i].users++) {
+        if (module_state[i].used) restore(i);
+        module_state[i].used = true;
+        if (modules[i].entry && !(uint32_t)bl_callback(bl_cpu, modules[i].entry, modules[i].base, 1, 0, 0)) {
+            module_state[i].users = 0;
+            return 0;
+        }
+    }
+    return modules[i].base;
+}
+int bl_module_close(uint32_t handle) __asm("_bl32.module_close");
+int bl_module_close(uint32_t handle) {
+    int i = module_of(handle);
+    if (i < 0) return 0;
+    if (module_state[i].users && !--module_state[i].users && modules[i].entry)
+        bl_callback(bl_cpu, modules[i].entry, modules[i].base, 0, 0, 0);
+    return 1;
+}
+// The export of a name, or of the number if the name is below 0x10000.
+uint32_t bl_module_export(uint32_t handle, const char *name) __asm("_bl32.module_export");
+uint32_t bl_module_export(uint32_t handle, const char *name) {
+    for (uint64_t i = 0; i < module_export_count; i++) {
+        if (module_exports[i].module != handle) continue;
+        if ((uintptr_t)name < 0x10000 ? module_exports[i].ordinal == (uintptr_t)name
+                                      : module_exports[i].name && !strcmp(module_exports[i].name, name))
+            return module_exports[i].at;
+    }
+    return 0;
+}
+const char *bl_module_name(uint32_t handle) __asm("_bl32.module_name");
+const char *bl_module_name(uint32_t handle) {
+    int i = module_of(handle);
+    return i < 0 ? NULL : modules[i].name;
+}
+
 // ---- Start ------------------------------------------------------------------
 
 extern char *bl_windows_path(const char *) __asm("_bl.windows_path");
@@ -393,6 +509,8 @@ extern char *bl_windows_path(const char *) __asm("_bl.windows_path");
 // which gets its place where the program can reach it.
 static guest import_value(const void *value) {
     const char *p = value;
+    // What another module exports is given as its address.
+    if ((uintptr_t)p >> 32 == 0) return (uintptr_t)p;
     if (p >= (const char *)apis && p < (const char *)(apis + api_count)) return bl_guest(p);
     struct variable *v = (struct variable *)value;
     if (!v->address) v->address = bl_guest(guest_calloc(1, v->size));
@@ -412,6 +530,11 @@ int blrt_main(const struct program *program, int argc, char **argv) {
         fprintf(stderr, "binlift: the program cannot be at %#x\n", base);
         die();
     }
+    for (uint64_t i = 0; i < module_count; i++)
+        if (!take(modules[i].base, modules[i].size)) {
+            fprintf(stderr, "binlift: %s cannot be at %#x\n", modules[i].name, modules[i].base);
+            die();
+        }
     for (uint64_t i = 0; i < program->data->count; i++)
         memcpy(H(program->data->rows[i].to), program->data->rows[i].bytes, program->data->rows[i].length);
     for (uint64_t i = 0; i < import_count; i++) *(uint32_t *)H(imports[i].slot) = import_value(imports[i].value);
@@ -426,7 +549,12 @@ int blrt_main(const struct program *program, int argc, char **argv) {
         argv[0] = bl_windows_path(realpath(file, whole) ? whole : file);
     }
     bl_enter();
-    void *cpu = bl_thread_start(bl_new_id(), 0x400000);
+    extern void bl_first_thread(uint32_t);
+    uint32_t first = bl_new_id();
+    bl_first_thread(first);
+    void *cpu = bl_thread_start(first, 0x400000);
     tls_callbacks(cpu, 1);
+    for (uint64_t i = 0; i < module_count; i++)
+        if (modules[i].at_start) bl_module_open(modules[i].name);
     exit((int)bl_callback(cpu, program->entry, 0, 0, 0, 0));
 }

@@ -67,6 +67,14 @@ static void call_later(struct notice n) {
     pthread_mutex_unlock(&notice_lock);
 }
 
+// How a device tells the program what became of it: a window's message, a
+// function of five arguments, or an event.
+void bl_sound_tell(uint32_t how, uint32_t callback, uint32_t handle, uint32_t instance, uint32_t message, uint32_t one, uint32_t two) {
+    if (how == 0x10000) post(callback, message, handle, one);
+    else if (how == 0x30000 && callback) call_later((struct notice){callback, handle, message, instance, one, two});
+    else if (how == 0x50000) x_SetEvent(callback);
+}
+
 // ---- Wave output --------------------------------------------------------------
 
 struct header { uint32_t data, length, recorded, user, flags, loops, next, reserved; };
@@ -78,6 +86,7 @@ struct wave {
     uint32_t callback, instance, how, handle;
     struct format format;
     bool paused, started;
+    float volume;
     // Headers that are being played, and how many copies of each are left.
     struct { struct header *header; int left; } pending[PENDING];
 };
@@ -85,6 +94,16 @@ struct wave {
 static struct wave *waves[WAVES];
 static pthread_mutex_t wave_lock = PTHREAD_MUTEX_INITIALIZER;
 #define WAVE 0x57000000
+// What the mixer makes of all of them.
+static float gain = 1;
+static void set_volume(struct wave *w) {
+    if (!muted()) AudioQueueSetParameter(w->queue, kAudioQueueParam_Volume, w->volume * gain);
+}
+void bl_wave_gain(float to) {
+    gain = to;
+    for (int i = 0; i < WAVES; i++)
+        if (waves[i]) set_volume(waves[i]);
+}
 
 static struct wave *wave(uint32_t h) { return h - WAVE < WAVES ? waves[h - WAVE] : NULL; }
 
@@ -137,6 +156,7 @@ int x_waveOutOpen(uint32_t *to, uint32_t device, const struct format *f, uint32_
         return 4;
     }
     if (muted()) AudioQueueSetParameter(w->queue, kAudioQueueParam_Volume, 0);
+    w->volume = 1, set_volume(w);
     waves[i] = w;
     *to = w->handle;
     tell(w, 0x3bb, 0);
@@ -163,6 +183,17 @@ int x_waveOutWrite(uint32_t h, struct header *header, uint32_t size) {
     pthread_mutex_lock(&wave_lock);
     int i = 0;
     while (i < PENDING && w->pending[i].header) i++;
+    // Less than a millisecond of sound, with nothing before it, has been played
+    // by the time anyone can look: programs try a device this way.
+    bool queued = false;
+    for (int n = 0; n < PENDING; n++) queued |= w->pending[n].header != NULL;
+    uint32_t a_millisecond = w->format.rate * w->format.channels * w->format.bits / 8 / 1000;
+    if (!queued && !w->paused && header->length < a_millisecond && !(header->flags & BEGIN_LOOP)) {
+        header->flags |= DONE;
+        tell(w, 0x3bd, bl_guest(header));
+        pthread_mutex_unlock(&wave_lock);
+        return 0;
+    }
     if (i == PENDING) {
         pthread_mutex_unlock(&wave_lock);
         return 7;
@@ -246,7 +277,7 @@ int x_waveOutGetPosition(uint32_t h, struct position *to, uint32_t size) {
 //= i32 waveOutSetVolume(i32, i32)
 int x_waveOutSetVolume(uint32_t h, uint32_t volume) {
     struct wave *w = wave(h);
-    if (w && !muted()) AudioQueueSetParameter(w->queue, kAudioQueueParam_Volume, (volume & 0xffff) / 65535.0);
+    if (w) w->volume = (volume & 0xffff) / 65535.0f, set_volume(w);
     return 0;
 }
 //= i32 waveOutGetVolume(i32, ptr)
@@ -256,12 +287,10 @@ int x_waveOutGetID(uint32_t h, uint32_t *to) { return *to = 0, wave(h) ? 0 : 5; 
 //= i32 waveOutGetErrorTextA(i32, ptr, i32)
 int x_waveOutGetErrorTextA(uint32_t error, char *to, uint32_t room) { return snprintf(to, room, "Sound error %u", error), 0; }
 
-// What there is no device for.
-//= i32 waveInGetNumDevs|midiInGetNumDevs|midiOutGetNumDevs|joyGetNumDevs|auxGetNumDevs|mixerGetNumDevs() => 0
-//= i32 joyGetPos(i32, ptr) => 167
-//= i32 joyGetPosEx(i32, ptr) => 167
-//= i32 joyGetDevCapsA(i32, ptr, i32) => 167
-//= i32 midiOutOpen(ptr, i32, i32, i32, i32) => 2
+// There are no auxiliary devices.
+//= i32 auxGetNumDevs() => 0
+//= i32 auxGetDevCapsA(i32, ptr, i32) => 2
+//= i32 auxSetVolume|auxGetVolume(i32, i32) => 2
 
 // ---- Whole sounds --------------------------------------------------------------
 

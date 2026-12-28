@@ -237,11 +237,11 @@ impl Lookup {
 
 /// Whether a DLL comes with Windows or a compiler, and not with the program.
 pub fn is_system(dll: &str) -> bool {
-    const DLLS: [&str; 40] = [
+    const DLLS: [&str; 42] = [
         "kernel32", "kernelbase", "ntdll", "user32", "advapi32", "shell32", "ole32", "winmm", "bcrypt", "bcryptprimitives",
         "ucrtbase", "ucrtbased", "msvcrt", "vcruntime140", "vcruntime140d", "vcruntime140_1", "cryptbase", "ws2_32",
         "wsock32", "version", "shlwapi", "synchronization", "gdi32", "gdiplus", "comctl32", "comdlg32", "dwmapi", "uxtheme", "opengl32", "glu32",
-        "oleaut32", "setupapi", "wtsapi32", "iphlpapi", "getuname", "powrprof", "d3d9", "d3d8", "dinput8", "dsound",
+        "oleaut32", "setupapi", "wtsapi32", "iphlpapi", "getuname", "powrprof", "d3d9", "d3d8", "dinput8", "dsound", "ddraw", "msacm32",
     ];
     let dll = dll.to_ascii_lowercase();
     let dll = dll.strip_suffix(".dll").unwrap_or(&dll);
@@ -255,7 +255,7 @@ fn in_memory(image: &Image) -> Option<(Pe, Vec<u8>)> {
     let base = image.segments.first().map(|s| s.addr).filter(|_| image.format == "PE")?;
     let mut pe = Pe::parse(&image.segments[0].bytes)?;
     let mut memory = Vec::new();
-    for s in &image.segments {
+    for s in image.segments.iter().filter(|s| s.addr < base + pe.size_of_image.max(1) as u64) {
         let at = (s.addr - base) as usize;
         memory.resize(memory.len().max(at + s.bytes.len()), 0);
         memory[at..at + s.bytes.len()].copy_from_slice(&s.bytes);
@@ -629,8 +629,9 @@ fn tables(image: &Image, libraries: &[Library], apis: Vec<Api>, identity: &str, 
         .map(|r| format!("[2 x i64] [i64 {}, i64 {}]", r.start, r.end))
         .collect();
     let base = image.segments.first().map_or(0, |s| s.addr);
-    let end = image.segments.iter().map(|s| s.range().end).max().unwrap_or(base);
     let headers = image.segments.first().and_then(|s| Pe::parse(&s.bytes));
+    let limit = headers.as_ref().map_or(u64::MAX, |pe| base + pe.size_of_image as u64);
+    let end = image.segments.iter().filter(|s| s.addr < limit).map(|s| s.range().end).max().unwrap_or(base);
     // Where the process has the image: for 32 bits, inside the guest's window.
     let window = if wide { 0 } else { macos::WINDOW };
     let tls = headers.and_then(|pe| pe.directory(pe::directory::TLS)).map_or(0, |d| window + base + d.0 as u64);
@@ -659,9 +660,49 @@ fn tables(image: &Image, libraries: &[Library], apis: Vec<Api>, identity: &str, 
         end - base,
     );
     if !wide {
-        return out;
+        return out + &module_tables(image, libraries);
     }
     out + &library_tables(libraries) + &identity::ir(identity, base, end - base)
+}
+
+/// The DLLs that 32-bit programs have in their image: where they are, whether
+/// they are to be started before the program, and what they export.
+fn module_tables(image: &Image, modules: &[Library]) -> String {
+    let mut strings = String::new();
+    let mut n = 0;
+    let mut string = |s: &str| {
+        n += 1;
+        let _ = writeln!(strings, "@bl.module{n} = private constant [{} x i8] c\"{}\\00\"", s.len() + 1, quote(s));
+        format!("@bl.module{n}")
+    };
+    let imported = imports(image);
+    let mut rows = Vec::new();
+    let mut exports = Vec::new();
+    for m in modules {
+        let name = string(&m.name);
+        let needed = imported.iter().any(|i| i.dll.eq_ignore_ascii_case(&m.name));
+        rows.push(format!(
+            "  {{ ptr, i32, i32, i32, i32 }} {{ ptr {name}, i32 {}, i32 {}, i32 {}, i32 {} }}",
+            m.base, m.size, m.entry, needed as u8
+        ));
+        for (ordinal, name, at) in &m.exports {
+            let name = name.as_ref().map_or("null".into(), |s| string(s));
+            exports.push(format!("  {{ ptr, i32, i32, i32 }} {{ ptr {name}, i32 {}, i32 {ordinal}, i32 {at} }}", m.base));
+        }
+    }
+    format!(
+        "{strings}@bl.modules = constant [{} x {{ ptr, i32, i32, i32, i32 }}] [\n{}\n]
+@bl.module_count = constant i64 {}
+@bl.module_exports = constant [{} x {{ ptr, i32, i32, i32 }}] [\n{}\n]
+@bl.module_export_count = constant i64 {}
+",
+        rows.len(),
+        rows.join(",\n"),
+        rows.len(),
+        exports.len(),
+        exports.join(",\n"),
+        exports.len(),
+    )
 }
 
 /// Which libraries to load, and what they export, for programs that ask.

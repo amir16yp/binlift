@@ -401,6 +401,15 @@ impl Walker<'_> {
                 let more = near.filter(admits_more).or_else(|| self.resolve_assuming(w, i).filter(admits_more));
                 Some(more.unwrap_or(r))
             }
+            // Nor need a constant index: a state machine enters its switch with
+            // the first state, and only the bounds check shows the others.
+            Some(r) if r.constant && i.pre.iter().chain(&i.body).any(|s| matches!(s, Stmt::Let(_, _, Expr::Load(_)))) => {
+                let admits_more = |n: &Resolved| !n.constant && n.bounded && r.targets.iter().all(|t| n.targets.contains(t));
+                let near = [NEAR_PATH, 6, 3, 2].into_iter().find_map(|steps| {
+                    self.path_assuming(w, i.at, HashMap::new(), steps).resolve(i).filter(admits_more)
+                });
+                Some(near.unwrap_or(r))
+            }
             r => r.or_else(|| self.resolve_assuming(w, i)),
         };
         let Some(r) = resolved else { return };
@@ -602,8 +611,11 @@ impl Walker<'_> {
     /// Targets of tables of code pointers in a Windows program, such as those
     /// of virtual functions and of what runs before `main`. Several in a row
     /// are no chance, so a function there need not begin like most do: it is
-    /// enough that it is aligned, after padding or a return. In what was
-    /// unpacked, code and data are one writable section and nothing is aligned.
+    /// enough that it is aligned, after padding, or that it comes right after a
+    /// return, as in libraries built to be small. A few empty slots do not end a
+    /// table: the lists of what the C library runs before `main` and at exit
+    /// have them. In what was unpacked, code and data are one writable section
+    /// and nothing is aligned.
     fn table_candidates(&self, in_code: &dyn Fn(u64) -> bool) -> Vec<CodeAddr> {
         const ENOUGH: usize = 3;
         if self.image.format != "PE" {
@@ -620,9 +632,19 @@ impl Walker<'_> {
                 || byte(2) == Some(0xeb)
                 || byte(5) == Some(0xe9)
         };
+        // A return just before, with or without bytes to take off the stack.
+        let returns_before = |at: u64| {
+            let Some(s) = self.image.segment(at) else { return false };
+            let n = (at - s.addr) as usize;
+            let byte = |back: usize| n.checked_sub(back).and_then(|i| s.bytes.get(i)).copied();
+            byte(1) == Some(0xc3) || byte(3) == Some(0xc2) && byte(1) == Some(0)
+        };
         let begins = |at: u64| {
             if unpacked(at) {
                 return ends_before(at);
+            }
+            if self.image.is_executable(at) && returns_before(at) {
+                return true;
             }
             let before = at.checked_sub(1).and_then(|a| {
                 let s = self.image.segment(a)?;
@@ -630,13 +652,28 @@ impl Walker<'_> {
             });
             at % 16 == 0 && self.image.is_executable(at) && matches!(before, Some(0x90 | 0xc3 | 0xcc))
         };
+        // Aligned, with padding before it that follows a return or a jump.
+        let after_padding = |at: u64| {
+            let Some(s) = self.image.segment(at) else { return false };
+            let mut n = (at - s.addr) as usize;
+            let padding = |n: usize| n > 0 && matches!(s.bytes.get(n - 1), Some(0x90 | 0xcc));
+            if at % 16 != 0 || !padding(n) {
+                return false;
+            }
+            while padding(n) {
+                n -= 1;
+            }
+            ends_before(s.addr + n as u64)
+        };
         let mut found = Vec::new();
         let mut run: Vec<u64> = Vec::new();
         let mut last = 0;
         let mut alone = Vec::new();
+        let mut empty = 0;
         let words = self.words().filter(|&(a, _)| !self.image.is_executable(a) || unpacked(a) && !in_code(a));
         for (at, word) in words.chain([(0, 0)]) {
-            if at != last + 4 || !self.image.is_executable(word) {
+            empty = if word == 0 { empty + 1 } else { 0 };
+            if at != last + 4 || !self.image.is_executable(word) && !(1..=4).contains(&empty) {
                 if run.len() >= ENOUGH {
                     found.extend(run.iter().filter(|&&t| begins(t)).map(|&t| self.arch.code_pointer(t)));
                 }
@@ -646,7 +683,9 @@ impl Walker<'_> {
                 run.push(word);
             }
             // Unpacked programs keep single pointers among other values.
-            if unpacked(at) && self.image.is_executable(word) && ends_before(word) {
+            // Elsewhere a single pointer is believed if what it points at is
+            // set off as compilers set functions off, whatever it begins with.
+            if self.image.is_executable(word) && (unpacked(at) && ends_before(word) || after_padding(word)) {
                 alone.push(self.arch.code_pointer(word));
             }
             last = at;

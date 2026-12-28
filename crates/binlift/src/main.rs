@@ -154,7 +154,10 @@ fn run_lift(file: &Path, dir: &Path, name: &Path, args: &LiftArgs) -> Result<()>
     entries.extend(database.iter().flat_map(|d| d.entries()));
     let options =
         Options { entries, pointers: vec![], scan_pointers: !args.no_pointer_scan, observe: args.observe, disc: args.disc.clone(), ..Default::default() };
-    let mut l = lift_with(&bytes, &options, &select_transforms(&args.undo)?, args.pdb.as_deref())?;
+    // A 32-bit program's DLLs are lifted with it.
+    let narrow = system.is_some() && lift_formats::pe::Pe::parse(&bytes).is_some_and(|pe| !pe.wide);
+    let together = if narrow { binlift::together(file, &bytes)? } else { vec![] };
+    let mut l = lift_with(&bytes, &options, &select_transforms(&args.undo)?, args.pdb.as_deref(), &together)?;
     if l.image.title.is_empty() {
         l.image.title = name.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     }

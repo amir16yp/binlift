@@ -30,6 +30,8 @@ pub fn fill(text: &str) -> String {
     set("xmm6", offset(ymm(6, 0)));
     set("budget", LAYOUT.budget_offset);
     set("depth", LAYOUT.depth_offset);
+    set("selectors", std::mem::offset_of!(lift_x86::state::State, sel) as u32);
+    set("gdt_base", std::mem::offset_of!(lift_x86::state::State, system.gdtr.base) as u32);
     set("x87", std::mem::offset_of!(lift_x86::state::State, fpu) as u32);
     out
 }

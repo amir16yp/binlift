@@ -41,3 +41,42 @@ extern int bl_argc __asm("_bl.argc");
 extern char **bl_argv __asm("_bl.argv");
 // A variable of a system library that the program imports.
 struct variable { uint32_t size, address; };
+// The DLLs that came with the program, by handle; see core.c.
+extern uint32_t bl_module_find(const char *) __asm("_bl32.module_find");
+extern uint32_t bl_module_open(const char *) __asm("_bl32.module_open");
+extern int bl_module_close(uint32_t) __asm("_bl32.module_close");
+extern uint32_t bl_module_export(uint32_t, const char *) __asm("_bl32.module_export");
+extern const char *bl_module_name(uint32_t) __asm("_bl32.module_name");
+
+// What DirectDraw (ddraw.m) and Direct3D on its surfaces (d3dim.m) share.
+struct dd_image {
+    uint32_t width, height, pitch, caps, serial;
+    // DDPIXELFORMAT
+    uint32_t flags, fourcc, bits, red, green, blue, alpha;
+    uint8_t *bytes;
+    const uint32_t *palette;        // 256 entries of red, green and blue, or none
+    uint32_t key[2];
+    int keyed;                      // whether it has a source color key
+};
+void bl_dd_image(void *surface, struct dd_image *to);
+void *bl_dd_face(void *surface, int number);     // of a cube map, or none
+// What may be done to a thread from outside it. Guest code runs in one thread at
+// a time, so a thread is stopped by not letting it take its turn.
+struct bl_control { int suspended; bool killed; };
+extern _Thread_local struct bl_control *bl_control;
+extern void (*bl_die_here)(void);
+void *bl_dd_surface(uint32_t face);             // the surface behind an interface
+void *bl_dd_attached(void *surface, uint32_t caps);
+void bl_dd_hold(void *surface);
+void bl_dd_release(void *surface);
+void bl_dd_wrote(void *surface);                // its memory was written
+void **bl_dd_slot(void *surface);               // for Direct3D to keep its own
+int bl_dd_query(void *object, const uint32_t *iid, uint32_t *to);
+void bl_dd_reference(void *object, int by);
+// Before the memory of a surface is read or written.
+void bl_d3d_sync(void *surface, int writes);
+void bl_d3d_gone(void *surface);
+void bl_d3d_fill_depth(void *surface, uint32_t value);
+// An interface of Direct3D asked of DirectDraw or of a surface of its own.
+int bl_d3d_query(void *object, int is_surface, const uint32_t *iid, uint32_t *to);
+uint64_t bl_callback6(void *cpu, uint64_t f, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t g);

@@ -9,16 +9,85 @@
 //= i32 wglMakeCurrent(i64, ptr)
 //= ptr wglGetCurrentContext()
 //= i64 wglGetCurrentDC()
-//= i32 wglShareLists(ptr, ptr) => 1
+//= i32 wglShareLists(ptr, ptr)
+//= i32 wglCopyContext(ptr, ptr, i32)
 //= ptr wglGetProcAddress(ptr)
 //= ptr wglGetExtensionsStringARB(i64)
 //= i32 wglSwapIntervalEXT(i32)
+//= i32 wglGetSwapIntervalEXT()
 //= i32 ChoosePixelFormat(i64, ptr) => 1
-//= i32 SetPixelFormat(i64, i32, ptr) => 1
-//= i32 GetPixelFormat(i64) => 1
 //= i32 DescribePixelFormat(i64, i32, i32, ptr)
 //= i32 SwapBuffers|wglSwapBuffers(i64) = w_SwapBuffers
 //
+//= void glColorSubTableEXT(i32, i32, i32, i32, i32, ptr) = glColorSubTableEXT
+//= void glColorTableEXT(i32, i32, i32, i32, i32, ptr) = glColorTableEXT
+//= void glCombinerInputNV(i32, i32, i32, i32, i32, i32) = glCombinerInputNV
+//= void glCombinerOutputNV(i32, i32, i32, i32, i32, i32, i32, i8, i8, i8) = glCombinerOutputNV
+//= void glCombinerParameterfNV(i32, float) = glCombinerParameterfNV
+//= void glCombinerParameterfvNV(i32, ptr) = glCombinerParameterfvNV
+//= void glCombinerParameteriNV(i32, i32) = glCombinerParameteriNV
+//= void glCombinerParameterivNV(i32, ptr) = glCombinerParameterivNV
+//= void glCombinerStageParameterfvNV(i32, i32, ptr) = glCombinerStageParameterfvNV
+//= void glFinalCombinerInputNV(i32, i32, i32, i32) = glFinalCombinerInputNV
+//= void glGetColorTableEXT(i32, i32, i32, ptr) = glGetColorTableEXT
+//= void glGetColorTableParameterfvEXT(i32, i32, ptr) = glGetColorTableParameterfvEXT
+//= void glGetColorTableParameterivEXT(i32, i32, ptr) = glGetColorTableParameterivEXT
+//= void glGetCombinerInputParameterfvNV(i32, i32, i32, i32, ptr) = glGetCombinerInputParameterfvNV
+//= void glGetCombinerInputParameterivNV(i32, i32, i32, i32, ptr) = glGetCombinerInputParameterivNV
+//= void glGetCombinerOutputParameterfvNV(i32, i32, i32, ptr) = glGetCombinerOutputParameterfvNV
+//= void glGetCombinerOutputParameterivNV(i32, i32, i32, ptr) = glGetCombinerOutputParameterivNV
+//= void glGetCombinerStageParameterfvNV(i32, i32, ptr) = glGetCombinerStageParameterfvNV
+//= void glGetFinalCombinerInputParameterfvNV(i32, i32, ptr) = glGetFinalCombinerInputParameterfvNV
+//= void glGetFinalCombinerInputParameterivNV(i32, i32, ptr) = glGetFinalCombinerInputParameterivNV
+//= void glLockArraysEXT(i32, i32) = glLockArraysEXT
+//= void glPNTrianglesfATI(i32, float) = glPNTrianglesfATI
+//= void glPNTrianglesfATIX(i32, float) = glPNTrianglesfATIX
+//= void glPNTrianglesiATI(i32, i32) = glPNTrianglesiATI
+//= void glPNTrianglesiATIX(i32, i32) = glPNTrianglesiATIX
+//= void glUnlockArraysEXT() = glUnlockArraysEXT
+//= i8 glAreTexturesResidentEXT(i32, ptr, ptr) = glAreTexturesResident
+//= void glArrayElementEXT(i32) = glArrayElement
+//= void glBindTextureEXT(i32, i32) = glBindTexture
+//= void glConvolutionFilter1DEXT(i32, i32, i32, i32, i32, ptr) = glConvolutionFilter1D
+//= void glConvolutionFilter2DEXT(i32, i32, i32, i32, i32, i32, ptr) = glConvolutionFilter2D
+//= void glConvolutionParameterfEXT(i32, i32, float) = glConvolutionParameterf
+//= void glConvolutionParameterfvEXT(i32, i32, ptr) = glConvolutionParameterfv
+//= void glConvolutionParameteriEXT(i32, i32, i32) = glConvolutionParameteri
+//= void glConvolutionParameterivEXT(i32, i32, ptr) = glConvolutionParameteriv
+//= void glCopyColorSubTableEXT(i32, i32, i32, i32, i32) = glCopyColorSubTable
+//= void glCopyConvolutionFilter1DEXT(i32, i32, i32, i32, i32) = glCopyConvolutionFilter1D
+//= void glCopyConvolutionFilter2DEXT(i32, i32, i32, i32, i32, i32) = glCopyConvolutionFilter2D
+//= void glCopyTexImage1DEXT(i32, i32, i32, i32, i32, i32, i32) = w_glCopyTexImage1D
+//= void glCopyTexImage2DEXT(i32, i32, i32, i32, i32, i32, i32, i32) = w_glCopyTexImage2D
+//= void glCopyTexSubImage1DEXT(i32, i32, i32, i32, i32, i32) = w_glCopyTexSubImage1D
+//= void glCopyTexSubImage2DEXT(i32, i32, i32, i32, i32, i32, i32, i32) = w_glCopyTexSubImage2D
+//= void glCopyTexSubImage3DEXT(i32, i32, i32, i32, i32, i32, i32, i32, i32) = w_glCopyTexSubImage3D
+//= void glDeleteTexturesEXT(i32, ptr) = glDeleteTextures
+//= void glDrawArraysEXT(i32, i32, i32) = glDrawArrays
+//= void glGenTexturesEXT(i32, ptr) = glGenTextures
+//= void glGetConvolutionFilterEXT(i32, i32, i32, ptr) = glGetConvolutionFilter
+//= void glGetConvolutionParameterfvEXT(i32, i32, ptr) = glGetConvolutionParameterfv
+//= void glGetConvolutionParameterivEXT(i32, i32, ptr) = glGetConvolutionParameteriv
+//= void glGetHistogramEXT(i32, i8, i32, i32, ptr) = glGetHistogram
+//= void glGetHistogramParameterfvEXT(i32, i32, ptr) = glGetHistogramParameterfv
+//= void glGetHistogramParameterivEXT(i32, i32, ptr) = glGetHistogramParameteriv
+//= void glGetMinmaxEXT(i32, i8, i32, i32, ptr) = glGetMinmax
+//= void glGetMinmaxParameterfvEXT(i32, i32, ptr) = glGetMinmaxParameterfv
+//= void glGetMinmaxParameterivEXT(i32, i32, ptr) = glGetMinmaxParameteriv
+//= void glGetPointervEXT(i32, ptr) = glGetPointerv
+//= void glGetSeparableFilterEXT(i32, i32, i32, ptr, ptr, ptr) = glGetSeparableFilter
+//= void glHistogramEXT(i32, i32, i32, i8) = glHistogram
+//= i8 glIsTextureEXT(i32) = glIsTexture
+//= void glMinmaxEXT(i32, i32, i8) = glMinmax
+//= void glPolygonOffsetEXT(float, float) = glPolygonOffset
+//= void glPrioritizeTexturesEXT(i32, ptr, ptr) = glPrioritizeTextures
+//= void glResetHistogramEXT(i32) = glResetHistogram
+//= void glResetMinmaxEXT(i32) = glResetMinmax
+//= void glSeparableFilter2DEXT(i32, i32, i32, i32, i32, i32, ptr, ptr) = glSeparableFilter2D
+//= void glTexImage3DEXT(i32, i32, i32, i32, i32, i32, i32, i32, i32, ptr) = glTexImage3D
+//= void glTexSubImage1DEXT(i32, i32, i32, i32, i32, i32, ptr) = glTexSubImage1D
+//= void glTexSubImage2DEXT(i32, i32, i32, i32, i32, i32, i32, i32, ptr) = glTexSubImage2D
+//= void glTexSubImage3DEXT(i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, ptr) = glTexSubImage3D
 //= void glAccum(i32, float) = glAccum
 //= void glActiveShaderProgram(i32, i32) = glActiveShaderProgram
 //= void glActiveStencilFaceEXT(i32) = glActiveStencilFaceEXT
@@ -47,8 +116,8 @@
 //= void glBindFragDataLocation(i32, i32, ptr) = glBindFragDataLocation
 //= void glBindFragDataLocationEXT(i32, i32, ptr) = glBindFragDataLocationEXT
 //= void glBindFragDataLocationIndexed(i32, i32, i32, ptr) = glBindFragDataLocationIndexed
-//= void glBindFramebuffer(i32, i32) = glBindFramebuffer
-//= void glBindFramebufferEXT(i32, i32) = glBindFramebufferEXT
+//= void glBindFramebuffer(i32, i32) = w_glBindFramebuffer
+//= void glBindFramebufferEXT(i32, i32) = w_glBindFramebufferEXT
 //= void glBindProgramARB(i32, i32) = glBindProgramARB
 //= void glBindProgramPipeline(i32) = glBindProgramPipeline
 //= void glBindRenderbuffer(i32, i32) = glBindRenderbuffer
@@ -173,12 +242,12 @@
 //= void glCopyColorTable(i32, i32, i32, i32, i32) = glCopyColorTable
 //= void glCopyConvolutionFilter1D(i32, i32, i32, i32, i32) = glCopyConvolutionFilter1D
 //= void glCopyConvolutionFilter2D(i32, i32, i32, i32, i32, i32) = glCopyConvolutionFilter2D
-//= void glCopyPixels(i32, i32, i32, i32, i32) = glCopyPixels
-//= void glCopyTexImage1D(i32, i32, i32, i32, i32, i32, i32) = glCopyTexImage1D
-//= void glCopyTexImage2D(i32, i32, i32, i32, i32, i32, i32, i32) = glCopyTexImage2D
-//= void glCopyTexSubImage1D(i32, i32, i32, i32, i32, i32) = glCopyTexSubImage1D
-//= void glCopyTexSubImage2D(i32, i32, i32, i32, i32, i32, i32, i32) = glCopyTexSubImage2D
-//= void glCopyTexSubImage3D(i32, i32, i32, i32, i32, i32, i32, i32, i32) = glCopyTexSubImage3D
+//= void glCopyPixels(i32, i32, i32, i32, i32) = w_glCopyPixels
+//= void glCopyTexImage1D(i32, i32, i32, i32, i32, i32, i32) = w_glCopyTexImage1D
+//= void glCopyTexImage2D(i32, i32, i32, i32, i32, i32, i32, i32) = w_glCopyTexImage2D
+//= void glCopyTexSubImage1D(i32, i32, i32, i32, i32, i32) = w_glCopyTexSubImage1D
+//= void glCopyTexSubImage2D(i32, i32, i32, i32, i32, i32, i32, i32) = w_glCopyTexSubImage2D
+//= void glCopyTexSubImage3D(i32, i32, i32, i32, i32, i32, i32, i32, i32) = w_glCopyTexSubImage3D
 //= i32 glCreateProgram() = glCreateProgram
 //= i32 glCreateShader(i32) = glCreateShader
 //= i32 glCreateShaderProgramv(i32, i32, ptr) = glCreateShaderProgramv
@@ -223,7 +292,7 @@
 //= void glDrawArraysIndirect(i32, ptr) = glDrawArraysIndirect
 //= void glDrawArraysInstanced(i32, i32, i32, i32) = glDrawArraysInstanced
 //= void glDrawArraysInstancedARB(i32, i32, i32, i32) = glDrawArraysInstancedARB
-//= void glDrawBuffer(i32) = glDrawBuffer
+//= void glDrawBuffer(i32) = w_glDrawBuffer
 //= void glDrawBuffers(i32, ptr) = glDrawBuffers
 //= void glDrawBuffersARB(i32, ptr) = glDrawBuffersARB
 //= void glDrawElementArrayAPPLE(i32, i32, i32) = glDrawElementArrayAPPLE
@@ -788,8 +857,8 @@
 //= void glRasterPos4iv(ptr) = glRasterPos4iv
 //= void glRasterPos4s(s16, s16, s16, s16) = glRasterPos4s
 //= void glRasterPos4sv(ptr) = glRasterPos4sv
-//= void glReadBuffer(i32) = glReadBuffer
-//= void glReadPixels(i32, i32, i32, i32, i32, i32, ptr) = glReadPixels
+//= void glReadBuffer(i32) = w_glReadBuffer
+//= void glReadPixels(i32, i32, i32, i32, i32, i32, ptr) = w_glReadPixels
 //= void glRectd(double, double, double, double) = glRectd
 //= void glRectdv(ptr, ptr) = glRectdv
 //= void glRectf(float, float, float, float) = glRectf
@@ -1302,17 +1371,82 @@
 
 #define GL_SILENCE_DEPRECATION 1
 #include "windows_api.h"
+#import <OpenGL/glu.h>
+#import <CoreText/CoreText.h>
+#import <IOSurface/IOSurface.h>
+#import <OpenGL/CGLIOSurface.h>
 #import <OpenGL/gl3.h>
 
 extern NSView *w_window_surface(handle window);
 // The function of that name in the table of all of them, as GetProcAddress.
 extern void *bl_function(const char *) __asm("_process.gl_function");
 
+// The pixel formats: all of 32 bits with 24 of depth and 8 of stencil, and with
+// as many samples of each pixel as this says. The first is listed again at the
+// end, as games that go through the list are known to stop before it.
+static int samples_of[8];
+static int format_count(void) {
+    static int count;
+    if (count) return count;
+    samples_of[count++] = 0;
+    for (int n = 2; n <= 8; n *= 2) {
+        NSOpenGLPixelFormatAttribute attributes[] = {NSOpenGLPFAAccelerated, NSOpenGLPFAMultisample, NSOpenGLPFASampleBuffers, 1,
+                                                     NSOpenGLPFASamples, n, 0};
+        NSOpenGLPixelFormat *format = [[NSOpenGLPixelFormat alloc] initWithAttributes:attributes];
+        GLint got = 0;
+        [format getValues:&got forAttribute:NSOpenGLPFASamples forVirtualScreen:0];
+        if (got == n) samples_of[count++] = n;
+        [format release];
+    }
+    samples_of[count++] = 0;
+    return count;
+}
+static int samples_in(int format) { return format > 0 && format <= format_count() ? samples_of[format - 1] : 0; }
+
+// An offscreen surface. To the program its number is the handle. macOS has no
+// pixel buffers any more, so each face and level is a surface in memory that any
+// context can draw into through a framebuffer object.
+struct pbuffer {
+    bool used;
+    IOSurfaceRef surfaces[6][13];
+    int width, height, texture_format, target, mipmap, level, face, samples;
+    handle dc;
+};
+#define PBUFFERS 64
+static struct pbuffer pbuffers[PBUFFERS];
+static struct pbuffer *pbuffer_of(uint64_t h) { return h && h < PBUFFERS && pbuffers[h].used ? &pbuffers[h] : NULL; }
+static struct pbuffer *pbuffer_at(handle dc) {
+    for (int i = 1; dc && i < PBUFFERS; i++)
+        if (pbuffers[i].used && pbuffers[i].dc == dc) return &pbuffers[i];
+    return NULL;
+}
+
+// The format that the program set for each window.
+static struct { handle window; int format; } chosen[64];
+static int format_at(handle dc) {
+    struct dc *d = object_of(dc, DC);
+    if (pbuffer_at(dc)) return 1;
+    for (int i = 0; d && i < 64; i++)
+        if (chosen[i].window == d->window) return chosen[i].format;
+    return 0;
+}
+
 @interface LiftedContext : NSObject {
 @public
     NSOpenGLContext *gl;
-    handle dc;
+    handle dc, read;
     NSRect frame;
+    int samples;
+    bool sized;
+    GLint backing[2];
+    // The framebuffer that stands for each pixel buffer, with its color and
+    // depth, and one more that pixel buffers are copied from.
+    // Of one with several samples a pixel, `many` is what is drawn into, and
+    // what comes of it is put into `fbo` before anything reads it.
+    struct view { GLuint fbo, color, depth, many, many_color; int width, height; } views[64], copy;
+    struct view *unresolved;
+    // That of the pixel buffer being drawn into, or 0 for the window.
+    GLuint standing;
 }
 @end
 @implementation LiftedContext
@@ -1320,15 +1454,17 @@ extern void *bl_function(const char *) __asm("_process.gl_function");
 
 static _Thread_local LiftedContext *current;
 
-static LiftedContext *new_context(NSOpenGLPixelFormatAttribute profile, LiftedContext *share) {
+static LiftedContext *new_context(NSOpenGLPixelFormatAttribute profile, LiftedContext *share, int samples) {
     NSOpenGLPixelFormatAttribute attributes[] = {
         NSOpenGLPFAOpenGLProfile, profile,
         NSOpenGLPFAAccelerated, NSOpenGLPFADoubleBuffer,
-        NSOpenGLPFAColorSize, 24, NSOpenGLPFAAlphaSize, 8, NSOpenGLPFADepthSize, 24, NSOpenGLPFAStencilSize, 8, 0,
+        NSOpenGLPFAColorSize, 24, NSOpenGLPFAAlphaSize, 8, NSOpenGLPFADepthSize, 24, NSOpenGLPFAStencilSize, 8,
+        samples ? NSOpenGLPFAMultisample : 0, NSOpenGLPFASampleBuffers, 1, NSOpenGLPFASamples, samples, 0,
     };
     NSOpenGLPixelFormat *format = [[NSOpenGLPixelFormat alloc] initWithAttributes:attributes];
     if (!format) return nil;
     LiftedContext *c = [LiftedContext new];
+    c->samples = samples;
     c->gl = [[NSOpenGLContext alloc] initWithFormat:format shareContext:share ? share->gl : nil];
     [format release];
     return c->gl ? c : nil;
@@ -1336,7 +1472,7 @@ static LiftedContext *new_context(NSOpenGLPixelFormatAttribute profile, LiftedCo
 
 void *w_wglCreateContext(handle dc) {
     @autoreleasepool {
-        return new_context(NSOpenGLProfileVersionLegacy, nil);
+        return new_context(NSOpenGLProfileVersionLegacy, nil, samples_in(format_at(dc)));
     }
 }
 // Attributes: 0x2091 is the major version, 0x9126 the profile, of which 2 is
@@ -1351,7 +1487,7 @@ void *w_wglCreateContextAttribsARB(handle dc, void *share, const int *attributes
         NSOpenGLPixelFormatAttribute p = major < 3 || profile == 2 ? NSOpenGLProfileVersionLegacy
                                          : major == 3           ? NSOpenGLProfileVersion3_2Core
                                                                 : NSOpenGLProfileVersion4_1Core;
-        LiftedContext *c = major > 4 || (major == 4 && profile == 2) ? nil : new_context(p, share);
+        LiftedContext *c = major > 4 || (major == 4 && profile == 2) ? nil : new_context(p, share, samples_in(format_at(dc)));
         if (!c) bl_error(0x2095);
         return c;
     }
@@ -1368,11 +1504,99 @@ int w_wglDeleteContext(LiftedContext *c) {
     return 1;
 }
 
-// The view that covers the window's client area, sized as it is now.
-static void follow(LiftedContext *c) {
-    struct dc *d = object_of(c->dc, DC);
+static int level_size(int size, int level) { return size >> level > 1 ? size >> level : 1; }
+
+// The surface of a face and level becomes the color of a framebuffer.
+static void color_from(LiftedContext *c, struct view *v, struct pbuffer *p, int face, int level) {
+    if (!p->surfaces[face][level]) {
+        NSDictionary *as = @{(id)kIOSurfaceWidth: @(level_size(p->width, level)), (id)kIOSurfaceHeight: @(level_size(p->height, level)),
+                             (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA')};
+        p->surfaces[face][level] = IOSurfaceCreate((CFDictionaryRef)as);
+    }
+    if (!v->fbo) glGenFramebuffers(1, &v->fbo), glGenTextures(1, &v->color);
+    GLint bound = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_RECTANGLE_ARB, &bound);
+    glBindTexture(GL_TEXTURE_RECTANGLE_ARB, v->color);
+    CGLTexImageIOSurface2D(c->gl.CGLContextObj, GL_TEXTURE_RECTANGLE_ARB, GL_RGBA, level_size(p->width, level),
+                           level_size(p->height, level), GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, p->surfaces[face][level], 0);
+    glBindTexture(GL_TEXTURE_RECTANGLE_ARB, bound);
+    glBindFramebuffer(GL_FRAMEBUFFER, v->fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_RECTANGLE_ARB, v->color, 0);
+}
+
+static void resolve(LiftedContext *c) {
+    struct view *v = c ? c->unresolved : NULL;
+    if (!v) return;
+    GLint read = 0, draw = 0;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+    GLboolean clipped = glIsEnabled(GL_SCISSOR_TEST);
+    glDisable(GL_SCISSOR_TEST);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, v->many);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, v->fbo);
+    glBlitFramebuffer(0, 0, v->width, v->height, 0, 0, v->width, v->height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
+    if (clipped) glEnable(GL_SCISSOR_TEST);
+}
+
+// Draws from now on into what belongs to a device context: a pixel buffer, or
+// the view that covers its window's client area, sized as it is now.
+extern int w_GetClientRect(handle, rect *);
+static void attach(LiftedContext *c, handle dc) {
+    resolve(c);
+    c->unresolved = NULL;
+    struct pbuffer *p = pbuffer_at(dc);
+    if (p) {
+        struct view *v = &c->views[p - pbuffers];
+        color_from(c, v, p, p->face, p->level);
+        int w = level_size(p->width, p->level), h = level_size(p->height, p->level);
+        if (v->width != w || v->height != h) {
+            GLint bound = 0;
+            glGetIntegerv(GL_RENDERBUFFER_BINDING, &bound);
+            if (!v->depth) glGenRenderbuffers(1, &v->depth);
+            glBindRenderbuffer(GL_RENDERBUFFER, v->depth);
+            if (p->samples) {
+                if (!v->many) glGenFramebuffers(1, &v->many), glGenRenderbuffers(1, &v->many_color);
+                glRenderbufferStorageMultisample(GL_RENDERBUFFER, p->samples, GL_DEPTH24_STENCIL8, w, h);
+                glBindFramebuffer(GL_FRAMEBUFFER, v->many);
+                glBindRenderbuffer(GL_RENDERBUFFER, v->many_color);
+                glRenderbufferStorageMultisample(GL_RENDERBUFFER, p->samples, GL_RGBA8, w, h);
+                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, v->many_color);
+            } else {
+                glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, w, h);
+            }
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, v->depth);
+            glBindRenderbuffer(GL_RENDERBUFFER, bound);
+            v->width = w, v->height = h;
+        }
+        if (p->samples) {
+            glBindFramebuffer(GL_FRAMEBUFFER, v->many);
+            c->unresolved = v;
+        }
+        c->standing = p->samples ? v->many : v->fbo;
+        return;
+    }
+    if (c->standing) {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        c->standing = 0;
+    }
+    struct dc *d = object_of(dc, DC);
     NSView *view = d ? w_window_surface(d->window) : nil;
     if (!view) return;
+    // What is drawn into has the size that the program counts in, whatever
+    // size that is shown at.
+    rect area = {0};
+    w_GetClientRect(d->window, &area);
+    if (area.right > 0 && area.bottom > 0) {
+        GLint size[2] = {area.right, area.bottom};
+        if (size[0] != c->backing[0] || size[1] != c->backing[1]) {
+            c->backing[0] = size[0], c->backing[1] = size[1];
+            CGLSetParameter(c->gl.CGLContextObj, kCGLCPSurfaceBackingSize, size);
+            CGLEnable(c->gl.CGLContextObj, kCGLCESurfaceBackingSize);
+            c->frame = NSZeroRect;
+        }
+    }
     if (c->gl.view != view) {
         c->gl.view = view;
         c->frame = view.frame;
@@ -1382,54 +1606,384 @@ static void follow(LiftedContext *c) {
         [c->gl update];
     }
 }
-int w_wglMakeCurrent(handle dc, LiftedContext *c) {
+static void follow(LiftedContext *c) { attach(c, c->dc); }
+
+static handle own_dc(handle dc) {
+    if (pbuffer_at(dc)) return dc;
+    struct dc *d = object_of(dc, DC);
+    return d ? new_dc(d->bitmap, d->origin, d->limits, d->window) : 0;
+}
+static int make_current(handle draw, handle read, LiftedContext *c) {
     @autoreleasepool {
+        // What was drawn offscreen is to be there for those that read it.
+        if (current) resolve(current), glFlush();
         if (!c) {
             [NSOpenGLContext clearCurrentContext];
             current = nil;
             return 1;
         }
-        struct dc *d = object_of(dc, DC);
-        if (!d) {
+        handle mine = own_dc(draw), other = read == draw ? mine : own_dc(read);
+        if (!mine || !other) {
             bl_error(6);
             return 0;
         }
-        c->dc = new_dc(d->bitmap, d->origin, d->limits, d->window);
+        c->dc = mine, c->read = other;
         current = c;
         [c->gl makeCurrentContext];
         follow(c);
-        // The first size of the viewport is the window's.
-        static bool sized;
-        if (!sized && c->gl.view) {
-            sized = true;
-            NSSize s = [c->gl.view convertRectToBacking:c->gl.view.bounds].size;
-            glViewport(0, 0, s.width, s.height);
+        // The first size of a context's viewport is that of what it draws into.
+        if (!c->sized) {
+            struct pbuffer *p = pbuffer_at(mine);
+            if (p) {
+                c->sized = true;
+                glViewport(0, 0, p->width, p->height);
+                glScissor(0, 0, p->width, p->height);
+            } else if (c->gl.view) {
+                c->sized = true;
+                NSSize size = c->backing[0] ? NSMakeSize(c->backing[0], c->backing[1])
+                                            : [c->gl.view convertRectToBacking:c->gl.view.bounds].size;
+                glViewport(0, 0, size.width, size.height);
+                glScissor(0, 0, size.width, size.height);
+            }
         }
         return 1;
     }
 }
+int w_wglMakeCurrent(handle dc, LiftedContext *c) { return make_current(dc, dc, c); }
+// The second context has as yet no objects of its own: it is made again, as one
+// that shares those of the first.
+int w_wglShareLists(LiftedContext *a, LiftedContext *b) {
+    if (!a || !b) return 0;
+    @autoreleasepool {
+        NSOpenGLContext *made = [[NSOpenGLContext alloc] initWithFormat:b->gl.pixelFormat shareContext:a->gl];
+        if (!made) return 0;
+        [b->gl clearDrawable];
+        [b->gl release];
+        b->gl = made;
+        memset(b->views, 0, sizeof b->views);
+        memset(&b->copy, 0, sizeof b->copy);
+        b->unresolved = NULL;
+        b->standing = 0;
+        b->backing[0] = b->backing[1] = 0;
+        if (b == current) {
+            [made makeCurrentContext];
+            b->frame = NSZeroRect;
+            follow(b);
+        }
+        return 1;
+    }
+}
+int w_wglCopyContext(LiftedContext *from, LiftedContext *to, uint32_t mask) {
+    if (!from || !to) return 0;
+    [to->gl copyAttributesFromContext:from->gl withMask:mask];
+    return 1;
+}
 void *w_wglGetCurrentContext(void) { return current; }
 handle w_wglGetCurrentDC(void) { return current ? current->dc : 0; }
+
+// For tests: what was drawn, which the snapshot of a window does not show.
+extern int bl_snapshot_taken;
+static void snapshot_frame(void) {
+    const char *file = getenv("BINLIFT_SNAPSHOT");
+    static double last;
+    double now = CFAbsoluteTimeGetCurrent();
+    if (!file || now - last < 1) return;
+    last = now;
+    bl_snapshot_taken = 1;
+    // Read it as it is about to be shown, whatever is bound for reading.
+    GLint view[4], framebuffer, buffer, pack, length, rows, skip, align;
+    glGetIntegerv(GL_VIEWPORT, view);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &framebuffer);
+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack);
+    glGetIntegerv(GL_PACK_ROW_LENGTH, &length), glGetIntegerv(GL_PACK_SKIP_ROWS, &rows);
+    glGetIntegerv(GL_PACK_SKIP_PIXELS, &skip), glGetIntegerv(GL_PACK_ALIGNMENT, &align);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glGetIntegerv(GL_READ_BUFFER, &buffer);
+    glReadBuffer(GL_BACK);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 0), glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, 0), glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    GLint backing[2] = {0, 0};
+    CGLGetParameter(CGLGetCurrentContext(), kCGLCPSurfaceBackingSize, backing);
+    int width = backing[0] > 0 ? backing[0] : view[0] + view[2], height = backing[1] > 0 ? backing[1] : view[1] + view[3];
+    uint8_t *pixels = width > 0 && height > 0 ? malloc((size_t)width * height * 4) : NULL;
+    if (pixels) {
+        glReadPixels(0, 0, width, height, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, pixels);
+        CGColorSpaceRef colors = CGColorSpaceCreateDeviceRGB();
+        CGContextRef cg = CGBitmapContextCreate(NULL, width, height, 8, width * 4, colors,
+                                                kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaNoneSkipFirst);
+        for (int y = 0; y < height; y++)   // the first row is the bottom one
+            memcpy((uint8_t *)CGBitmapContextGetData(cg) + (size_t)y * width * 4, pixels + (size_t)(height - 1 - y) * width * 4, (size_t)width * 4);
+        CGImageRef image = CGBitmapContextCreateImage(cg);
+        NSBitmapImageRep *rep = [[[NSBitmapImageRep alloc] initWithCGImage:image] autorelease];
+        [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:@(file) atomically:YES];
+        CGImageRelease(image), CGContextRelease(cg), CGColorSpaceRelease(colors);
+        free(pixels);
+    }
+    glReadBuffer(buffer);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, pack);
+    glPixelStorei(GL_PACK_ROW_LENGTH, length), glPixelStorei(GL_PACK_SKIP_ROWS, rows);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, skip), glPixelStorei(GL_PACK_ALIGNMENT, align);
+}
 
 int w_SwapBuffers(handle dc) {
     if (!current) return 0;
     @autoreleasepool {
-        follow(current);
+        if (pbuffer_at(dc)) {
+            resolve(current);
+            glFlush();
+            return 1;
+        }
+        if (!pbuffer_at(current->dc)) follow(current);
+        snapshot_frame();
         [current->gl flushBuffer];
         return 1;
     }
+}
+
+// ---- Reading from another surface than is drawn into ----------------------------------
+
+// OpenGL on macOS has one surface at a time, so the one to read from takes the
+// place of the other while it is read.
+static bool apart(void) { return current && current->read != current->dc; }
+// Set while what is read is not what is drawn into.
+static _Thread_local GLint reading_instead;
+static void from_read(void) {
+    if (!current) return;
+    if (apart()) {
+        glFlush();
+        attach(current, current->read);
+    }
+    // Samples are not read one by one: what comes of them is.
+    GLint bound = 0;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &bound);
+    if (current->unresolved && bound == (GLint)current->unresolved->many) {
+        resolve(current);
+        reading_instead = bound;
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, current->unresolved->fbo);
+    }
+}
+static void to_draw(void) {
+    if (!current) return;
+    if (reading_instead) glBindFramebuffer(GL_READ_FRAMEBUFFER, reading_instead), reading_instead = 0;
+    if (!apart()) return;
+    glFlush();
+    attach(current, current->dc);
+}
+void w_glReadPixels(int x, int y, int w, int h, uint32_t format, uint32_t type, void *to) {
+    from_read();
+    glReadPixels(x, y, w, h, format, type, to);
+    to_draw();
+}
+void w_glCopyTexImage1D(uint32_t target, int level, uint32_t internal, int x, int y, int w, int border) {
+    from_read();
+    glCopyTexImage1D(target, level, internal, x, y, w, border);
+    to_draw();
+}
+void w_glCopyTexImage2D(uint32_t target, int level, uint32_t internal, int x, int y, int w, int h, int border) {
+    from_read();
+    glCopyTexImage2D(target, level, internal, x, y, w, h, border);
+    to_draw();
+}
+void w_glCopyTexSubImage1D(uint32_t target, int level, int to, int x, int y, int w) {
+    from_read();
+    glCopyTexSubImage1D(target, level, to, x, y, w);
+    to_draw();
+}
+void w_glCopyTexSubImage2D(uint32_t target, int level, int to_x, int to_y, int x, int y, int w, int h) {
+    from_read();
+    glCopyTexSubImage2D(target, level, to_x, to_y, x, y, w, h);
+    to_draw();
+}
+void w_glCopyTexSubImage3D(uint32_t target, int level, int to_x, int to_y, int to_z, int x, int y, int w, int h) {
+    from_read();
+    glCopyTexSubImage3D(target, level, to_x, to_y, to_z, x, y, w, h);
+    to_draw();
+}
+void w_glCopyPixels(int x, int y, int w, int h, uint32_t what) {
+    if (!apart() || w <= 0 || h <= 0) {
+        glCopyPixels(x, y, w, h, what);
+        return;
+    }
+    uint32_t format = what == GL_COLOR ? GL_RGBA : what == GL_DEPTH ? GL_DEPTH_COMPONENT : GL_STENCIL_INDEX;
+    uint32_t type = what == GL_DEPTH ? GL_FLOAT : GL_UNSIGNED_BYTE;
+    void *pixels = malloc((size_t)w * h * 4);
+    glPushClientAttrib(GL_CLIENT_PIXEL_STORE_BIT);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1), glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1), glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    w_glReadPixels(x, y, w, h, format, type, pixels);
+    glDrawPixels(w, h, format, type, pixels);
+    glPopClientAttrib();
+    free(pixels);
+}
+// While a pixel buffer is drawn into, the names of the window and its buffers
+// are those of the framebuffer that stands for it.
+static GLenum buffer_name(GLenum mode, GLenum target) {
+    GLint bound = 0;
+    glGetIntegerv(target, &bound);
+    if (!current || !current->standing || bound != (GLint)current->standing || mode < GL_FRONT_LEFT || mode > GL_FRONT_AND_BACK)
+        return mode;
+    return GL_COLOR_ATTACHMENT0;
+}
+void w_glDrawBuffer(uint32_t mode) { glDrawBuffer(buffer_name(mode, GL_DRAW_FRAMEBUFFER_BINDING)); }
+void w_glReadBuffer(uint32_t mode) { glReadBuffer(buffer_name(mode, GL_READ_FRAMEBUFFER_BINDING)); }
+void w_glBindFramebuffer(uint32_t target, uint32_t name) {
+    glBindFramebuffer(target, !name && current ? current->standing : name);
+}
+void w_glBindFramebufferEXT(uint32_t target, uint32_t name) {
+    glBindFramebufferEXT(target, !name && current ? current->standing : name);
+}
+//= i32 wglMakeContextCurrentARB|wglMakeContextCurrentEXT(i64, i64, ptr) = w_wglMakeContextCurrentARB
+int w_wglMakeContextCurrentARB(handle draw, handle read, LiftedContext *c) { return make_current(draw, read, c); }
+//= i64 wglGetCurrentReadDCARB|wglGetCurrentReadDCEXT() = w_wglGetCurrentReadDCARB
+handle w_wglGetCurrentReadDCARB(void) { return current ? current->read : 0; }
+
+// ---- Pixel buffers, and drawing into textures ---------------------------------
+
+extern handle w_CreateCompatibleDC(handle);
+extern int w_DeleteDC(handle);
+
+//= i64 wglCreatePbufferARB|wglCreatePbufferEXT(i64, i32, i32, i32, ptr) = w_wglCreatePbufferARB
+uint64_t w_wglCreatePbufferARB(handle dc, int format, int width, int height, const int *attributes) {
+    struct pbuffer p = {.width = width, .height = height, .texture_format = 0x2077, .target = 0x207B};
+    for (const int *a = attributes; a && *a; a += 2) {
+        if (a[0] == 0x2072) p.texture_format = a[1];
+        if (a[0] == 0x2073) p.target = a[1];
+        if (a[0] == 0x2074) p.mipmap = a[1];
+    }
+    if (width < 1 || height < 1 || width > 4096 || height > 4096 || format < 1 || format > format_count()) {
+        bl_error(13);
+        return 0;
+    }
+    for (int i = 1; i < PBUFFERS; i++) {
+        if (pbuffers[i].used) continue;
+        p.used = true, p.samples = samples_in(format);
+        pbuffers[i] = p;
+        return i;
+    }
+    bl_error(1450);
+    return 0;
+}
+//= i64 wglGetPbufferDCARB|wglGetPbufferDCEXT(i64) = w_wglGetPbufferDCARB
+handle w_wglGetPbufferDCARB(uint64_t h) {
+    struct pbuffer *p = pbuffer_of(h);
+    if (!p) return 0;
+    if (!p->dc) p->dc = w_CreateCompatibleDC(0);
+    return p->dc;
+}
+//= i32 wglReleasePbufferDCARB|wglReleasePbufferDCEXT(i64, i64) = w_wglReleasePbufferDCARB
+int w_wglReleasePbufferDCARB(uint64_t h, handle dc) {
+    struct pbuffer *p = pbuffer_of(h);
+    if (!p || !dc || p->dc != dc) return 0;
+    w_DeleteDC(dc);
+    p->dc = 0;
+    return 1;
+}
+//= i32 wglDestroyPbufferARB|wglDestroyPbufferEXT(i64) = w_wglDestroyPbufferARB
+int w_wglDestroyPbufferARB(uint64_t h) {
+    struct pbuffer *p = pbuffer_of(h);
+    if (!p) return 0;
+    if (p->dc) w_DeleteDC(p->dc);
+    for (int face = 0; face < 6; face++)
+        for (int level = 0; level < 13; level++)
+            if (p->surfaces[face][level]) CFRelease(p->surfaces[face][level]);
+    if (current) {
+        int i = p - pbuffers;
+        struct view *v = &current->views[i];
+        if (current->standing && (current->standing == v->fbo || current->standing == v->many))
+            glBindFramebuffer(GL_FRAMEBUFFER, 0), current->standing = 0;
+        if (current->unresolved == v) current->unresolved = NULL;
+        glDeleteFramebuffers(1, &v->many), glDeleteRenderbuffers(1, &v->many_color);
+        glDeleteFramebuffers(1, &v->fbo), glDeleteTextures(1, &v->color), glDeleteRenderbuffers(1, &v->depth);
+        *v = (struct view){0};
+    }
+    *p = (struct pbuffer){0};
+    return 1;
+}
+//= i32 wglQueryPbufferARB|wglQueryPbufferEXT(i64, i32, ptr) = w_wglQueryPbufferARB
+int w_wglQueryPbufferARB(uint64_t h, int what, int *to) {
+    struct pbuffer *p = pbuffer_of(h);
+    if (!p) return 0;
+    switch (what) {
+    case 0x2034: *to = p->width; break;
+    case 0x2035: *to = p->height; break;
+    case 0x2036: *to = 0; break;                      // its contents are never lost
+    case 0x2072: *to = p->texture_format; break;
+    case 0x2073: *to = p->target; break;
+    case 0x2074: *to = p->mipmap; break;
+    case 0x207B: *to = p->level; break;
+    case 0x207C: *to = 0x207D + p->face; break;
+    default: return 0;
+    }
+    return 1;
+}
+//= i32 wglSetPbufferAttribARB(i64, ptr)
+int w_wglSetPbufferAttribARB(uint64_t h, const int *attributes) {
+    struct pbuffer *p = pbuffer_of(h);
+    if (!p) return 0;
+    for (const int *a = attributes; a && *a; a += 2) {
+        if (a[0] == 0x207B && a[1] >= 0 && a[1] < 13) p->level = a[1];
+        if (a[0] == 0x207C && a[1] >= 0x207D && a[1] <= 0x2082) p->face = a[1] - 0x207D;
+    }
+    if (current && current->dc == p->dc) {
+        glFlush();
+        follow(current);
+    }
+    return 1;
+}
+// What was drawn into the pixel buffer becomes the image of the texture that is
+// bound: all the faces and levels that were drawn are copied into it.
+//= i32 wglBindTexImageARB(i64, i32)
+int w_wglBindTexImageARB(uint64_t h, int buffer) {
+    struct pbuffer *p = pbuffer_of(h);
+    if (!p || !current || p->texture_format == 0x2077) return 0;
+    GLint read = 0;
+    resolve(current);
+    glFlush();
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+    GLint draw = 0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+    GLenum internal = p->texture_format == 0x2075 ? GL_RGB : GL_RGBA;
+    for (int face = 0; face < (p->target == 0x2078 ? 6 : 1); face++)
+        for (int level = 0; level < (p->mipmap ? 13 : 1); level++) {
+            if (!p->surfaces[face][level]) continue;
+            color_from(current, &current->copy, p, face, level);
+            int w = level_size(p->width, level), h = level_size(p->height, level);
+            if (p->target == 0x2079)
+                glCopyTexImage1D(GL_TEXTURE_1D, level, internal, 0, 0, w, 0);
+            else
+                glCopyTexImage2D(p->target == 0x2078 ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + face : GL_TEXTURE_2D, level, internal, 0, 0,
+                                 w, h, 0);
+        }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
+    return 1;
+}
+// The texture keeps the image until the program gives it another.
+//= i32 wglReleaseTexImageARB(i64, i32)
+int w_wglReleaseTexImageARB(uint64_t h, int buffer) { return pbuffer_of(h) != NULL; }
+
+int w_wglGetSwapIntervalEXT(void) {
+    GLint interval = 0;
+    [current->gl getValues:&interval forParameter:NSOpenGLContextParameterSwapInterval];
+    return interval;
 }
 int w_wglSwapIntervalEXT(int interval) {
     GLint v = interval;
     [current->gl setValues:&v forParameter:NSOpenGLContextParameterSwapInterval];
     return current != nil;
 }
-const char *w_wglGetExtensionsStringARB(handle dc) { return "WGL_ARB_create_context WGL_ARB_create_context_profile WGL_EXT_swap_control WGL_ARB_extensions_string"; }
+const char *w_wglGetExtensionsStringARB(handle dc) { return "WGL_ARB_create_context WGL_ARB_create_context_profile WGL_EXT_swap_control WGL_ARB_extensions_string WGL_ARB_pixel_format WGL_ARB_multisample WGL_ARB_pbuffer WGL_ARB_render_texture WGL_ARB_make_current_read"; }
+#ifndef BL32
 void *w_wglGetProcAddress(const char *name) { return bl_function(name); }
+#endif
 
 // A description of the one format there is: 32 bits, two buffers, 24 of depth
-// and 8 of stencil.
-struct format { uint16_t size, version; uint32_t flags; uint8_t type, color, bits[13], accum[4], depth, stencil, rest[18]; };
+// and 8 of stencil. It is listed twice, as games that go through the list are
+// known to stop before its end.
+struct format { uint16_t size, version; uint32_t flags; uint8_t type, color, bits[13], depth, stencil, rest[15]; };
+_Static_assert(sizeof(struct format) == 40, "PIXELFORMATDESCRIPTOR");
 int w_DescribePixelFormat(handle dc, int number, uint32_t size, struct format *to) {
     if (to && size >= sizeof *to) {
         memset(to, 0, sizeof *to);
@@ -1437,5 +1991,324 @@ int w_DescribePixelFormat(handle dc, int number, uint32_t size, struct format *t
         to->color = 32, to->bits[0] = 8, to->bits[2] = 8, to->bits[4] = 8, to->bits[6] = 8;
         to->depth = 24, to->stencil = 8;
     }
+    return format_count();
+}
+//= i32 SetPixelFormat(i64, i32, ptr)
+int w_SetPixelFormat(handle dc, int number, const void *described) {
+    struct dc *d = object_of(dc, DC);
+    if (!d || number < 1 || number > format_count()) return 0;
+    for (int i = 0; i < 64; i++)
+        if (!chosen[i].window || chosen[i].window == d->window) {
+            chosen[i].window = d->window, chosen[i].format = number;
+            break;
+        }
+    return 1;
+}
+//= i32 GetPixelFormat(i64)
+int w_GetPixelFormat(handle dc) {
+    int format = format_at(dc);
+    return format ? format : 1;
+}
+
+// ---- Shader objects of ARB_shader_objects ----------------------------------------
+
+// Windows numbers these; macOS makes pointers of the same numbers.
+#define OBJECT(n) ((GLhandleARB)(uintptr_t)(n))
+#define NUMBER(h) ((uint32_t)(uintptr_t)(h))
+//= void glDeleteObjectARB(i32)
+void w_glDeleteObjectARB(uint32_t o) { glDeleteObjectARB(OBJECT(o)); }
+//= i32 glGetHandleARB(i32)
+uint32_t w_glGetHandleARB(uint32_t what) { return NUMBER(glGetHandleARB(what)); }
+//= void glDetachObjectARB(i32, i32)
+void w_glDetachObjectARB(uint32_t a, uint32_t b) { glDetachObjectARB(OBJECT(a), OBJECT(b)); }
+//= i32 glCreateShaderObjectARB(i32)
+uint32_t w_glCreateShaderObjectARB(uint32_t type) { return NUMBER(glCreateShaderObjectARB(type)); }
+//= void glCompileShaderARB(i32)
+void w_glCompileShaderARB(uint32_t o) { glCompileShaderARB(OBJECT(o)); }
+//= i32 glCreateProgramObjectARB()
+uint32_t w_glCreateProgramObjectARB(void) { return NUMBER(glCreateProgramObjectARB()); }
+//= void glAttachObjectARB(i32, i32)
+void w_glAttachObjectARB(uint32_t a, uint32_t b) { glAttachObjectARB(OBJECT(a), OBJECT(b)); }
+//= void glLinkProgramARB(i32)
+void w_glLinkProgramARB(uint32_t o) { glLinkProgramARB(OBJECT(o)); }
+//= void glUseProgramObjectARB(i32)
+void w_glUseProgramObjectARB(uint32_t o) { glUseProgramObjectARB(OBJECT(o)); }
+//= void glValidateProgramARB(i32)
+void w_glValidateProgramARB(uint32_t o) { glValidateProgramARB(OBJECT(o)); }
+//= void glGetObjectParameterfvARB(i32, i32, ptr)
+void w_glGetObjectParameterfvARB(uint32_t o, uint32_t what, float *to) { glGetObjectParameterfvARB(OBJECT(o), what, to); }
+//= void glGetObjectParameterivARB(i32, i32, ptr)
+void w_glGetObjectParameterivARB(uint32_t o, uint32_t what, int *to) { glGetObjectParameterivARB(OBJECT(o), what, to); }
+//= void glGetInfoLogARB(i32, i32, ptr, ptr)
+void w_glGetInfoLogARB(uint32_t o, int room, int *length, char *to) { glGetInfoLogARB(OBJECT(o), room, length, to); }
+//= void glGetAttachedObjectsARB(i32, i32, ptr, ptr)
+void w_glGetAttachedObjectsARB(uint32_t o, int room, int *count, uint32_t *to) {
+    GLhandleARB all[64];
+    int n = 0;
+    glGetAttachedObjectsARB(OBJECT(o), room < 64 ? room : 64, &n, all);
+    for (int i = 0; i < n; i++) to[i] = NUMBER(all[i]);
+    if (count) *count = n;
+}
+//= i32 glGetUniformLocationARB(i32, ptr)
+int w_glGetUniformLocationARB(uint32_t o, const char *name) { return glGetUniformLocationARB(OBJECT(o), name); }
+//= void glGetActiveUniformARB(i32, i32, i32, ptr, ptr, ptr, ptr)
+void w_glGetActiveUniformARB(uint32_t o, uint32_t i, int room, int *length, int *size, uint32_t *type, char *name) {
+    glGetActiveUniformARB(OBJECT(o), i, room, length, size, type, name);
+}
+//= void glGetUniformfvARB(i32, i32, ptr)
+void w_glGetUniformfvARB(uint32_t o, int at, float *to) { glGetUniformfvARB(OBJECT(o), at, to); }
+//= void glGetUniformivARB(i32, i32, ptr)
+void w_glGetUniformivARB(uint32_t o, int at, int *to) { glGetUniformivARB(OBJECT(o), at, to); }
+//= void glGetShaderSourceARB(i32, i32, ptr, ptr)
+void w_glGetShaderSourceARB(uint32_t o, int room, int *length, char *to) { glGetShaderSourceARB(OBJECT(o), room, length, to); }
+//= void glBindAttribLocationARB(i32, i32, ptr)
+void w_glBindAttribLocationARB(uint32_t o, uint32_t i, const char *name) { glBindAttribLocationARB(OBJECT(o), i, name); }
+//= void glGetActiveAttribARB(i32, i32, i32, ptr, ptr, ptr, ptr)
+void w_glGetActiveAttribARB(uint32_t o, uint32_t i, int room, int *length, int *size, uint32_t *type, char *name) {
+    glGetActiveAttribARB(OBJECT(o), i, room, length, size, type, name);
+}
+//= i32 glGetAttribLocationARB(i32, ptr)
+int w_glGetAttribLocationARB(uint32_t o, const char *name) { return glGetAttribLocationARB(OBJECT(o), name); }
+
+// ---- The gamma ramp ---------------------------------------------------------
+
+// As on Windows it is of the whole screen. It is taken away while another
+// program is in front, and macOS takes it away when this one ends.
+static uint16_t gamma_ramp[768];
+static bool gamma_set;
+static void apply_gamma(void) {
+    if (!gamma_set || getenv("BINLIFT_HIDDEN")) return;
+    CGGammaValue table[3][256];
+    for (int c = 0; c < 3; c++)
+        for (int i = 0; i < 256; i++) table[c][i] = gamma_ramp[c * 256 + i] / 65535.0f;
+    CGSetDisplayTransferByTable(CGMainDisplayID(), 256, table[0], table[1], table[2]);
+}
+//= i32 GetDeviceGammaRamp(i64, ptr)
+int w_GetDeviceGammaRamp(handle dc, uint16_t *to) {
+    for (int i = 0; i < 768; i++) to[i] = gamma_set ? gamma_ramp[i] : (i & 255) * 257;
+    return 1;
+}
+//= i32 SetDeviceGammaRamp(i64, ptr)
+int w_SetDeviceGammaRamp(handle dc, const uint16_t *from) {
+    static bool watching;
+    if (!watching) {
+        watching = true;
+        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        [center addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil
+                        usingBlock:^(NSNotification *n) { if (gamma_set) CGDisplayRestoreColorSyncSettings(); }];
+        [center addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil
+                        usingBlock:^(NSNotification *n) { apply_gamma(); }];
+    }
+    memcpy(gamma_ramp, from, sizeof gamma_ramp);
+    gamma_set = true;
+    apply_gamma();
+    return 1;
+}
+//= i32 SetDeviceGammaRampEXT(i64, ptr) = w_SetDeviceGammaRamp
+
+// ---- Text -------------------------------------------------------------------
+
+extern uint32_t w_GetGlyphOutlineW(handle, uint32_t, uint32_t, void *, uint32_t, uint8_t *, const void *);
+extern handle w_GetCurrentObject(handle, uint32_t);
+extern int w_GetObjectA(handle, int, void *);
+
+// A display list for each character that draws it as a bitmap.
+static int font_bitmaps(handle dc, uint32_t first, uint32_t count, uint32_t base) {
+    GLint alignment, row_length;
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
+    glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row_length);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    int ok = 1;
+    for (uint32_t i = 0; i < count; i++) {
+        struct { uint32_t width, height; int32_t x, y; int16_t next, down; } g = {0};
+        uint32_t size = w_GetGlyphOutlineW(dc, first + i, 1, &g, 0, NULL, NULL);
+        if (size == (uint32_t)-1) {
+            ok = 0;
+            break;
+        }
+        uint8_t *bits = calloc(size ? size : 1, 1), *up = calloc(size ? size : 1, 1);
+        w_GetGlyphOutlineW(dc, first + i, 1, &g, size, bits, NULL);
+        uint32_t stride = (g.width + 31) / 32 * 4;
+        // GL counts rows from below.
+        for (uint32_t y = 0; y < g.height && (y + 1) * stride <= size; y++)
+            memcpy(up + y * stride, bits + (g.height - 1 - y) * stride, stride);
+        glNewList(base + i, GL_COMPILE);
+        glBitmap(g.width, g.height, -g.x, (int)g.height - g.y, g.next, 0, up);
+        glEndList();
+        free(bits), free(up);
+    }
+    glPixelStorei(GL_UNPACK_ALIGNMENT, alignment);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, row_length);
+    return ok;
+}
+//= i32 wglUseFontBitmapsA|wglUseFontBitmapsW(i64, i32, i32, i32) = w_wglUseFontBitmaps
+int w_wglUseFontBitmaps(handle dc, uint32_t first, uint32_t count, uint32_t base) { return font_bitmaps(dc, first, count, base); }
+
+// The outline of a glyph as closed runs of points, in squares of one em.
+struct outline { double (*points)[2]; int count, room, starts[256], contours; };
+static void point_of(struct outline *o, double x, double y) {
+    if (o->count == o->room) o->room = o->room ? o->room * 2 : 256, o->points = realloc(o->points, o->room * sizeof *o->points);
+    o->points[o->count][0] = x, o->points[o->count][1] = y, o->count++;
+}
+static void flatten(CGPathRef path, struct outline *o, double scale, double tolerance) {
+    __block CGPoint last = {0, 0};
+    CGPathApplyWithBlock(path, ^(const CGPathElement *e) {
+        int curve = e->type == kCGPathElementAddQuadCurveToPoint ? 2 : e->type == kCGPathElementAddCurveToPoint ? 3 : 1;
+        if (e->type == kCGPathElementCloseSubpath) return;
+        if (e->type == kCGPathElementMoveToPoint) {
+            if (o->contours < 255) o->starts[o->contours++] = o->count;
+            point_of(o, e->points[0].x * scale, e->points[0].y * scale);
+        } else {
+            int steps = curve == 1 ? 1 : tolerance > 0 ? (int)ceil(0.5 / sqrt(tolerance * 4)) : 8;
+            if (steps < 2 && curve > 1) steps = 2;
+            if (steps > 32) steps = 32;
+            for (int i = 1; i <= steps; i++) {
+                double t = (double)i / steps, u = 1 - t;
+                CGPoint p = e->points[0];
+                if (curve == 2)
+                    p = CGPointMake(u * u * last.x + 2 * u * t * e->points[0].x + t * t * e->points[1].x,
+                                    u * u * last.y + 2 * u * t * e->points[0].y + t * t * e->points[1].y);
+                else if (curve == 3)
+                    p = CGPointMake(u * u * u * last.x + 3 * u * u * t * e->points[0].x + 3 * u * t * t * e->points[1].x + t * t * t * e->points[2].x,
+                                    u * u * u * last.y + 3 * u * u * t * e->points[0].y + 3 * u * t * t * e->points[1].y + t * t * t * e->points[2].y);
+                point_of(o, p.x * scale, p.y * scale);
+            }
+        }
+        last = e->points[curve - 1];
+    });
+}
+static void face_of_glyph(const struct outline *o, double z) {
+    GLUtesselator *t = gluNewTess();
+    gluTessCallback(t, GLU_TESS_BEGIN, (void (*)())glBegin);
+    gluTessCallback(t, GLU_TESS_VERTEX, (void (*)())glVertex3dv);
+    gluTessCallback(t, GLU_TESS_END, (void (*)())glEnd);
+    gluTessProperty(t, GLU_TESS_WINDING_RULE, GLU_TESS_WINDING_NONZERO);
+    double (*at)[3] = malloc((o->count + 1) * sizeof *at);
+    gluTessBeginPolygon(t, NULL);
+    for (int c = 0; c < o->contours; c++) {
+        int end = c + 1 < o->contours ? o->starts[c + 1] : o->count;
+        gluTessBeginContour(t);
+        for (int i = o->starts[c]; i < end; i++) {
+            at[i][0] = o->points[i][0], at[i][1] = o->points[i][1], at[i][2] = z;
+            gluTessVertex(t, at[i], at[i]);
+        }
+        gluTessEndContour(t);
+    }
+    gluTessEndPolygon(t);
+    gluDeleteTess(t);
+    free(at);
+}
+// Format 0 is of lines, 1 of polygons. `metrics` receives six floats each.
+static int font_outlines(handle dc, uint32_t first, uint32_t count, uint32_t base, float deviation, float extrusion, int format,
+                         float *metrics) {
+    uint8_t logfont[60] = {0};
+    if (!w_GetObjectA(w_GetCurrentObject(dc, 6), sizeof logfont, logfont)) return 0;
+    CFStringRef face = CFStringCreateWithCString(NULL, (char *)logfont + 28, kCFStringEncodingWindowsLatin1);
+    CTFontRef font = CTFontCreateWithName(face && CFStringGetLength(face) ? face : CFSTR("Helvetica"), 1000, NULL);
+    if (face) CFRelease(face);
+    for (uint32_t i = 0; i < count; i++) {
+        UniChar c = first + i;
+        CGGlyph glyph = 0;
+        CTFontGetGlyphsForCharacters(font, &c, &glyph, 1);
+        CGSize advance;
+        CTFontGetAdvancesForGlyphs(font, kCTFontOrientationHorizontal, &glyph, &advance, 1);
+        CGRect box = CTFontGetBoundingRectsForGlyphs(font, kCTFontOrientationHorizontal, &glyph, NULL, 1);
+        if (metrics) {
+            float *m = metrics + 6 * i;
+            m[0] = box.size.width / 1000, m[1] = box.size.height / 1000;
+            m[2] = box.origin.x / 1000, m[3] = CGRectGetMaxY(box) / 1000;
+            m[4] = advance.width / 1000, m[5] = 0;
+        }
+        struct outline o = {0};
+        CGPathRef path = CTFontCreatePathForGlyph(font, glyph, NULL);
+        if (path) flatten(path, &o, 0.001, deviation), CGPathRelease(path);
+        glNewList(base + i, GL_COMPILE);
+        if (format == 0) {
+            for (int k = 0; k < o.contours; k++) {
+                int end = k + 1 < o.contours ? o.starts[k + 1] : o.count;
+                glBegin(GL_LINE_LOOP);
+                for (int j = o.starts[k]; j < end; j++) glVertex2dv(o.points[j]);
+                glEnd();
+            }
+        } else if (o.contours) {
+            glNormal3f(0, 0, 1);
+            face_of_glyph(&o, 0);
+            if (extrusion > 0) {
+                glNormal3f(0, 0, -1);
+                face_of_glyph(&o, -extrusion);
+                for (int k = 0; k < o.contours; k++) {
+                    int start = o.starts[k], end = k + 1 < o.contours ? o.starts[k + 1] : o.count;
+                    glBegin(GL_QUAD_STRIP);
+                    for (int j = start; j <= end; j++) {
+                        const double *p = o.points[j < end ? j : start], *q = o.points[j + 1 < end ? j + 1 : start];
+                        double dx = q[0] - p[0], dy = q[1] - p[1], length = sqrt(dx * dx + dy * dy);
+                        if (length > 0) glNormal3f(dy / length, -dx / length, 0);
+                        glVertex3d(p[0], p[1], 0), glVertex3d(p[0], p[1], -extrusion);
+                    }
+                    glEnd();
+                }
+            }
+        }
+        glTranslated(advance.width / 1000, 0, 0);
+        glEndList();
+        free(o.points);
+    }
+    CFRelease(font);
+    return 1;
+}
+//= i32 wglUseFontOutlinesA|wglUseFontOutlinesW(i64, i32, i32, i32, float, float, i32, ptr) = w_wglUseFontOutlines
+int w_wglUseFontOutlines(handle dc, uint32_t first, uint32_t count, uint32_t base, float deviation, float extrusion, int format,
+                         float *metrics) {
+    return font_outlines(dc, first, count, base, deviation, extrusion, format, metrics);
+}
+
+// ---- Choosing pixel formats (WGL_ARB_pixel_format) ------------------------------
+
+static int format_value(int format, int what) {
+    switch (what) {
+    case 0x2000: return format_count();                     // how many there are
+    case 0x2001: case 0x2002: case 0x2010: case 0x2011: return 1;   // draws to window and bitmap, GL, two buffers
+    case 0x202D: return 1;                                  // draws to pixel buffers
+    case 0x2041: return samples_in(format) != 0;            // sample buffers
+    case 0x2042: return samples_in(format);
+    case 0x2070: case 0x2071: return 1;                     // can be bound as a texture
+    case 0x2003: return 0x2027;                             // accelerated
+    case 0x2013: return 0x202B;                             // colors, not numbers into a table
+    case 0x2014: return 32;
+    case 0x2015: case 0x2017: case 0x2019: case 0x201B: case 0x2023: return 8;
+    case 0x2022: return 24;
+    case 0x2016: return 16;
+    case 0x2018: return 8;
+    case 0x2007: return 0x2029;                             // swaps by copying or as it likes
+    case 0x202E: case 0x202F: return 4096 * (what == 0x202E ? 4096 : 1);   // the most of a pixel buffer
+    case 0x2030: return 4096;
+    default: return 0;
+    }
+}
+//= i32 wglGetPixelFormatAttribivARB|wglGetPixelFormatAttribivEXT(i64, i32, i32, i32, ptr, ptr) = w_wglGetPixelFormatAttribivARB
+int w_wglGetPixelFormatAttribivARB(handle dc, int number, int plane, uint32_t count, const int *what, int *to) {
+    for (uint32_t i = 0; i < count; i++) to[i] = format_value(number, what[i]);
+    return 1;
+}
+//= i32 wglGetPixelFormatAttribfvARB|wglGetPixelFormatAttribfvEXT(i64, i32, i32, i32, ptr, ptr) = w_wglGetPixelFormatAttribfvARB
+int w_wglGetPixelFormatAttribfvARB(handle dc, int number, int plane, uint32_t count, const int *what, float *to) {
+    for (uint32_t i = 0; i < count; i++) to[i] = format_value(number, what[i]);
+    return 1;
+}
+// Those that have what is asked for, the ones with the samples wanted first.
+//= i32 wglChoosePixelFormatARB|wglChoosePixelFormatEXT(i64, ptr, ptr, i32, ptr, ptr) = w_wglChoosePixelFormatARB
+int w_wglChoosePixelFormatARB(handle dc, const int *ints, const float *floats, uint32_t room, int *formats, uint32_t *count) {
+    int samples = 0;
+    for (const int *a = ints; a && *a; a += 2) {
+        if (a[0] == 0x2042) samples = a[1];
+        if (a[0] == 0x2041 && a[1] && samples < 2) samples = 2;
+    }
+    uint32_t found = 0;
+    for (int f = 1; f < format_count(); f++) {
+        if (samples ? samples_in(f) < samples : samples_in(f) != 0) continue;
+        if (found < room) formats[found++] = f;
+    }
+    *count = found;
     return 1;
 }

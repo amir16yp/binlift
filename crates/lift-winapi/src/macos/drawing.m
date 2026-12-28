@@ -239,7 +239,15 @@ void *drop_handle(handle h) {
 
 // ---- Bitmaps ---------------------------------------------------------------
 
+// The display mode that a program has set, in place of the screen's own: its
+// picture fills the screen as far as its proportions allow, and the rest is
+// black. Everything that is counted in pixels is counted in those of the mode.
+int bl_mode_width, bl_mode_height;
 double screen_scale(void) {
+    if (bl_mode_width) {
+        CGSize s = NSScreen.screens.firstObject.frame.size;
+        return MAX(bl_mode_width / s.width, bl_mode_height / s.height);
+    }
     static double scale;
     if (!scale) scale = NSScreen.mainScreen.backingScaleFactor ?: 1;
     return scale;
@@ -657,8 +665,8 @@ int w_GetDeviceCaps(handle dc, int what) {
     CGSize s = NSScreen.mainScreen.frame.size;
     double k = screen_scale();
     switch (what) {
-    case 8: case 118: return s.width * k;
-    case 10: case 117: return s.height * k;
+    case 8: case 118: return bl_mode_width ?: s.width * k;
+    case 10: case 117: return bl_mode_height ?: s.height * k;
     case 12: return 32;
     case 14: return 1;
     case 24: return -1;
