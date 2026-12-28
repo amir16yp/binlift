@@ -432,9 +432,9 @@ into textures, depth and stencil, blending, state blocks, and shaders of models
 1 to 3. GDI is available to both widths.
 
 Of Direct3D this is missing: user clip planes, multisampling, depth textures,
-mipmaps generated for a texture, occlusion queries, palettes, patches,
-`ProcessVertices`, additional swap chains and `GetDC` on a surface; and of
-Direct3D 8, cube and volume textures. Of GDI: metafiles, printing, paths, scaled
+mipmaps generated for a texture, occlusion queries, palettes and patches;
+`ProcessVertices` does the fixed-function transform only, and `GetDC` on a
+surface is for 32-bit programs only. Of GDI: metafiles, printing, paths, scaled
 coordinates, patterns of brushes and gradient triangles. Much of what is there
 has not been tried by any program.
 
@@ -442,8 +442,13 @@ has not been tried by any program.
 game controllers, and DirectSound 8 with distance and panning for sounds placed
 in space, without doppler shift, cones or effects. `BINLIFT_MUTE=1` silences it.
 
-Of the 32-bit support, one game has been tried: it starts, plays a level and has
-sound.
+32-bit programs also have DirectDraw, with Direct3D 1 to 7 on its surfaces;
+OpenGL with WGL and GLU, including pixel buffers and multisampling; MIDI, sound
+input, the audio codecs and the mixer. Few of these have been tried by anything
+but test programs.
+
+The [README](../README.md#windows-programs-on-macos) lists the programs that
+have been ported.
 
 Not handled yet: Direct3D 10, 11 and 12, Vulkan, sockets, C++ exceptions and
 `longjmp`, and translation of line endings in text files. Linux has no families

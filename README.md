@@ -50,6 +50,32 @@ rather than with commercial games.
 | Windows `.exe`, rebuilt for macOS | 32-bit and 64-bit, with [limits](docs/REFERENCE.md#on-macos) |
 | Bootable x86 CD images | Become assembly that can be edited and rebuilt |
 
+### Windows programs on macOS
+
+binlift turns a Windows `.exe` into a native macOS program, without Wine or an
+emulator. The program's x86 instructions are translated ahead of time into code
+for your Mac's processor, Arm on Apple silicon, and its calls to Windows are
+replaced with macOS equivalents: AppKit for windows and controls, Metal for
+Direct3D, the system's OpenGL and Core Audio for sound.
+
+```bash
+target/release/binlift build game.exe -o game   # on a Mac
+./game                                          # run it beside the game's files
+```
+
+These have been ported and are fully working:
+
+- Call of Duty (2003), single player
+- 3D Pinball for Windows, with its installer
+- Tank-O-Box
+- [LiberNT](https://github.com/LiberNT/LiberNT)'s default programs, including
+  Paint (`mspaint`), Notepad and Calculator
+
+Another program may stop at a Windows function that has no replacement yet, or
+at code that binlift did not find; the message says which. Direct3D 10 and
+later, Vulkan and networking are not there. The
+[reference](docs/REFERENCE.md#on-macos) has the details.
+
 The [full reference](docs/REFERENCE.md) lists the supported cartridge types and
 [what is missing](docs/REFERENCE.md#not-supported-yet).
 
