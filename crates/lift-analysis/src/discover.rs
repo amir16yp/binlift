@@ -775,7 +775,10 @@ fn discover_from(arch: &dyn Architecture, image: &Image, opts: &Options) -> Prog
     let mut ends = BTreeSet::new();
     let runs = walker.pointer_runs();
     let mut table_data = runs.clone();
-    let in_table = |w: &Walk| w.insns.keys().any(|a| within(&runs, a.addr));
+    // The first word of a run may be the end of the code before a table, with
+    // its padding, which happens to read as an address. So only what is past
+    // that word is taken to be table.
+    let in_table = |w: &Walk| w.insns.keys().any(|a| within(&runs, a.addr) && within(&runs, a.addr - 4));
     // Constants that instructions read from among the code.
     let mut pools = Vec::new();
     // The functions there were before any guessing.

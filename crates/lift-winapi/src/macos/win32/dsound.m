@@ -299,7 +299,9 @@ int x_IDirectSoundBuffer8_QueryInterface(struct buffer *b, const uint32_t *iid, 
         *to = bl_guest(b);
         return 0;
     }
-    fprintf(stderr, "dsound: interface %08x of a buffer is not implemented\n", iid[0]);
+    // Programs ask for IKsPropertySet to see whether there are effects such as
+    // EAX. There are none, which needs no message.
+    if (iid[0] != 0x31efac30) fprintf(stderr, "dsound: interface %08x of a buffer is not implemented\n", iid[0]);
     return 0x80004002;
 }
 //= i32 IDirectSoundBuffer8_AddRef(ptr)
