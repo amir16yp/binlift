@@ -4,6 +4,7 @@
 // One thread at a time runs lifted code: it holds `lock`. That makes LOCK
 // prefixes and the memory model of x86 hold without further effort.
 #include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
@@ -388,6 +389,16 @@ int bl_result(int r) {
 
 extern char *bl_windows_path(const char *) __asm("_bl.windows_path");
 
+// What goes into a slot of the import table: a function, or else a variable,
+// which gets its place where the program can reach it.
+static guest import_value(const void *value) {
+    const char *p = value;
+    if (p >= (const char *)apis && p < (const char *)(apis + api_count)) return bl_guest(p);
+    struct variable *v = (struct variable *)value;
+    if (!v->address) v->address = bl_guest(guest_calloc(1, v->size));
+    return v->address;
+}
+
 int blrt_main(const struct program *program, int argc, char **argv) {
     the_program = program;
     if (mmap((void *)GUEST_BASE, 1ull << 32, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0) != (void *)GUEST_BASE) {
@@ -403,9 +414,17 @@ int blrt_main(const struct program *program, int argc, char **argv) {
     }
     for (uint64_t i = 0; i < program->data->count; i++)
         memcpy(H(program->data->rows[i].to), program->data->rows[i].bytes, program->data->rows[i].length);
-    for (uint64_t i = 0; i < import_count; i++) *(uint32_t *)H(imports[i].slot) = bl_guest(imports[i].value);
+    for (uint64_t i = 0; i < import_count; i++) *(uint32_t *)H(imports[i].slot) = import_value(imports[i].value);
     bl_argc = argc, bl_argv = argv;
-    if (argc) argv[0] = bl_windows_path(argv[0]);
+    // Programs that read their own file, such as ones that unpack themselves,
+    // need the one of Windows: it is used if it lies beside this one.
+    if (argc) {
+        // As on Windows, the whole path.
+        char original[PATH_MAX + 4], whole[PATH_MAX];
+        snprintf(original, sizeof original, "%s.exe", argv[0]);
+        const char *file = access(original, R_OK) ? argv[0] : original;
+        argv[0] = bl_windows_path(realpath(file, whole) ? whole : file);
+    }
     bl_enter();
     void *cpu = bl_thread_start(bl_new_id(), 0x400000);
     tls_callbacks(cpu, 1);

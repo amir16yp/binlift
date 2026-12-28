@@ -216,7 +216,9 @@ impl Architecture for X86 {
             *b = code.fetch8(at.addr + i as u64).unwrap_or(0);
         }
         // PUSH rBP; MOV rBP, rSP, in either encoding.
+        // Windows has `MOV EDI, EDI` before, for functions that can be patched.
         matches!(bytes, [0x55, 0x89, 0xe5, _] | [0x55, 0x8b, 0xec, _])
+            || at.mode == MODE_32 && bytes == [0x8b, 0xff, 0x55, 0x8b]
             || at.mode == MODE_64 && matches!(bytes, [0x55, 0x48, 0x89, 0xe5] | [0x55, 0x48, 0x8b, 0xec])
     }
     fn bus_address(&self, addr: u64, _: Ty) -> u64 {

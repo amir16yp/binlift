@@ -30,6 +30,7 @@ pub fn fill(text: &str) -> String {
     set("xmm6", offset(ymm(6, 0)));
     set("budget", LAYOUT.budget_offset);
     set("depth", LAYOUT.depth_offset);
+    set("x87", std::mem::offset_of!(lift_x86::state::State, fpu) as u32);
     out
 }
 
@@ -241,7 +242,7 @@ pub fn take_arguments32(api: &Api, externs: &mut BTreeMap<String, String>) -> St
         o += "  call void @bl.leave()\n";
     }
     let kind = host_type(ret);
-    assert!(!matches!(kind, "float" | "double"), "{}: returns on the FPU stack", api.name);
+    assert!(kind != "float", "{}: returns a float", api.name);
     let assign = if kind == "void" { "" } else { "%r = " };
     if let Some(value) = constant {
         if kind != "void" {
@@ -269,6 +270,12 @@ pub fn take_arguments32(api: &Api, externs: &mut BTreeMap<String, String>) -> St
     let value = if ret == "ok" { "%ok" } else { "%r" };
     let result = match kind {
         "void" => None,
+        // 32-bit code returns decimals on the FPU stack.
+        "double" => {
+            declare("void", "bl32.push", "ptr, double");
+            let _ = writeln!(o, "  call void @bl32.push(ptr %cpu, double {value})");
+            None
+        }
         "ptr" => {
             declare("i32", "bl32.guest", "ptr");
             let _ = writeln!(o, "  %g = call i32 @bl32.guest(ptr {value})\n  %w = zext i32 %g to i64");
@@ -283,7 +290,7 @@ pub fn take_arguments32(api: &Api, externs: &mut BTreeMap<String, String>) -> St
     if let Some(v) = result {
         let _ = writeln!(o, "  %x.p = getelementptr i8, ptr %cpu, i64 {}\n  store i64 {v}, ptr %x.p", offset(gpr(0)));
     }
-    let pop = 4 + if variadic { 0 } else { 4 * slot };
+    let pop = 4 + if variadic || api.cdecl { 0 } else { 4 * slot };
     let _ = writeln!(
         o,
         "  %ret.p = call ptr @bl32.host(i32 %sp)\n  %ret = load i32, ptr %ret.p, align 4\n  %ret.w = zext i32 %ret to i64\n  %pc.p = getelementptr i8, ptr %cpu, i64 {}\n  store i64 %ret.w, ptr %pc.p\n  %sp.n = add i32 %sp, {pop}\n  store i32 %sp.n, ptr %sp.p\n  ret void\n}}",

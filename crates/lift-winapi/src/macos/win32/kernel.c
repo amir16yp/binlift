@@ -38,7 +38,7 @@ extern const uint64_t bl_image[3] __asm("_bl.image");
 
 // ---- Handles ----------------------------------------------------------------
 
-enum { FILE_ = 1, EVENT, THREAD, FIND, HEAP };
+enum { FILE_ = 1, EVENT, THREAD, FIND, HEAP, MAPPING };
 struct object {
     int kind;
     bool signalled, manual, finished;
@@ -46,6 +46,10 @@ struct object {
     uint32_t id, code, start, parameter;
     DIR *directory;
     char *path, pattern[260];
+    // A mapping: its size, its memory once it has been viewed, and who has it.
+    size_t size;
+    uint8_t *memory;
+    int users;
 };
 #define HANDLES 4096
 #define FIRST 0x10000000
@@ -87,6 +91,13 @@ int x_CloseHandle(int64_t h) {
     struct object *o = object(h, 0);
     if (!o) return h >= 1 && h <= 3;
     if (o->kind == FILE_) close(o->descriptor);
+    // A mapping that was opened more than once stays for the others, and
+    // views of it outlive the handle.
+    if (o->kind == MAPPING) {
+        if (--o->users > 0) return 1;
+        if (o->descriptor >= 0) close(o->descriptor);
+        guest_free(o->path);
+    }
     // A thread that still runs uses its object; it is not given out again.
     if (o->kind == THREAD && !o->finished) return 1;
     o->kind = 0;
@@ -815,4 +826,371 @@ int x_GetLocaleInfoA(uint32_t locale, uint32_t what, char *to, int room) {
     const char *s = what == 0x1004 ? "1252" : what == 0xb ? "437" : what == 0xe ? "." : what == 0xf ? "," : what == 0x59 ? "en"
         : what == 0x5a ? "US" : what == 2 || what == 0x1001 ? "English" : what == 1 ? "0409" : "";
     return give_text(s, to, room);
+}
+
+// ---- More files -------------------------------------------------------------
+
+extern char *bl_windows_path(const char *) __asm("_bl.windows_path");
+
+// Give text as Windows does: its length, or the room that it needs.
+static uint32_t give_path(const char *s, char *to, uint32_t room) {
+    size_t n = strlen(s);
+    if (n >= room) return n + 1;
+    memcpy(to, s, n + 1);
+    return n;
+}
+//= ok DeleteFileW(wpath) = x_unlink
+//= i32 CreateDirectoryW(wpath, ptr)
+int x_CreateDirectoryW(const char *path, void *security) { return x_CreateDirectoryA(path, security); }
+
+static int attributes(const char *path) {
+    struct stat s;
+    if (stat(path, &s)) {
+        bl_fail();
+        return -1;
+    }
+    int a = S_ISDIR(s.st_mode) ? 0x10 : 0;
+    if (!(s.st_mode & S_IWUSR)) a |= 1;
+    return a ? a : 0x80;
+}
+//= i32 GetFileAttributesA(path)
+int x_GetFileAttributesA(const char *path) { return attributes(path); }
+//= i32 GetFileAttributesW(wpath)
+int x_GetFileAttributesW(const char *path) { return attributes(path); }
+// Only being read-only means something here.
+static int set_attributes(const char *path, uint32_t a) {
+    struct stat s;
+    if (stat(path, &s) || chmod(path, a & 1 ? s.st_mode & ~0222 : s.st_mode | S_IWUSR)) {
+        bl_fail();
+        return 0;
+    }
+    return 1;
+}
+//= i32 SetFileAttributesA(path, i32)
+int x_SetFileAttributesA(const char *path, uint32_t a) { return set_attributes(path, a); }
+//= i32 SetFileAttributesW(wpath, i32)
+int x_SetFileAttributesW(const char *path, uint32_t a) { return set_attributes(path, a); }
+
+static int move(const char *from, const char *to, uint32_t flags) {
+    if (!to) return !unlink(from);
+    if (!(flags & 1) && !access(to, F_OK)) {
+        bl_error(183);
+        return 0;
+    }
+    if (!rename(from, to)) return 1;
+    bl_fail();
+    return 0;
+}
+//= i32 MoveFileA(path, path)
+int x_MoveFileA(const char *from, const char *to) { return move(from, to, 0); }
+//= i32 MoveFileExA(path, path, i32)
+int x_MoveFileExA(const char *from, const char *to, uint32_t flags) { return move(from, to, flags); }
+
+//= i32 GetCurrentDirectoryA(i32, ptr)
+int x_GetCurrentDirectoryA(uint32_t room, char *to) {
+    char here[1024];
+    if (!getcwd(here, sizeof here)) return 0;
+    char *w = bl_windows_path(here);
+    int n = give_path(w, to, room);
+    guest_free(w);
+    return n;
+}
+//= ok SetCurrentDirectoryA(path) = chdir
+//= i32 GetTempPathA(i32, ptr)
+int x_GetTempPathA(uint32_t room, char *to) { return give_path("C:\\tmp\\", to, room); }
+
+//= i32 GetFullPathNameA(path, i32, ptr, ptr)
+int x_GetFullPathNameA(const char *path, uint32_t room, char *to, uint32_t *file) {
+    char whole[2048], out[2048];
+    if (*path == '/') snprintf(whole, sizeof whole, "%s", path);
+    else {
+        char here[1024];
+        if (!getcwd(here, sizeof here)) return 0;
+        snprintf(whole, sizeof whole, "%s/%s", here, path);
+    }
+    // Without `.` and `..`.
+    size_t n = 0;
+    for (const char *p = whole; *p;) {
+        while (*p == '/') p++;
+        size_t part = strcspn(p, "/");
+        if (part == 2 && !memcmp(p, "..", 2)) {
+            while (n && out[--n] != '/') {}
+        } else if (part && !(part == 1 && *p == '.')) {
+            out[n++] = '/';
+            memcpy(out + n, p, part), n += part;
+        }
+        p += part;
+    }
+    // A separator at the end stays.
+    if (!n || (*path && whole[strlen(whole) - 1] == '/')) out[n++] = '/';
+    out[n] = 0;
+    char *w = bl_windows_path(out);
+    uint32_t length = give_path(w, to, room);
+    guest_free(w);
+    if (file && length < room) {
+        char *slash = strrchr(to, '\\');
+        *file = slash && slash[1] ? bl_guest(slash + 1) : 0;
+    }
+    return length;
+}
+//= i32 GetModuleFileNameW(i64, ptr, i32)
+int x_GetModuleFileNameW(int64_t module, utf16 *to, int room) {
+    if (room < 1) return 0;
+    utf16 *w = bl_widen(module_name());
+    int n = 0;
+    for (; w[n] && n < room - 1; n++) to[n] = w[n];
+    to[n] = 0;
+    guest_free(w);
+    return n;
+}
+
+struct find_data_wide {
+    uint32_t attributes, times[6], size_high, size_low, reserved[2];
+    utf16 name[260], alternate[14];
+};
+static void widen_found(struct find_data_wide *to, const struct find_data *from) {
+    memset(to, 0, sizeof *to);
+    memcpy(to, from, offsetof(struct find_data, name));
+    utf16 *w = bl_widen(from->name);
+    for (int i = 0; w[i] && i < 259; i++) to->name[i] = w[i];
+    guest_free(w);
+}
+//= i64 FindFirstFileW(wpath, ptr)
+int64_t x_FindFirstFileW(const char *path, struct find_data_wide *to) {
+    struct find_data found;
+    int64_t h = x_FindFirstFileA(path, &found);
+    if (h != -1) widen_found(to, &found);
+    return h;
+}
+//= i32 FindNextFileW(i64, ptr)
+int x_FindNextFileW(int64_t h, struct find_data_wide *to) {
+    struct find_data found;
+    if (!x_FindNextFileA(h, &found)) return 0;
+    widen_found(to, &found);
+    return 1;
+}
+
+// ---- File times -------------------------------------------------------------
+//
+// They count 100 ns from 1601. A `FILETIME` need not be aligned to 8 bytes.
+
+#define EPOCH 11644473600ll
+static int64_t read_time(const void *p) {
+    int64_t v;
+    memcpy(&v, p, 8);
+    return v;
+}
+static void write_time(void *p, int64_t v) { memcpy(p, &v, 8); }
+// How far local time is ahead, at a time.
+static int64_t ahead(int64_t filetime_then) {
+    time_t t = filetime_then / 10000000 - EPOCH;
+    struct tm m;
+    localtime_r(&t, &m);
+    return m.tm_gmtoff * 10000000ll;
+}
+//= i32 FileTimeToLocalFileTime(ptr, ptr)
+int x_FileTimeToLocalFileTime(const void *from, void *to) {
+    int64_t t = read_time(from);
+    write_time(to, t + ahead(t));
+    return 1;
+}
+//= i32 LocalFileTimeToFileTime(ptr, ptr)
+int x_LocalFileTimeToFileTime(const void *from, void *to) {
+    int64_t t = read_time(from);
+    write_time(to, t - ahead(t));
+    return 1;
+}
+//= i32 FileTimeToSystemTime(ptr, ptr)
+int x_FileTimeToSystemTime(const void *from, struct system_time *to) {
+    int64_t v = read_time(from);
+    if (v < 0) {
+        bl_error(87);
+        return 0;
+    }
+    time_t t = v / 10000000 - EPOCH;
+    struct tm m;
+    gmtime_r(&t, &m);
+    *to = (struct system_time){m.tm_year + 1900, m.tm_mon + 1, m.tm_wday, m.tm_mday, m.tm_hour, m.tm_min, m.tm_sec, v / 10000 % 1000};
+    return 1;
+}
+//= i32 SystemTimeToFileTime(ptr, ptr)
+int x_SystemTimeToFileTime(const struct system_time *s, void *to) {
+    if (s->month < 1 || s->month > 12 || s->day < 1 || s->day > 31 || s->hour > 23 || s->minute > 59 || s->second > 59) {
+        bl_error(87);
+        return 0;
+    }
+    struct tm m = {.tm_year = s->year - 1900, .tm_mon = s->month - 1, .tm_mday = s->day, .tm_hour = s->hour, .tm_min = s->minute, .tm_sec = s->second};
+    write_time(to, (timegm(&m) + EPOCH) * 10000000 + s->ms * 10000);
+    return 1;
+}
+//= i32 DosDateTimeToFileTime(i16, i16, ptr)
+int x_DosDateTimeToFileTime(uint16_t date, uint16_t time, void *to) {
+    struct system_time s = {(date >> 9) + 1980, date >> 5 & 15, 0, date & 31, time >> 11, time >> 5 & 63, (time & 31) * 2, 0};
+    return x_SystemTimeToFileTime(&s, to);
+}
+//= i32 SetFileTime(i64, ptr, ptr, ptr)
+int x_SetFileTime(int64_t h, const void *created, const void *accessed, const void *written) {
+    struct timeval times[2];
+    struct stat s;
+    int f = descriptor(h);
+    if (fstat(f, &s)) {
+        bl_fail();
+        return 0;
+    }
+    const void *given[2] = {accessed, written};
+    struct timespec was[2] = {s.st_atimespec, s.st_mtimespec};
+    for (int i = 0; i < 2; i++) {
+        int64_t v = given[i] ? read_time(given[i]) : 0;
+        times[i].tv_sec = v > 0 ? v / 10000000 - EPOCH : was[i].tv_sec;
+        times[i].tv_usec = v > 0 ? v / 10 % 1000000 : was[i].tv_nsec / 1000;
+    }
+    if (!futimes(f, times)) return 1;
+    bl_fail();
+    return 0;
+}
+
+// ---- Mappings ---------------------------------------------------------------
+
+static struct view { uint8_t *memory; size_t size; off_t offset; int descriptor; } views[64];
+
+static int64_t find_mapping(const char *name) {
+    for (int i = 1; i < HANDLES; i++)
+        if (objects[i].kind == MAPPING && objects[i].path && !strcmp(objects[i].path, name)) return FIRST + i;
+    return 0;
+}
+//= i64 CreateFileMappingA(i64, ptr, i32, i32, i32, ptr)
+int64_t x_CreateFileMappingA(int64_t file, void *security, uint32_t protection, uint32_t high, uint32_t low, const char *name) {
+    int64_t h = name ? find_mapping(name) : 0;
+    if (h) {
+        objects[h - FIRST].users++;
+        bl_error(183);
+        return h;
+    }
+    size_t size = (uint64_t)high << 32 | low;
+    int f = -1;
+    if (file != -1) {
+        struct stat s;
+        f = dup(descriptor(file));
+        if (f < 0 || fstat(f, &s)) {
+            bl_fail();
+            return 0;
+        }
+        if (!size) size = s.st_size;
+        else if (size > (size_t)s.st_size && (protection & 0x0c) && ftruncate(f, size)) bl_fail();
+    }
+    if (!size || size > 0x40000000) {
+        if (f >= 0) close(f);
+        bl_error(87);
+        return 0;
+    }
+    int n = new_object(MAPPING);
+    struct object *o = &objects[n - FIRST];
+    o->size = size, o->descriptor = f, o->users = 1, o->path = name ? guest_strdup(name) : NULL;
+    bl_error(0);
+    return n;
+}
+//= i64 OpenFileMappingA(i32, i32, ptr)
+int64_t x_OpenFileMappingA(uint32_t access, int inherit, const char *name) {
+    int64_t h = name ? find_mapping(name) : 0;
+    if (h) objects[h - FIRST].users++;
+    else bl_error(2);
+    return h;
+}
+//= ptr MapViewOfFile(i64, i32, i32, i32, i32)
+void *x_MapViewOfFile(int64_t h, uint32_t access, uint32_t high, uint32_t low, uint32_t length) {
+    struct object *o = object(h, MAPPING);
+    off_t offset = (uint64_t)high << 32 | low;
+    if (!o || offset < 0 || (size_t)offset >= o->size || length > o->size - offset) {
+        bl_error(87);
+        return NULL;
+    }
+    size_t size = length ? length : o->size - offset;
+    // Memory of its own is the same for every view; a file is read, and written
+    // back when its view goes.
+    if (o->descriptor < 0) {
+        if (!o->memory) o->memory = guest_pages(0, o->size);
+        if (!o->memory) bl_error(8);
+        return o->memory ? o->memory + offset : NULL;
+    }
+    for (int i = 0; i < 64; i++) {
+        if (views[i].memory) continue;
+        uint8_t *p = guest_pages(0, size);
+        if (!p || pread(o->descriptor, p, size, offset) < 0) break;
+        views[i] = (struct view){p, size, offset, access & 2 ? dup(o->descriptor) : -1};
+        return p;
+    }
+    bl_error(8);
+    return NULL;
+}
+//= i32 UnmapViewOfFile(ptr)
+int x_UnmapViewOfFile(uint8_t *p) {
+    for (int i = 0; i < 64; i++) {
+        if (views[i].memory != p || !p) continue;
+        int ok = 1;
+        if (views[i].descriptor >= 0) {
+            ok = pwrite(views[i].descriptor, p, views[i].size, views[i].offset) == (ssize_t)views[i].size;
+            close(views[i].descriptor);
+        }
+        guest_release(p);
+        views[i].memory = NULL;
+        return ok;
+    }
+    return 1;
+}
+
+// ---- More text --------------------------------------------------------------
+
+//= ptr GlobalAlloc(i32, i32)
+void *x_GlobalAlloc(uint32_t flags, uint32_t size) { return flags & 0x40 ? guest_calloc(1, size) : guest_malloc(size); }
+//= i32 lstrlenA(ptr)
+int x_lstrlenA(const char *s) { return s ? strlen(s) : 0; }
+//= i32 lstrcmpiA(ptr, ptr)
+int x_lstrcmpiA(const char *a, const char *b) {
+    int r = strcasecmp(a ? a : "", b ? b : "");
+    return r < 0 ? -1 : r > 0;
+}
+//= i32 ExpandEnvironmentStringsA(ptr, ptr, i32)
+int x_ExpandEnvironmentStringsA(const char *from, char *to, uint32_t room) {
+    char out[4096];
+    size_t n = 0;
+    for (const char *p = from; *p && n < sizeof out - 1;) {
+        const char *end = *p == '%' ? strchr(p + 1, '%') : NULL, *value = NULL;
+        if (end)
+            for (const char *e = environment; *e; e += strlen(e) + 1)
+                if (!strncasecmp(e, p + 1, end - p - 1) && e[end - p - 1] == '=') value = e + (end - p);
+        if (value) {
+            n += snprintf(out + n, sizeof out - n, "%s", value);
+            if (n >= sizeof out) n = sizeof out - 1;
+            p = end + 1;
+        } else {
+            out[n++] = *p++;
+        }
+    }
+    out[n] = 0;
+    if (n < room) memcpy(to, out, n + 1);
+    return n + 1;
+}
+// How to write a number, with its separators where the program has them.
+struct number_format { uint32_t digits, leading_zero, grouping, decimal, thousand, negative; };
+//= i32 GetNumberFormatA(i32, i32, ptr, ptr, ptr, i32)
+int x_GetNumberFormatA(uint32_t locale, uint32_t flags, const char *value, const struct number_format *f, char *to, int room) {
+    int digits = f ? (f->digits < 9 ? f->digits : 9) : 2, zero = f ? f->leading_zero : 1, grouping = f ? f->grouping : 3;
+    int negative = f ? f->negative : 1;
+    const char *decimal = f ? H(f->decimal) : ".", *thousand = f ? H(f->thousand) : ",";
+    char plain[400], out[600];
+    long double v = strtold(value, NULL);
+    snprintf(plain, sizeof plain, "%.*Lf", digits, v < 0 ? -v : v);
+    size_t whole = strcspn(plain, "."), n = 0;
+    bool minus = v < 0 && strspn(plain, "0.") != strlen(plain);
+    if (minus) n += snprintf(out + n, sizeof out - n, "%s", negative == 0 ? "(" : negative == 2 ? "- " : negative < 3 ? "-" : "");
+    for (size_t i = 0; i < whole && n < sizeof out - 40; i++) {
+        if (!zero && whole == 1 && plain[0] == '0') break;
+        out[n++] = plain[i];
+        size_t left = whole - i - 1;
+        if (grouping && left && left % grouping == 0) n += snprintf(out + n, sizeof out - n, "%.8s", thousand);
+    }
+    if (digits) n += snprintf(out + n, sizeof out - n, "%.8s%s", decimal, plain + whole + 1);
+    out[n] = 0;
+    if (minus) n += snprintf(out + n, sizeof out - n, "%s", negative == 0 ? ")" : negative == 3 ? "-" : negative == 4 ? " -" : "");
+    return give_text(out, to, room);
 }

@@ -98,6 +98,9 @@ pub struct Api {
     pub name: String,
     pub ordinal: Option<u16>,
     pub kind: Kind,
+    /// Whether the caller removes the arguments, as for the C library. This
+    /// matters to 32-bit programs only.
+    pub cdecl: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -117,7 +120,7 @@ impl Api {
                     Some((name, o)) => (name, Some(o.parse().ok()?)),
                     None => (n, None),
                 };
-                Some(Api { name: name.trim().into(), ordinal, kind: kind.clone() })
+                Some(Api { name: name.trim().into(), ordinal, kind: kind.clone(), cdecl: false })
             };
             names.split('|').map(one).collect::<Option<Vec<_>>>()
         };
@@ -166,6 +169,7 @@ impl Family {
         let mut all: Vec<Api> =
             lines.flat_map(|l| Api::parse(l).unwrap_or_else(|| panic!("{}: cannot parse {l:?}", self.name))).collect();
         for a in &mut all {
+            a.cdecl = self.name == "win32-crt";
             if let Kind::Call { host, .. } = &mut a.kind {
                 if host.is_empty() {
                     // C has names of its own, which these must not be.
@@ -214,8 +218,19 @@ impl Lookup {
         }
         match &i.name {
             Some(name) => self.names.get(name),
-            // Only the socket library's ordinals are the same everywhere.
-            None => self.ordinals.get(&i.ordinal).filter(|_| i.dll.to_ascii_lowercase().starts_with("ws")),
+            None => {
+                let dll = i.dll.to_ascii_lowercase();
+                // The socket library's ordinals are all the same everywhere,
+                // and a few others are by custom imported by number.
+                if dll.starts_with("ws") {
+                    return self.ordinals.get(&i.ordinal);
+                }
+                match (dll.trim_end_matches(".dll"), i.ordinal) {
+                    ("comctl32", 17) => self.names.get("InitCommonControls"),
+                    ("oleaut32", 8) => self.names.get("VariantInit"),
+                    _ => None,
+                }
+            }
         }
     }
 }
@@ -698,7 +713,7 @@ mod tests {
     fn declarations() {
         let a = Api::parse("ok DeleteFileW(wpath) = unlink").unwrap();
         let kind = Kind::Call { ret: "ok".into(), params: vec!["wpath".into()], host: "unlink".into(), blocks: false };
-        assert_eq!(a, [Api { name: "DeleteFileW".into(), ordinal: None, kind }]);
+        assert_eq!(a, [Api { name: "DeleteFileW".into(), ordinal: None, kind, cdecl: false }]);
         let a = Api::parse("i32 GetACP|GetOEMCP() => 65001").unwrap();
         assert_eq!(a.len(), 2);
         assert_eq!(a[1].kind, Kind::Constant { ret: "i32".into(), params: vec![], value: "65001".into() });

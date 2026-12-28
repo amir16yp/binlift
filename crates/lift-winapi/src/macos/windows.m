@@ -1192,6 +1192,7 @@ static bool down[256];
 - (void)windowDidBecomeKey:(NSNotification *)n {
     if (active == window->self) return;
     active = window->self;
+    tell(window, WM_ACTIVATEAPP, 1, 0);
     tell(window, WM_NCACTIVATE, 1, 0);
     tell(window, WM_ACTIVATE, 1, 0);
 }
@@ -1200,6 +1201,7 @@ static bool down[256];
     active = 0;
     memset(down, 0, sizeof down);
     held = pressed = 0;
+    tell(window, WM_ACTIVATEAPP, 0, 0);
     tell(window, WM_NCACTIVATE, 0, 0);
     tell(window, WM_ACTIVATE, 0, 0);
     if (focus) {
@@ -1459,6 +1461,7 @@ int w_ShowWindow(uint64_t h, int how) {
     }
     if (!was && !active) {
         active = h;
+        tell(w, WM_ACTIVATEAPP, 1, 0);
         tell(w, WM_NCACTIVATE, 1, 0);
         tell(w, WM_ACTIVATE, 1, 0);
     }

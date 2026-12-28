@@ -39,3 +39,5 @@ extern void bl_changed_wait(int64_t milliseconds) __asm("_bl32.wait");
 extern void bl_changed_signal(void) __asm("_bl32.signal");
 extern int bl_argc __asm("_bl.argc");
 extern char **bl_argv __asm("_bl.argv");
+// A variable of a system library that the program imports.
+struct variable { uint32_t size, address; };

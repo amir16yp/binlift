@@ -548,6 +548,30 @@ impl Walker<'_> {
         s.executable && (rom || self.image.volatile.is_empty())
     }
 
+    /// The tables of code pointers among the code of a Windows program, such
+    /// as those of virtual functions. Their bytes decode as instructions, but
+    /// no code reads like several of its own addresses in a row.
+    fn pointer_runs(&self) -> Vec<std::ops::Range<u64>> {
+        const ENOUGH: u64 = 3;
+        if self.image.format != "PE" {
+            return vec![];
+        }
+        let (mut runs, mut run): (Vec<std::ops::Range<u64>>, std::ops::Range<u64>) = (vec![], 0..0);
+        let words = self.words().filter(|&(a, _)| self.image.is_executable(a));
+        for (at, word) in words.chain([(u64::MAX, 0)]) {
+            if at != run.end || !self.image.is_executable(word) {
+                if run.end - run.start >= 4 * ENOUGH {
+                    runs.push(run.clone());
+                }
+                run = at..at;
+            }
+            if self.image.is_executable(word) {
+                run.end = at + 4;
+            }
+        }
+        runs
+    }
+
     /// The aligned words of the image and where they are.
     fn words(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.image.segments.iter().flat_map(|s| {
@@ -749,7 +773,9 @@ fn discover_from(arch: &dyn Architecture, image: &Image, opts: &Options) -> Prog
     let mut covered = Vec::new();
     let mut rejected = BTreeSet::new();
     let mut ends = BTreeSet::new();
-    let mut table_data = Vec::new();
+    let runs = walker.pointer_runs();
+    let mut table_data = runs.clone();
+    let in_table = |w: &Walk| w.insns.keys().any(|a| within(&runs, a.addr));
     // Constants that instructions read from among the code.
     let mut pools = Vec::new();
     // The functions there were before any guessing.
@@ -779,7 +805,7 @@ fn discover_from(arch: &dyn Architecture, image: &Image, opts: &Options) -> Prog
                     continue;
                 }
                 let t = walker.walk(c, &functions);
-                if t.hit_undefined || t.unlikely {
+                if t.hit_undefined || t.unlikely || in_table(&t) {
                     rejected.insert(c);
                 } else {
                     work.push(c);
@@ -802,8 +828,11 @@ fn discover_from(arch: &dyn Architecture, image: &Image, opts: &Options) -> Prog
         if opts.scan_pointers {
             for c in walker.pointer_candidates(&covered) {
                 // Real code does not run into undefined instructions.
-                if !functions.contains(&c) && !walker.walk(c, &functions).hit_undefined {
-                    work.push(c);
+                if !functions.contains(&c) {
+                    let w = walker.walk(c, &functions);
+                    if !w.hit_undefined && !in_table(&w) {
+                        work.push(c);
+                    }
                 }
             }
         }

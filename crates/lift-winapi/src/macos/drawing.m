@@ -300,6 +300,24 @@ static uint32_t *colors_of(const struct info *h) {
     memcpy(c, (const uint8_t *)h + h->size, (given && given < n ? given : n) * 4);
     return c;
 }
+// The screen has no palette, but programs keep theirs in these, with red in the
+// lowest byte.
+struct palette { uint32_t count, colors[256]; };
+// The colour table of a picture. With `use` 1 it does not have colours, but
+// 16-bit places in the palette of the device context, where blue is lowest.
+static uint32_t *table_of(handle dc, const struct info *h, uint32_t use) {
+    if (use != 1) return colors_of(h);
+    struct dc *d = object_of(dc, DC);
+    struct palette *p = d ? object_of(d->palette, PALETTE) : NULL;
+    uint32_t *c = calloc(256, 4), n = 1u << h->depth, given = h->unused[2];
+    const uint16_t *places = (const uint16_t *)((const uint8_t *)h + h->size);
+    for (uint32_t i = 0; p && i < (given && given < n ? given : n); i++) {
+        if (places[i] >= p->count) continue;
+        uint32_t e = p->colors[places[i]];
+        c[i] = (e & 0xff) << 16 | (e & 0xff00) | (e >> 16 & 0xff);
+    }
+    return c;
+}
 handle w_CreateDIBSection(handle dc, const struct info *info, uint32_t use, void **bits, handle section, uint32_t offset) {
     // A program that does not ask for the pixels cannot tell how they are kept.
     int depth = bits ? info->depth : 32;
@@ -310,7 +328,7 @@ handle w_CreateDIBSection(handle dc, const struct info *info, uint32_t use, void
     }
     struct bitmap *b = new_bitmap(info->width, abs(info->height), NULL, (info->width * depth + 31) / 32 * 4, info->height > 0);
     b->depth = depth;
-    if (depth <= 8) b->palette = colors_of(info);
+    if (depth <= 8) b->palette = table_of(dc, info, use);
     // The masks of 16 bits follow the header.
     if (depth == 16 && info->compression == 3) b->green6 = ((const uint32_t *)((const uint8_t *)info + 40))[1] == 0x7e0;
     if (bits) *bits = b->bits;
@@ -1194,11 +1212,11 @@ static struct bitmap rows_as(const struct header *h, const void *bits, const uin
     return b;
 }
 // Copy between a bitmap and `count` rows from `first` on.
-static int move_bits(struct bitmap *b, uint32_t first, uint32_t count, uint8_t *bits, const struct header *h, bool get) {
+static int move_bits(handle dc, struct bitmap *b, uint32_t first, uint32_t count, uint8_t *bits, const struct header *h, bool get, uint32_t use) {
     int depth = h->depth, height = abs(h->height), done = 0;
     if (!b || (depth != 1 && depth != 4 && depth != 8 && depth != 16 && depth != 24 && depth != 32)) return 0;
     if (h->compression && h->compression != 3) return 0;
-    uint32_t *palette = depth > 8 ? NULL : get ? calloc(256, 4) : colors_of((const struct info *)h);
+    uint32_t *palette = depth > 8 ? NULL : get ? calloc(256, 4) : table_of(dc, (const struct info *)h, use);
     if (palette && get) {
         for (int i = 0; i < 1 << depth; i++) palette[i] = b->palette && b->depth == depth ? b->palette[i] : i * 0xffu / ((1 << depth) - 1) * 0x010101;
         memcpy((uint8_t *)h + h->size, palette, 4u << depth);
@@ -1225,10 +1243,10 @@ int w_GetDIBits(handle dc, handle bitmap, uint32_t first, uint32_t count, void *
         h->image = b->width * b->height * 4;
         return b->height;
     }
-    return move_bits(b, first, count, bits, h, true);
+    return move_bits(dc, b, first, count, bits, h, true, use);
 }
 int w_SetDIBits(handle dc, handle bitmap, uint32_t first, uint32_t count, const void *bits, const struct header *h, uint32_t use) {
-    return move_bits(object_of(bitmap, BITMAP), first, count, (uint8_t *)bits, h, false);
+    return move_bits(dc, object_of(bitmap, BITMAP), first, count, (uint8_t *)bits, h, false, use);
 }
 handle w_CreateDIBitmap(handle dc, const struct header *h, uint32_t init, const void *bits, const struct header *info, uint32_t use) {
     handle bitmap = w_CreateCompatibleBitmap(dc, h->width, abs(h->height));
@@ -1592,7 +1610,7 @@ handle w_CreatePenIndirect(const uint32_t *p) { return w_CreatePen(p[0], p[1], p
 int w_StretchDIBits(handle dc, int x, int y, int w, int h, int fx, int fy, int fw, int fh, const void *bits, const struct header *info,
                     uint32_t use, uint32_t op) {
     if (!bits || (info->compression && info->compression != 3)) return 0;
-    uint32_t *palette = info->depth <= 8 ? colors_of((const struct info *)info) : NULL;
+    uint32_t *palette = info->depth <= 8 ? table_of(dc, (const struct info *)info, use) : NULL;
     struct bitmap from = rows_as(info, bits, palette);
     struct bitmap *b = new_bitmap(from.width, from.height, NULL, 0, false);
     for (int j = 0; j < from.height; j++)
@@ -1654,8 +1672,6 @@ int w_GetBitmapDimensionEx(handle h, point *to) {
 
 // ---- Palettes -------------------------------------------------------------------
 
-// The screen has no palette, but programs keep theirs in these.
-struct palette { uint32_t count, colors[256]; };
 static void twenty(uint32_t *c) {
     static const uint32_t first[10] = {0, 0x80, 0x8000, 0x8080, 0x800000, 0x800080, 0x808000, 0xc0c0c0, 0xc0dcc0, 0xf0caa6};
     static const uint32_t last[10] = {0xf0fbff, 0xa4a0a0, 0x808080, 0xff, 0xff00, 0xffff, 0xff0000, 0xff00ff, 0xffff00, 0xffffff};

@@ -20,6 +20,16 @@
 
 typedef uint16_t wide;
 
+// For 32-bit programs, text is converted into, and messages are given from,
+// memory that the program can reach.
+#ifdef BL32
+#include "guest.h"
+#define malloc(n) guest_malloc(n)
+#define calloc(n, m) guest_calloc(n, m)
+#define realloc(p, n) guest_realloc(p, n)
+#define free(p) guest_free(p)
+#endif
+
 extern const uint64_t bl_image[3] __asm("_bl.image");
 extern void bl_error(int) __asm("_bl.error");
 extern size_t bl_wcslen(const wide *) __asm("_bl.wcslen");
