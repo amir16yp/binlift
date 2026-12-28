@@ -3,6 +3,8 @@
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <mach-o/dyld.h>
 #include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -423,13 +425,27 @@ static FILE *files[FILES];
 #define MMIO 0x4d000000
 static FILE *file(uint32_t h) { return h - MMIO < FILES ? files[h - MMIO] : NULL; }
 struct open_information { uint32_t flags, procedure_type, procedure; uint16_t error; };
+// As on Windows, a file to be read whose name is not a full path is looked for
+// in the program's folder first, and only then in the current one.
+static FILE *beside_program(const char *name) {
+    if (!name[0] || name[0] == '/' || name[0] == '\\' || name[1] == ':') return NULL;
+    char program[PATH_MAX], real[PATH_MAX], path[PATH_MAX];
+    uint32_t size = sizeof program;
+    if (_NSGetExecutablePath(program, &size) || !realpath(program, real)) return NULL;
+    *strrchr(real, '/') = 0;
+    if (snprintf(path, sizeof path, "%s/%s", real, name) >= (int)sizeof path) return NULL;
+    for (char *p = path + strlen(real); *p; p++)
+        if (*p == '\\') *p = '/';
+    return fopen(path, "rb");
+}
 //= i64 mmioOpenA(ptr, ptr, i32)
 int64_t x_mmioOpenA(const char *name, struct open_information *info, uint32_t flags) {
     int i = 0;
     while (i < FILES && files[i]) i++;
     if (i < FILES && name) {
         char *path = bl_path(name);
-        files[i] = fopen(path, flags & 0x1000 ? "w+b" : flags & 3 ? "r+b" : "rb");
+        if (!(flags & 0x1003)) files[i] = beside_program(name);
+        if (!files[i]) files[i] = fopen(path, flags & 0x1000 ? "w+b" : flags & 3 ? "r+b" : "rb");
         guest_free(path);
         if (files[i]) return MMIO + i;
     }
