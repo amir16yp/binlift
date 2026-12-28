@@ -37,6 +37,29 @@ keeps it. `-o FILE` sets the output and `-j N` the number of parallel jobs.
 `binlift build game.gba -o game.exe` does the lifting and building in one step.
 `binlift interp game.gba` runs a ROM without lifting it, as a reference.
 
+## Window and graphics
+
+`--backend` of `binlift build` and `binlift lift` chooses what a 2D or 3D console
+program shows its picture with. Only that library is built into the program.
+
+| `--backend` | Window | Graphics card | Needs |
+| --- | --- | --- | --- |
+| `wgpu` (default) | [winit](https://github.com/rust-windowing/winit), drawn with wgpu | Draws the 3D consoles, and 2D ones as described under [Recompiled programs](#recompiled-programs) | Nothing |
+| `minifb` | [minifb](https://github.com/emoon/rust_minifb) | Not used | Nothing |
+| `sdl` | [SDL 2](https://libsdl.org) | Not used | SDL 2 installed, to build and to run (`brew install sdl2`) |
+
+```bash
+binlift build game.gba --backend sdl -o game
+```
+
+Without the graphics card the processor draws everything, which is much slower
+for the 3D consoles. Given a folder that was lifted before, `build --backend`
+changes its runtime library.
+
+The runtimes that `cargo build --workspace` makes are those of `wgpu`. For
+`minifb` and `sdl`, `binlift` runs cargo the first time to build the one it
+needs, into `target/backends/`, so this takes the source of `binlift` and Rust.
+
 ## In a browser
 
 The 2D consoles (all but PlayStation, PlayStation 2 and Nintendo 64, and not
@@ -558,7 +581,7 @@ Jump tables are always recovered, since finding code depends on it.
 | `lift-lynx`, `lift-pce` | ROM formats of the Atari Lynx, with its encrypted loader, and the PC Engine |
 | `lift-analysis` | Code discovery, toolchain detection, transforms |
 | `lift-llvm` | LLVM IR output. Its docs describe the execution model |
-| `lift-runtime` | Window, sound, keyboard and gamepad input and their settings for any guest, with minifb as the first backend |
+| `lift-runtime` | Window, sound, keyboard and gamepad input and their settings for any guest; the window is made with wgpu, minifb or SDL |
 | `gba-runtime` | The GBA hardware and BIOS, on top of `lift-runtime` |
 | `mos6502-machine` | What all 6502 consoles share: dispatch, exact timing, interrupts |
 | `nes-runtime`, `atari-runtime`, `lynx-runtime`, `pce-runtime` | The hardware around the CPU, as a `mos6502_machine::Bus` each |

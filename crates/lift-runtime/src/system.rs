@@ -67,10 +67,15 @@ pub fn autosave_due(frame: u64) -> bool {
 }
 
 /// Run a recompiled program and return its exit status. Guest calls nest on the
-/// host stack, so it gets a generous one. (In a browser the stack is what it
-/// is, and there are no threads to give it another.)
+/// host stack, so it gets a generous one: a thread of its own, except on macOS,
+/// where only the first thread may have a window, so the build script gives
+/// that one the stack. (In a browser the stack is what it is, and there are no
+/// threads to give it another.)
 pub fn launch(run: impl FnOnce() -> Result<(), String> + Send + 'static) -> i32 {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_os = "macos")]
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+        .unwrap_or_else(|_| Err("the runtime panicked".into()));
+    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     let result = std::thread::Builder::new()
         .stack_size(256 << 20)
         .spawn(run)

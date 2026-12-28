@@ -177,7 +177,7 @@ impl Config {
             }
         }
         // There is no way to the graphics card from here.
-        c.software |= cfg!(target_arch = "wasm32");
+        c.software |= cfg!(any(target_arch = "wasm32", not(feature = "wgpu")));
         Ok(c)
     }
 }
@@ -199,7 +199,7 @@ impl Host {
             let web = crate::web::Web::open(config.fps, &controller);
             return Ok(Host::with_backend(config, Box::new(web)));
         }
-        #[cfg(all(feature = "minifb", not(target_arch = "wasm32")))]
+        #[cfg(all(feature = "windowed", not(target_arch = "wasm32")))]
         if !config.headless {
             let beside = || std::env::current_exe().unwrap_or_default().with_file_name("settings.json");
             let path = config.settings.clone().unwrap_or_else(beside);

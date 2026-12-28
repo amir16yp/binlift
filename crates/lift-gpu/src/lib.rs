@@ -7,12 +7,18 @@
 //! function `shade(record, x, y)` that changes the variables `color` and `depth`
 //! of one pixel, reading its record from `prims` and anything else from `data`.
 //! Pixels are words in whatever form the console likes. See `common.wgsl`.
+//!
+//! Without the `wgpu` feature, and in a browser, there is no graphics card:
+//! nothing can be made to draw with, and the consoles draw on the processor.
 
-#[cfg(not(target_arch = "wasm32"))]
+mod shared;
+pub use shared::*;
+
+#[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
 mod native;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
 pub use native::*;
-#[cfg(target_arch = "wasm32")]
-mod web;
-#[cfg(target_arch = "wasm32")]
-pub use web::*;
+#[cfg(not(all(feature = "wgpu", not(target_arch = "wasm32"))))]
+mod none;
+#[cfg(not(all(feature = "wgpu", not(target_arch = "wasm32"))))]
+pub use none::*;

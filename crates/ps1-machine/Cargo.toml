@@ -11,5 +11,9 @@ lift-mips.workspace = true
 lift-ps1.workspace = true
 lift-runtime.workspace = true
 
+[dev-dependencies]
+# To compare the pictures of the graphics card with those of the processor.
+lift-gpu = { workspace = true, features = ["wgpu"] }
+
 [lints]
 workspace = true

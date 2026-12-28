@@ -1,12 +1,15 @@
-//! In a browser there is no graphics card to be had without asynchronous calls,
-//! which a recompiled program cannot make: the processor draws everything.
+//! No graphics card: the processor draws everything.
+
+use crate::{Batch, Surface};
+
+const WHY: &str = "built without wgpu";
 
 /// Never made; see [`Lines::new`].
 pub enum Lines {}
 
 impl Lines {
     pub fn new(_source: &str, _width: usize) -> Result<Lines, String> {
-        Err("not in a browser".into())
+        Err(WHY.into())
     }
     pub fn memory(&mut self, _words: &[u32]) {
         match *self {}
@@ -22,11 +25,17 @@ impl Lines {
     }
 }
 
-/// The rasterizer of the 3D consoles, which have no web build.
-pub struct Rasterizer;
+/// Never made; see [`Rasterizer::new`].
+pub enum Rasterizer {}
 
 impl Rasterizer {
+    pub fn new(_source: &str) -> Result<Rasterizer, String> {
+        Err(WHY.into())
+    }
     pub fn adapter() -> Option<&'static str> {
         None
+    }
+    pub fn draw(&mut self, _batch: &mut Batch, _surface: Surface) {
+        match *self {}
     }
 }

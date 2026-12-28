@@ -60,6 +60,8 @@ pub struct Lifted {
     pub fast_memory: bool,
     /// Write every flag back at calls and returns, even those no code reads.
     pub keep_flags: bool,
+    /// What shows the picture of a recompiled console program.
+    pub backend: build::Backend,
 }
 
 /// Parse a transform list: `all`, or names separated by commas.
@@ -150,7 +152,7 @@ pub fn lift_with(
     let cx = Context { arch, image: &image, facts: &facts };
     let applied = transforms.iter().map(|t| (t.name(), t.run(&mut program, &cx))).collect();
     let reports = transforms.iter().filter_map(|t| Some((t.name(), t.report(&program, &cx)?))).collect();
-    Ok(Lifted { image, arch, platform, program, overlays, companion, applied, reports, data, assets, notes: Default::default(), port: None, libraries: vec![], modules, library: false, fast_memory: false, keep_flags: false })
+    Ok(Lifted { image, arch, platform, program, overlays, companion, applied, reports, data, assets, notes: Default::default(), port: None, libraries: vec![], modules, library: false, fast_memory: false, keep_flags: false, backend: Default::default() })
 }
 
 /// Where a packed Windows program goes once it has unpacked itself: its first

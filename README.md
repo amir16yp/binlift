@@ -97,6 +97,10 @@ target/release/binlift build game.gba -o game
 ./game
 ```
 
+A console game shows its picture with wgpu. `--backend minifb` or
+`--backend sdl` builds it with
+[another library instead](docs/REFERENCE.md#window-and-graphics).
+
 **Or keep the code, to read or change it:**
 
 ```bash

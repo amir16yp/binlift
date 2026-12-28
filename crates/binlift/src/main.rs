@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Context as _, Result};
-use binlift::build::{build, build_web};
+use binlift::build::{build, build_web, Backend};
 use binlift::{disc, interpret, lift, lift_with, output, rebuild, registry, select_transforms, symbols, unpack};
 use clap::{Args, Parser, Subcommand};
 use lift_analysis::transform::Context;
@@ -78,6 +78,10 @@ struct LiftArgs {
     /// consoles). `build` then builds that, into a folder
     #[arg(long)]
     web: bool,
+    /// What a recompiled 2D or 3D console program shows its picture with; only
+    /// this is built into it [default: wgpu]
+    #[arg(long, value_enum, value_name = "NAME")]
+    backend: Option<Backend>,
     /// Runtime library to use instead of the bundled one
     #[arg(long)]
     runtime: Option<PathBuf>,
@@ -148,6 +152,12 @@ fn run_lift(file: &Path, dir: &Path, name: &Path, args: &LiftArgs) -> Result<()>
         bytes = binlift::rebase(bytes, system)?;
         image = registry::load(&bytes)?;
     }
+    if args.backend.is_some() {
+        anyhow::ensure!(
+            image.format != "PE" && registry::runtime_library(image.platform).is_some(),
+            "--backend is for console programs"
+        );
+    }
     let arch = registry::architecture(image.isa);
     let database = symbols::find(&bytes, image.platform, args.symbols.as_deref())?;
     let mut entries: Vec<_> = arch.map_or(vec![], |arch| args.entries.iter().map(|&e| arch.code_pointer(e)).collect());
@@ -175,6 +185,7 @@ fn run_lift(file: &Path, dir: &Path, name: &Path, args: &LiftArgs) -> Result<()>
         l.fast_memory = args.fast_memory;
     }
     l.keep_flags = args.keep_flags;
+    l.backend = args.backend.unwrap_or_default();
     let named = database.as_ref().map(|d| d.apply(&mut l));
     let m = output::write(&l, dir, args.runtime.as_deref())?;
     if args.web {
@@ -233,6 +244,15 @@ fn run_lift(file: &Path, dir: &Path, name: &Path, args: &LiftArgs) -> Result<()>
     Ok(())
 }
 
+/// Give an already lifted console program another backend.
+fn set_backend(dir: &Path, backend: Backend, runtime: Option<&Path>) -> Result<()> {
+    let path = dir.join("manifest.json");
+    let text = std::fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
+    let m: output::Manifest = serde_json::from_str(&text).with_context(|| format!("cannot read {}", path.display()))?;
+    let name = m.runtime.context("--backend is for console programs")?;
+    binlift::build::install(dir, &name, &output::program_name(&m.title), runtime, backend)
+}
+
 fn run_disc(file: &Path, dir: &Path, name: &Path) -> Result<()> {
     let name = name.file_stem().unwrap_or_default().to_string_lossy();
     let r = disc::lift(&read(file)?, dir, &name, |source| println!("  {source}"))?;
@@ -289,6 +309,7 @@ fn main() -> Result<()> {
         Command::Detect { file } => run_detect(&file),
         Command::Lift { file, output, lift } => {
             if !file.is_dir() && disc::detect(&read(&file)?) {
+                anyhow::ensure!(lift.backend.is_none(), "--backend is for console programs");
                 run_disc(&file, &output, &file)
             } else {
                 run_lift(&file, &output, &file, &lift)
@@ -320,12 +341,16 @@ fn main() -> Result<()> {
                 } else {
                     output
                 };
+                anyhow::ensure!(lift.backend.is_none(), "--backend is for console programs");
                 let dir = output.with_extension("lifted");
                 run_disc(&input, &dir, &output)?;
                 build(&dir, &output, &opt_level)?;
                 return Ok(());
             }
             let dir = if input.is_dir() {
+                if let Some(backend) = lift.backend {
+                    set_backend(&input, backend, lift.runtime.as_deref())?;
+                }
                 input
             } else {
                 let dir = output.with_extension("lifted");

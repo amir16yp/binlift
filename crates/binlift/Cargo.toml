@@ -26,7 +26,7 @@ lift-llvm.workspace = true
 lift-lynx.workspace = true
 lift-nes.workspace = true
 lift-pce.workspace = true
-lift-runtime.workspace = true
+lift-runtime = { workspace = true, features = ["wgpu"] }
 lift-sm83.workspace = true
 lift-sms.workspace = true
 lift-z80.workspace = true

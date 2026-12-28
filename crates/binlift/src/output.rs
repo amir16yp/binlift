@@ -202,7 +202,7 @@ pub fn write(l: &Lifted, dir: &Path, runtime: Option<&Path>) -> Result<Manifest>
                 fs::write(dir.join("code").join(format!("{module}.ll")), ir)?;
             }
         }
-        build::install(dir, name, &program_name(&m.title), runtime)?;
+        build::install(dir, name, &program_name(&m.title), runtime, l.backend)?;
     }
     Ok(m)
 }

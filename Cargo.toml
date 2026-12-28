@@ -40,14 +40,14 @@ lift-pce = { path = "crates/lift-pce" }
 lift-gba = { path = "crates/lift-gba" }
 lift-analysis = { path = "crates/lift-analysis" }
 lift-llvm = { path = "crates/lift-llvm" }
-lift-runtime = { path = "crates/lift-runtime" }
-lift-gpu = { path = "crates/lift-gpu" }
+lift-runtime = { path = "crates/lift-runtime", default-features = false }
+lift-gpu = { path = "crates/lift-gpu", default-features = false }
 atari-runtime = { path = "crates/atari-runtime" }
 mos6502-machine = { path = "crates/mos6502-machine" }
 lynx-runtime = { path = "crates/lynx-runtime" }
 pce-runtime = { path = "crates/pce-runtime" }
 nes-runtime = { path = "crates/nes-runtime" }
-gba-runtime = { path = "crates/gba-runtime" }
+gba-runtime = { path = "crates/gba-runtime", default-features = false }
 
 # A lifted program links its runtime from the profile that built binlift, so
 # everything that ends up in a runtime is optimised in full even in dev builds.

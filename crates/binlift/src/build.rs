@@ -13,13 +13,68 @@ const BUILD_PS1: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/templ
 const BUILD_CMD: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/templates/build.cmd"));
 const BUILD_SH: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/templates/build.sh"));
 
-/// What the Rust standard library, minifb and gilrs need from each system.
-/// Rust uses the DLL C runtime, so clang must not add the static one.
+/// What shows the picture of a recompiled program, and is built into it. See
+/// the features of `lift-runtime`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum Backend {
+    /// A winit window drawn with wgpu, which also draws the 3D consoles on the
+    /// graphics card
+    #[default]
+    Wgpu,
+    /// A minifb window; the processor draws everything
+    Minifb,
+    /// An SDL 2 window; the processor draws everything. SDL has to be
+    /// installed, also to run the program
+    Sdl,
+}
+
+impl Backend {
+    /// The name of its feature in the runtimes.
+    pub fn name(self) -> &'static str {
+        match self {
+            Backend::Wgpu => "wgpu",
+            Backend::Minifb => "minifb",
+            Backend::Sdl => "sdl",
+        }
+    }
+
+    /// What the Rust standard library, gilrs and the backend need from Windows.
+    /// Rust uses the DLL C runtime, so clang must not add the static one.
+    fn windows_libs(self) -> String {
+        let own = match self {
+            Backend::Wgpu => " -lshell32 -lole32 -luxtheme -ldwmapi -limm32",
+            Backend::Minifb => "",
+            Backend::Sdl => " -lSDL2",
+        };
+        format!("{WINDOWS_LIBS}{own}")
+    }
+
+    fn macos_libs(self) -> String {
+        let own = match self {
+            Backend::Wgpu => {
+                "-framework Cocoa -framework Metal -framework QuartzCore -framework CoreGraphics -framework CoreVideo -framework Carbon -framework IOKit -framework CoreFoundation"
+            }
+            Backend::Minifb => {
+                "-framework Cocoa -framework Metal -framework MetalKit -framework Carbon -framework IOKit -framework CoreFoundation"
+            }
+            // The script asks SDL where it is.
+            Backend::Sdl => "$(sdl2-config --libs) -framework Cocoa -framework IOKit -framework CoreFoundation",
+        };
+        // The program runs on its first thread, on which guest calls nest.
+        format!("-Wl,-stack_size,0x10000000 {own}")
+    }
+
+    fn linux_libs(self) -> &'static str {
+        match self {
+            Backend::Wgpu => "-lpthread -ldl -lm -ludev",
+            Backend::Minifb => "-lpthread -ldl -lm -lX11 -lXcursor -lxkbcommon -lwayland-client -lwayland-cursor -ludev",
+            Backend::Sdl => "$(sdl2-config --libs) -lpthread -ldl -lm -ludev",
+        }
+    }
+}
+
 const WINDOWS_LIBS: &str =
     "\"-Wl,-nodefaultlib:libcmt\" -lmsvcrt -lkernel32 -lntdll -lsynchronization -luserenv -lws2_32 -ldbghelp -luser32 -lgdi32 -lwinmm";
-const MACOS_LIBS: &str =
-    "-framework Cocoa -framework Metal -framework MetalKit -framework Carbon -framework IOKit -framework CoreFoundation";
-const LINUX_LIBS: &str = "-lpthread -ldl -lm -lX11 -lXcursor -lxkbcommon -lwayland-client -lwayland-cursor -ludev";
 
 /// Where the runtime library of each system goes in the output directory, and
 /// the target it is built for.
@@ -68,17 +123,62 @@ fn add_runtime(dir: &Path, from: &Path, system: &str, file: &str) -> Result<()> 
     Ok(())
 }
 
+/// Build the runtime `name` with another backend than the one it comes with,
+/// in a directory of its own, so that the usual build stays as it is. Cargo
+/// does nothing if it is already up to date.
+fn build_backend(name: &str, backend: Backend) -> Result<PathBuf> {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let target = source.join("target/backends").join(backend.name());
+    let package = name.replace('_', "-");
+    if !source.join("Cargo.toml").exists() {
+        bail!("the source of binlift is needed to build {package} with {}; or pass --runtime", backend.name());
+    }
+    progress::step(format_args!("building {package} with {}", backend.name()));
+    let status = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+        .args(["build", "--release", "-p", &package, "--no-default-features", "--features", backend.name()])
+        .arg("--manifest-path")
+        .arg(source.join("Cargo.toml"))
+        .arg("--target-dir")
+        .arg(&target)
+        .status()
+        .context("cannot run cargo")?;
+    if !status.success() {
+        bail!("cannot build {package} with {}", backend.name());
+    }
+    Ok(target)
+}
+
 /// Add the runtime library `name` of this system, or `custom` in its place, and
 /// those of the other systems as far as they have been built. The scripts say
 /// how to get one that is missing.
-fn add_runtimes(dir: &Path, name: &str, custom: Option<&Path>) -> Result<()> {
+fn add_runtimes(dir: &Path, name: &str, custom: Option<&Path>, backend: Backend) -> Result<()> {
     let this = this_system();
     let file = if cfg!(all(windows, not(target_env = "msvc"))) { format!("lib{name}.a") } else { library(name, &this) };
-    let from = custom.map_or_else(|| find_runtime(&file), |p| Ok(p.to_path_buf()))?;
+    // Where the libraries built with another backend are.
+    let other = match (backend, custom) {
+        (Backend::Wgpu, _) | (_, Some(_)) => None,
+        _ => Some(build_backend(name, backend)?),
+    };
+    let from = match (custom, &other) {
+        (Some(p), _) => p.to_path_buf(),
+        (None, Some(target)) => target.join("release").join(&file),
+        (None, None) => find_runtime(&file)?,
+    };
+    // Scripts of an earlier run may have left those of another backend.
+    let runtimes = dir.join("runtime");
+    for (system, _) in SYSTEMS {
+        let _ = fs::remove_file(runtimes.join(system).join(library(name, system)));
+    }
     add_runtime(dir, &from, &this, &library(name, &this))?;
     for (system, target) in SYSTEMS.iter().filter(|s| s.0 != this) {
         let file = library(name, system);
-        let built = ["release", "debug"].iter().find_map(|p| find_runtime(&format!("{target}/{p}/{file}")).ok());
+        let built = ["release", "debug"].iter().find_map(|profile| {
+            let path = format!("{target}/{profile}/{file}");
+            match &other {
+                Some(directory) => Some(directory.join(path)).filter(|p| p.exists()),
+                None => find_runtime(&path).ok(),
+            }
+        });
         if let Some(from) = built {
             add_runtime(dir, &from, system, &file)?;
         }
@@ -98,6 +198,7 @@ struct Script<'a> {
     /// Sources besides the lifted code, for PowerShell.
     data: &'a str,
     link: &'a str,
+    backend: Backend,
 }
 
 impl Script<'_> {
@@ -109,7 +210,7 @@ impl Script<'_> {
             .replace("@OUTPUT@", self.output)
             .replace("@NAME@", self.program)
             .replace("@RUNTIME@", self.runtime)
-            .replace("@LIBS@", WINDOWS_LIBS)
+            .replace("@LIBS@", &self.backend.windows_libs())
     }
 
     /// `name.ps1` and `name.cmd`.
@@ -218,8 +319,9 @@ New-Item -ItemType Directory -Force $output | Out-Null
 & $clang "@$rsp" -Wno-unused-command-line-argument "@$list" -o "$output\game.wasm" {flags}
 if ($LASTEXITCODE -eq 0) {{ Copy-Item -Path "$root\page\*" -Destination $output -Force }}"#
     );
-    let script =
-        Script { program, output: "web", runtime: &runtime, fixed: &fixed, data: r#", "$root\data.c""#, link: &link };
+    let data = r#", "$root\data.c""#;
+    let backend = Backend::default();
+    let script = Script { program, output: "web", runtime: &runtime, fixed: &fixed, data, link: &link, backend };
     script.write_windows(dir, "build-web")?;
     let link = format!(
         r#"mkdir -p "$output"
@@ -239,24 +341,30 @@ cp "$root"/page/* "$output"/"#
 
 /// Add the runtime library `name` and the build scripts for every system.
 /// `program` names the executable to build; `custom` replaces the bundled runtime.
-pub fn install(dir: &Path, name: &str, program: &str, custom: Option<&Path>) -> Result<()> {
-    add_runtimes(dir, name, custom)?;
+pub fn install(dir: &Path, name: &str, program: &str, custom: Option<&Path>, backend: Backend) -> Result<()> {
+    add_runtimes(dir, name, custom, backend)?;
     let (output, runtime) = (format!("{program}.exe"), library(name, ""));
     let data = r#", "$root\data.c""#;
-    let windows = Script { program, output: &output, runtime: &runtime, fixed: &[], data, link: LINK };
+    let windows = Script { program, output: &output, runtime: &runtime, fixed: &[], data, link: LINK, backend };
     windows.write_windows(dir, "build")?;
     let runtime = format!("lib{name}.a");
     let unix = Script { output: program, runtime: &runtime, link: LINK_SH, ..windows };
-    unix.write_unix(dir, "build", &name.replace('_', "-"), MACOS_LIBS, LINUX_LIBS)
+    let mut package = name.replace('_', "-");
+    if backend != Backend::default() {
+        package = format!("{package} --no-default-features --features {}", backend.name());
+    }
+    unix.write_unix(dir, "build", &package, &backend.macos_libs(), backend.linux_libs())
 }
 
 /// The library with the x86 instructions that are not lifted to plain IR, and
 /// the script that builds a Windows program for macOS.
 pub fn install_port(dir: &Path, program: &str, links: &str, libraries: bool, custom: Option<&Path>) -> Result<()> {
     const NAME: &str = "lift_x86";
-    add_runtimes(dir, NAME, custom)?;
+    // It has no window of its own.
+    let backend = Backend::default();
+    add_runtimes(dir, NAME, custom, backend)?;
     let runtime = format!("lib{NAME}.a");
-    let script = Script { program, output: program, runtime: &runtime, fixed: &[], data: "", link: LINK_SH };
+    let script = Script { program, output: program, runtime: &runtime, fixed: &[], data: "", link: LINK_SH, backend };
     // Libraries take what they need of the runtime from the program.
     let links = if libraries { format!("{links} -Wl,-export_dynamic") } else { links.to_string() };
     script.write_unix(dir, "build", "lift-x86", &links, "")?;
@@ -303,7 +411,9 @@ $dll = Join-Path (Split-Path -Parent $output) "{dll}"
 if ($LASTEXITCODE -eq 0) {{ Copy-Item -LiteralPath "$root\image\@NAME@.exe" -Destination $output -Force }}"#
     );
     let output = format!("{program}.exe");
-    Script { program, output: &output, runtime: RUNTIME, fixed: &fixed, data: "", link: &link }.write_windows(dir, "build")
+    let backend = Backend::Minifb;
+    Script { program, output: &output, runtime: RUNTIME, fixed: &fixed, data: "", link: &link, backend }
+        .write_windows(dir, "build")
 }
 
 /// Run the build script of an output directory.

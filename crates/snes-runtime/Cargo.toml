@@ -8,6 +8,13 @@ edition.workspace = true
 # Not an rlib: it exports the same symbols as the other runtimes.
 crate-type = ["staticlib"]
 
+[features]
+# What shows the picture; see lift-runtime.
+default = ["wgpu"]
+wgpu = ["lift-runtime/wgpu"]
+minifb = ["lift-runtime/minifb"]
+sdl = ["lift-runtime/sdl"]
+
 [dependencies]
 lift-65816.workspace = true
 lift-runtime.workspace = true

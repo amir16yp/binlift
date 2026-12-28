@@ -1,45 +1,43 @@
-//! The minifb backend.
+//! The window backend: timing, keys, gamepads and the settings menu. The window
+//! itself is a [`Screen`], made with whichever library the build chose.
 
 use crate::gamepads::Gamepads;
 use crate::host::{Backend, Config, Frame, Inputs};
 use crate::hud::{Hud, Sample as Timing};
 use crate::menu::{Menu, Outcome};
 use crate::pad::PadInput;
+use crate::screen::{self, Screen};
 use crate::settings::{load_hud, save_hud, Action, Bindings, Controller};
 use crate::sound::{Sample, RATE};
 use crate::speaker::{Speaker, TARGET};
-use minifb::{Key, MouseButton, MouseMode, ScaleMode, WindowOptions};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-/// Every key that can be bound.
+/// Every key that can be bound, by the name it has in the settings file.
 #[rustfmt::skip]
-const KEYS: [Key; 106] = {
-    use Key::*;
-    [
-        Key0, Key1, Key2, Key3, Key4, Key5, Key6, Key7, Key8, Key9,
-        A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
-        F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12, F13, F14, F15,
-        Down, Left, Right, Up, Apostrophe, Backquote, Backslash, Comma, Equal, LeftBracket, Minus, Period,
-        RightBracket, Semicolon, Slash, Backspace, Delete, End, Enter, Escape, Home, Insert, Menu, PageDown, PageUp,
-        Pause, Space, Tab, NumLock, CapsLock, ScrollLock, LeftShift, RightShift, LeftCtrl, RightCtrl,
-        NumPad0, NumPad1, NumPad2, NumPad3, NumPad4, NumPad5, NumPad6, NumPad7, NumPad8, NumPad9,
-        NumPadDot, NumPadSlash, NumPadAsterisk, NumPadMinus, NumPadPlus, NumPadEnter,
-        LeftAlt, RightAlt, LeftSuper, RightSuper,
-    ]
-};
+const KEYS: [Key; 106] = [
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V",
+    "W", "X", "Y", "Z",
+    "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "F13", "F14", "F15",
+    "Down", "Left", "Right", "Up", "Apostrophe", "Backquote", "Backslash", "Comma", "Equal", "LeftBracket", "Minus",
+    "Period", "RightBracket", "Semicolon", "Slash", "Backspace", "Delete", "End", "Enter", "Escape", "Home", "Insert",
+    "Menu", "PageDown", "PageUp", "Pause", "Space", "Tab", "NumLock", "CapsLock", "ScrollLock", "LeftShift",
+    "RightShift", "LeftCtrl", "RightCtrl",
+    "NumPad0", "NumPad1", "NumPad2", "NumPad3", "NumPad4", "NumPad5", "NumPad6", "NumPad7", "NumPad8", "NumPad9",
+    "NumPadDot", "NumPadSlash", "NumPadAsterisk", "NumPadMinus", "NumPadPlus", "NumPadEnter",
+    "LeftAlt", "RightAlt", "LeftSuper", "RightSuper",
+];
 
-/// minifb's name of a key, except that digits are just that.
-fn name(key: Key) -> String {
-    format!("{key:?}").trim_start_matches("Key").into()
-}
+/// A key, by its name in [`KEYS`].
+type Key = &'static str;
 
 fn parse(s: &str) -> Option<Key> {
-    KEYS.into_iter().find(|&k| name(k).eq_ignore_ascii_case(s))
+    KEYS.into_iter().find(|k| k.eq_ignore_ascii_case(s))
 }
 
 pub struct Window {
-    window: minifb::Window,
+    screen: screen::Window,
     controller: Controller,
     path: PathBuf,
     bindings: Bindings,
@@ -77,21 +75,14 @@ impl Window {
         width: usize,
         height: usize,
     ) -> Result<Window, String> {
-        let bindings = Bindings::load(&path, &controller, |s| parse(s).map(name))?;
-        let options =
-            WindowOptions { resize: true, scale_mode: ScaleMode::AspectRatioStretch, ..WindowOptions::default() };
-        // Not `Scale::FitScreen`: it can exceed the screen, and on Windows the
-        // picture is then cut off until the window is resized.
+        let bindings = Bindings::load(&path, &controller, |s| parse(s).map(String::from))?;
         let scale = (960 / width).min(640 / height).max(1);
-        let mut window = minifb::Window::new(&config.title, width * scale, height * scale, options)
-            .map_err(|e| format!("cannot open a window: {e}"))?;
-        // Frame rates are not whole numbers, so do the timing here.
-        window.set_target_fps(0);
+        let screen = screen::Window::open(&config.title, width * scale, height * scale)?;
         let keys = lookup(&bindings);
         let hud = load_hud(&path)?.then(|| Hud::new(config.fps.max(1.0), Instant::now()));
         let speaker = if config.mute { None } else { Speaker::open().map_err(|e| eprintln!("{e}")).ok() };
         Ok(Window {
-            window,
+            screen,
             controller,
             path,
             bindings,
@@ -129,12 +120,12 @@ impl Window {
 
     /// Show a picture and handle window events. `false` if the window is gone.
     fn show(&mut self, f: Frame) -> bool {
-        update(&mut self.window, f)
+        self.screen.update(f)
     }
 
-    fn held(&self, player: usize, action: Action) -> bool {
+    fn held(&self, down: &[Key], player: usize, action: Action) -> bool {
         let key = |&(k, p, a): &(Key, usize, Action)| {
-            (p, a) == (player, action) && self.window.is_key_down(k) && !self.ignored.contains(&k)
+            (p, a) == (player, action) && down.contains(&k) && !self.ignored.contains(&k)
         };
         self.keys.iter().any(key) || pad_held(&self.pads, &self.bindings, self.controller.players.len(), player, action)
     }
@@ -144,9 +135,9 @@ impl Window {
     fn menu(&mut self) -> bool {
         let controller = self.controller;
         let mut menu = Menu::new(&controller, self.bindings.clone(), self.hud.is_some());
-        let mut before = self.window.get_keys();
+        let mut before = self.screen.keys();
         let mut pads_before = std::mem::take(&mut self.pads);
-        let mut clicked = self.window.get_mouse_down(MouseButton::Left);
+        let mut clicked = self.screen.mouse_down();
         loop {
             std::thread::sleep(Duration::from_millis(16));
             let frame = menu.draw();
@@ -155,10 +146,10 @@ impl Window {
                 return false;
             }
             let mut outcome = Outcome::Stay;
-            let down = self.window.get_keys();
-            for &key in down.iter().filter(|k| !before.contains(k) && KEYS.contains(k)) {
+            let down = self.screen.keys();
+            for &key in down.iter().filter(|k| !before.contains(k)) {
                 if outcome == Outcome::Stay {
-                    outcome = menu.key(&name(key));
+                    outcome = menu.key(key);
                 }
             }
             before = down;
@@ -170,10 +161,10 @@ impl Window {
                 }
             }
             pads_before = pads;
-            let click = self.window.get_mouse_down(MouseButton::Left);
+            let click = self.screen.mouse_down();
             if click && !clicked && outcome == Outcome::Stay {
-                let mouse = self.window.get_unscaled_mouse_pos(MouseMode::Discard);
-                if let Some((x, y)) = mouse.and_then(|at| unscale(at, self.window.get_size(), size)) {
+                let mouse = self.screen.mouse();
+                if let Some((x, y)) = mouse.and_then(|at| unscale(at, self.screen.size(), size)) {
                     outcome = menu.click(x, y);
                 }
             }
@@ -203,15 +194,6 @@ impl Window {
             return true;
         }
     }
-}
-
-/// Put a picture in the window and handle its events. `false` if it is gone.
-fn update(window: &mut minifb::Window, f: Frame) -> bool {
-    if let Err(e) = window.update_with_buffer(f.pixels, f.width, f.height) {
-        eprintln!("display error: {e}");
-        return false;
-    }
-    window.is_open()
 }
 
 fn lookup(bindings: &Bindings) -> Vec<(Key, usize, Action)> {
@@ -245,30 +227,30 @@ impl Backend for Window {
             Some(hud) => {
                 let sound = self.speaker.as_ref().map(|s| Duration::from_secs_f64(s.queued() as f64 / RATE as f64));
                 hud.add(start, Timing { emulation, display: self.displayed, sound, interpreted });
-                update(&mut self.window, hud.draw(f))
+                self.screen.update(hud.draw(f))
             }
-            None => update(&mut self.window, f),
+            None => self.screen.update(f),
         };
         self.displayed = start.elapsed();
         if !open {
             return None;
         }
-        let window = &self.window;
-        self.ignored.retain(|&k| window.is_key_down(k));
+        let down = self.screen.keys();
+        self.ignored.retain(|k| down.contains(k));
         self.gamepads.update();
         self.pads = self.gamepads.pressed();
         self.ignored_pads.retain(|p| self.pads.contains(p));
         self.pads.retain(|p| !self.ignored_pads.contains(p));
-        if self.held(0, Action::Quit) {
+        if self.held(&down, 0, Action::Quit) {
             return None;
         }
-        if (std::mem::take(&mut self.configure) || self.held(0, Action::Settings)) && !self.menu() {
+        if (std::mem::take(&mut self.configure) || self.held(&down, 0, Action::Settings)) && !self.menu() {
             return None;
         }
         let mut inputs = Inputs::default();
         for (player, buttons) in self.controller.players.iter().enumerate() {
             for &button in buttons.iter() {
-                if self.held(player, Action::Button(button)) {
+                if self.held(&down, player, Action::Button(button)) {
                     inputs[player].press(button);
                 }
             }
@@ -296,10 +278,9 @@ mod tests {
     #[test]
     fn key_names() {
         for key in KEYS {
-            assert_eq!(parse(&name(key)), Some(key));
+            assert_eq!(parse(key), Some(key));
         }
-        assert_eq!(parse("0"), Some(Key::Key0));
-        assert_eq!(parse("leftshift"), Some(Key::LeftShift));
+        assert_eq!(parse("leftshift"), Some("LeftShift"));
         assert_eq!(parse("Unknown"), None);
         let all = Controller { id: "all", name: "All", players: &[&Button::ALL] };
         let defaults = Bindings::defaults(&all);
