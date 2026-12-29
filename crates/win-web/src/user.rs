@@ -41,6 +41,10 @@ struct User {
     /// Where the page last saw the mouse, and how far it and its wheel went.
     seen: Option<(i32, i32)>,
     moved: [i32; 3],
+    /// How often in a row the program has put the cursor somewhere, when it
+    /// last did, and whether the page holds the mouse for it.
+    warps: (u32, u32),
+    held: bool,
     shown: i32,
     quit: Option<u32>,
     next: u32,
@@ -110,6 +114,12 @@ pub fn moved() -> [i32; 3] {
     user().moved
 }
 
+/// Games without DirectInput put the cursor back where it was, over and over,
+/// and see how far it has strayed. Those move it from where they put it.
+fn warping(u: &User) -> bool {
+    u.warps.0 >= 3 && ticks().wrapping_sub(u.warps.1) < 500
+}
+
 /// The mouse is at (`x`, `y`), or if that is not known, where it was.
 fn place(x: u32, y: u32) -> u32 {
     let u = user();
@@ -118,13 +128,17 @@ fn place(x: u32, y: u32) -> u32 {
         let from = u.seen.replace(to).unwrap_or(to);
         u.moved[0] += to.0 - from.0;
         u.moved[1] += to.1 - from.1;
-        u.cursor = to;
+        u.cursor = if warping(u) { (u.cursor.0 + to.0 - from.0, u.cursor.1 + to.1 - from.1) } else { to };
     }
     (u.cursor.1 as u32) << 16 | (u.cursor.0 as u32 & 0xffff)
 }
 
 /// Take what the page has seen of the keyboard and the mouse.
 pub fn pump() {
+    if user().held && !warping(user()) {
+        user().held = false;
+        unsafe { host::blw_mouse(0) };
+    }
     let mut e = [0u32; 4];
     let mut any = false;
     while unsafe { host::blw_event(e.as_mut_ptr()) } != 0 {
@@ -600,7 +614,15 @@ pub extern "C" fn x_GetCursorPos(to: u32) -> i32 {
 //= i32 SetCursorPos(i32, i32)
 #[no_mangle]
 pub extern "C" fn x_SetCursorPos(x: i32, y: i32) -> i32 {
-    user().cursor = (x, y);
+    let now = ticks();
+    let u = user();
+    u.cursor = (x, y);
+    let before = if now.wrapping_sub(u.warps.1) < 500 { u.warps.0 } else { 0 };
+    u.warps = (before.saturating_add(1), now);
+    if warping(u) && !u.held {
+        u.held = true;
+        unsafe { host::blw_mouse(1) };
+    }
     1
 }
 //= i32 ShowCursor(i32)
