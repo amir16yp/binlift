@@ -671,3 +671,67 @@ pub extern "C" fn x_OpenFile(path: u32, about: u32, how: u32) -> i32 {
     }
     handle as i32
 }
+
+/// `WIN32_FIND_DATAW` from what was found, which is the same before the names.
+fn widen_found(narrow: u32, to: u32) {
+    bytes(to, 592).fill(0);
+    let head: [u8; 44] = read(narrow);
+    bytes(to, 44).copy_from_slice(&head);
+    for (i, c) in String::from_utf8_lossy(cstr(narrow + 44)).encode_utf16().take(259).enumerate() {
+        write(to + 44 + 2 * i as u32, c);
+    }
+}
+
+//= i64 FindFirstFileExW(wpath, i32, ptr, i32, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_FindFirstFileExW(path: u32, _level: u32, to: u32, _how: u32, _filter: u32, _flags: u32) -> i64 {
+    let narrow = alloc(320);
+    let found = x_FindFirstFileA(path, narrow);
+    if found != INVALID {
+        widen_found(narrow, to);
+    }
+    free(narrow);
+    found
+}
+
+//= i32 FindNextFileW(i64, ptr)
+#[no_mangle]
+pub extern "C" fn x_FindNextFileW(handle: i64, to: u32) -> i32 {
+    let narrow = alloc(320);
+    let found = x_FindNextFileA(handle, narrow);
+    if found != 0 {
+        widen_found(narrow, to);
+    }
+    free(narrow);
+    found
+}
+
+//= i32 SetFilePointerEx(i64, q64, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_SetFilePointerEx(handle: i64, distance: i64, to: u32, from: u32) -> i32 {
+    let Some(f) = files().open.get_mut(&handle) else {
+        set_error(6);
+        return 0;
+    };
+    let base = match from {
+        0 => 0,
+        1 => f.at as i64,
+        _ => f.length() as i64,
+    };
+    if base + distance < 0 {
+        set_error(131);
+        return 0;
+    }
+    f.at = (base + distance) as u64;
+    put(to, f.at as u32);
+    if to != 0 {
+        write(to + 4, (f.at >> 32) as u32);
+    }
+    1
+}
+
+//= i64 FindFirstFileW(wpath, ptr)
+#[no_mangle]
+pub extern "C" fn x_FindFirstFileW(path: u32, to: u32) -> i64 {
+    x_FindFirstFileExW(path, 0, to, 0, 0, 0)
+}

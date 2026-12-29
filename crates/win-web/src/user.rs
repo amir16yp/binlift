@@ -1010,3 +1010,30 @@ pub extern "C" fn x_ShellExecuteA(_window: u32, _how: u32, file: u32, _with: u32
     // No program is there for it.
     31
 }
+
+//= i32 RegOpenKeyExW(i32, wstr, i32, i32, ptr) = x_RegOpenKeyExA
+//= i32 ShellExecuteW(i32, wstr, wstr, wstr, wstr, i32) = x_ShellExecuteA
+
+//= i32 RegQueryValueExW(i32, wstr, ptr, ptr, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_RegQueryValueExW(key: u32, name: u32, _r: u32, kind_to: u32, data: u32, size: u32) -> i32 {
+    let name = key_name(key, name);
+    let Some((kind, value)) = user().registry.get(&name) else { return 2 };
+    // Text is kept narrow.
+    let value: Vec<u8> = if matches!(*kind, 1 | 2) {
+        value.iter().flat_map(|&b| [b, 0]).collect()
+    } else {
+        value.clone()
+    };
+    put(kind_to, *kind);
+    let room = if size != 0 { read::<u32>(size) } else { 0 };
+    put(size, value.len() as u32);
+    if data == 0 {
+        return 0;
+    }
+    if (room as usize) < value.len() {
+        return 234;
+    }
+    bytes(data, value.len() as u32).copy_from_slice(&value);
+    0
+}

@@ -1208,3 +1208,230 @@ pub extern "C" fn x_FormatMessageA(
     }
     text.len() as i32
 }
+
+// ---- What the C library of Visual C++ starts with ----------------------------
+
+//= i32 IsDebuggerPresent() => 0
+//= i32 GetConsoleMode(i64, ptr) => 0
+//= i32 GetConsoleOutputCP() => 65001
+//= ptr EncodePointer|DecodePointer(ptr) = x_same_pointer
+#[no_mangle]
+pub extern "C" fn x_same_pointer(p: u32) -> u32 {
+    p
+}
+
+//= void InitializeSListHead(ptr)
+#[no_mangle]
+pub extern "C" fn x_InitializeSListHead(at: u32) {
+    bytes(at, 8).fill(0);
+}
+
+//= i32 InitializeCriticalSectionEx(ptr, i32, i32)
+#[no_mangle]
+pub extern "C" fn x_InitializeCriticalSectionEx(at: u32, spins: u32, _flags: u32) -> i32 {
+    x_InitializeCriticalSectionAndSpinCount(at, spins)
+}
+
+//= void GetStartupInfoW(ptr) = x_GetStartupInfoA
+//= i64 GetModuleHandleW(wstr) = x_GetModuleHandleA
+//= i64 LoadLibraryExW(wstr, i64, i32)
+#[no_mangle]
+pub extern "C" fn x_LoadLibraryExW(name: u32, _file: i64, _flags: u32) -> i64 {
+    x_LoadLibraryA(name)
+}
+
+//= i32 GetModuleHandleExW(i32, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_GetModuleHandleExW(flags: u32, name: u32, to: u32) -> i32 {
+    // 4 asks for the module that an address is in: only the program's own is known.
+    let found = if flags & 4 != 0 {
+        rt::core().image_base
+    } else {
+        module(crate::core::narrow(name))
+    };
+    write(to, found);
+    (found != 0) as i32
+}
+
+/// Write `text` as UTF-16, with its end, if `capacity` characters take it.
+fn put_wide(to: u32, capacity: u32, text: &str) -> u32 {
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    if capacity > 0 {
+        let n = wide.len().min(capacity as usize - 1);
+        for (i, c) in wide[..n].iter().chain(&[0]).enumerate() {
+            write(to + 2 * i as u32, *c);
+        }
+    }
+    wide.len() as u32
+}
+
+//= i32 GetModuleFileNameW(i64, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_GetModuleFileNameW(module: i64, to: u32, capacity: u32) -> i32 {
+    let file = rt::module_file(module as u32).unwrap_or_else(|| "game.exe".into());
+    put_wide(to, capacity, &format!("{FOLDER}\\{file}")) as i32
+}
+
+//= ptr GetCommandLineW()
+#[no_mangle]
+pub extern "C" fn x_GetCommandLineW() -> u32 {
+    let line = format!("\"{FOLDER}\\game.exe\"");
+    let at = alloc(2 * (line.len() as u32 + 1));
+    put_wide(at, line.len() as u32 + 1, &line);
+    at
+}
+
+//= i32 WriteConsoleW(i64, ptr, i32, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_WriteConsoleW(_handle: i64, from: u32, count: u32, done: u32, _reserved: u32) -> i32 {
+    let text: Vec<u16> = (0..count).map(|i| read(from + 2 * i)).collect();
+    log(String::from_utf16_lossy(&text).trim_end());
+    put(done, count);
+    1
+}
+
+// ---- Wide text and COM's strings, as Delphi programs use them ----------------
+
+//= i32 GetSystemDefaultUILanguage|GetUserDefaultUILanguage() => 1033
+//= i32 GetThreadLocale() => 1033
+//= i32 EnumCalendarInfoW(i32, i32, i32, i32) => 1
+//= i64 CreateEventW(ptr, i32, i32, ptr) = x_CreateEventA
+//= i32 GetVersionExW(ptr) = x_GetVersionExA
+//= i32 GetDiskFreeSpaceW(ptr, ptr, ptr, ptr, ptr) = x_GetDiskFreeSpaceA
+
+//= i32 lstrlenW(ptr)
+#[no_mangle]
+pub extern "C" fn x_lstrlenW(s: u32) -> i32 {
+    if s == 0 {
+        return 0;
+    }
+    (0..).take_while(|i| read::<u16>(s + 2 * i) != 0).count() as i32
+}
+
+//= ptr lstrcpynW(ptr, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_lstrcpynW(to: u32, from: u32, room: i32) -> u32 {
+    if room > 0 {
+        let n = (x_lstrlenW(from) as u32).min(room as u32 - 1);
+        for i in 0..n {
+            write(to + 2 * i, read::<u16>(from + 2 * i));
+        }
+        write(to + 2 * n, 0u16);
+    }
+    to
+}
+
+//= ptr CharNextW(ptr)
+#[no_mangle]
+pub extern "C" fn x_CharNextW(s: u32) -> u32 {
+    if read::<u16>(s) == 0 {
+        s
+    } else {
+        s + 2
+    }
+}
+
+//= i32 CharUpperBuffW(ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_CharUpperBuffW(s: u32, count: u32) -> i32 {
+    for i in 0..count {
+        let c = read::<u16>(s + 2 * i);
+        if let Some(upper) = char::from_u32(c as u32).and_then(|c| c.to_uppercase().next()) {
+            if let Ok(upper) = u16::try_from(upper as u32) {
+                write(s + 2 * i, upper);
+            }
+        }
+    }
+    count as i32
+}
+
+//= i32 InterlockedCompareExchange(ptr, i32, i32)
+#[no_mangle]
+pub extern "C" fn x_InterlockedCompareExchange(at: u32, to: i32, expected: i32) -> i32 {
+    let old: i32 = read(at);
+    if old == expected {
+        write(at, to);
+    }
+    old
+}
+
+//= i32 SignalObjectAndWait(i64, i64, i32, i32)
+#[no_mangle]
+pub extern "C" fn x_SignalObjectAndWait(signal: i64, wait: i64, milliseconds: u32, _alertable: i32) -> i32 {
+    if x_SetEvent(signal) == 0 {
+        x_ReleaseMutex(signal);
+    }
+    x_WaitForSingleObject(wait, milliseconds)
+}
+
+//= i32 CreateProcessW(ptr, ptr, ptr, ptr, i32, i32, ptr, ptr, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_CreateProcessW(
+    file: u32, line: u32, pa: u32, ta: u32, inherit: i32, flags: u32, environment: u32, folder: u32, startup: u32, information: u32,
+) -> i32 {
+    let narrow = crate::core::narrow(if line != 0 { line } else { file });
+    let done = x_CreateProcessA(narrow, 0, pa, ta, inherit, flags, environment, folder, startup, information);
+    free(narrow);
+    done
+}
+
+//= i32 LoadStringW(i64, i32, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_LoadStringW(module: i64, id: u32, to: u32, room: i32) -> i32 {
+    // Strings are kept in sixteens, each after its length.
+    let entry = find_resource(module as u32, (id >> 4) + 1, 6, true);
+    let (mut at, mut length) = (0, 0);
+    if entry != 0 {
+        at = x_LoadResource(module as u32, entry);
+        for _ in 0..id & 15 {
+            at += 2 + 2 * read::<u16>(at) as u32;
+        }
+        length = read::<u16>(at) as u32;
+        at += 2;
+    }
+    if room > 0 {
+        let n = length.min(room as u32 - 1);
+        for i in 0..n {
+            write(to + 2 * i, read::<u16>(at + 2 * i));
+        }
+        write(to + 2 * n, 0u16);
+        n as i32
+    } else {
+        0
+    }
+}
+
+// A `BSTR` has its length in bytes before it, and an end after it.
+fn bstr(from: u32, length: u32) -> u32 {
+    let at = alloc(4 + 2 * length + 2);
+    write(at, 2 * length);
+    if from != 0 {
+        for i in 0..length {
+            write(at + 4 + 2 * i, read::<u16>(from + 2 * i));
+        }
+    }
+    at + 4
+}
+
+//= ptr SysAllocStringLen#4(ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_SysAllocStringLen(from: u32, length: u32) -> u32 {
+    bstr(from, length)
+}
+
+//= i32 SysReAllocStringLen#5(ptr, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_SysReAllocStringLen(string: u32, from: u32, length: u32) -> i32 {
+    let new = bstr(from, length);
+    x_SysFreeString(read(string));
+    write(string, new);
+    1
+}
+
+//= void SysFreeString#6(ptr)
+#[no_mangle]
+pub extern "C" fn x_SysFreeString(string: u32) {
+    if string != 0 {
+        free(string - 4);
+    }
+}
