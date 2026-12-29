@@ -404,7 +404,8 @@ int x_IDirect3DDevice8_CreateVertexShader(struct device *d, const uint32_t *toke
         if (kind == 1) stream = t & 15, offset = 0;
         else if (kind == 2 && t & 0x10000000) offset += 4 * (t >> 16 & 15);
         else if (kind == 2) {
-            static const uint8_t sizes[] = {4, 8, 12, 16, 4, 4, 4, 8}, types[] = {0, 1, 2, 3, 4, 8, 9, 10};
+            // The types are numbered as in version 9, whole numbers included.
+            static const uint8_t sizes[] = {4, 8, 12, 16, 4, 4, 4, 8}, types[] = {0, 1, 2, 3, 4, 5, 6, 7};
             uint32_t reg = t & 31, type = t >> 16 & 7;
             if (reg < 17 && v.layout->count < 63) {
                 v.layout->elements[v.layout->count++] = (struct element){stream, offset, types[type], 0, usages[reg][0], usages[reg][1]};

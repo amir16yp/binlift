@@ -403,6 +403,7 @@ struct state {
     uint32_t stage[8][33];
     uint32_t sampler[16][14];
     matrix world, view, projection, texture_matrix[8];
+    matrix blended[255];   // world matrices 1 and up, for vertex blending
     struct { uint32_t x, y, width, height; float near, far; } viewport;
     rect scissor;
     float material[17];
@@ -891,6 +892,11 @@ static NSString *source(struct translation *x, uint32_t t, uint32_t relative) {
     if (t & 0x2000)
         index = x->major >= 2 && register_type(relative) == 15 ? @"aL"
             : [NSString stringWithFormat:@"a0.%c", "xyzw"[x->major < 2 ? 0 : relative >> 16 & 3]];
+    // Only constants can be indexed here.
+    if (index && type != 2) {
+        x->failed = true;
+        ONCE("a shader indexes registers of type %d\n", type);
+    }
     switch (type) {
     case 0: r = [NSString stringWithFormat:@"r%d", n]; break;
     case 1:
@@ -898,8 +904,12 @@ static NSString *source(struct translation *x, uint32_t t, uint32_t relative) {
         else r = x->inputs[n & 31];
         break;
     case 2:
-        if (index) r = [NSString stringWithFormat:@"c[clamp(%d + %@, 0, %d)]", n, index, x->pixel ? 223 : 255];
-        else if (x->defined[n & 255]) r = [NSString stringWithFormat:@"k%d", n];
+        if (index) {
+            r = [NSString stringWithFormat:@"c[clamp(%d + %@, 0, %d)]", n, index, x->pixel ? 223 : 255];
+            // Those that the shader defines are not among the ones set.
+            for (int k = 0; k < 256; k++)
+                if (x->defined[k]) r = [NSString stringWithFormat:@"(%d + %@ == %d ? k%d : %@)", n, index, k, k, r];
+        } else if (x->defined[n & 255]) r = [NSString stringWithFormat:@"k%d", n];
         else r = [NSString stringWithFormat:@"c[%d]", n];
         break;
     case 3:
@@ -1101,6 +1111,11 @@ static bool translate_from(struct translation *x, const uint32_t *p) {
 
         // What reads and writes the textures of models before 2.
         bool old_texture = x->pixel && x->major < 2 && ((op >= 64 && op <= 77) || (op >= 82 && op <= 86));
+        // An indexed destination has a token of its own, before the sources.
+        if (x->major >= 3 && length && a[0] & 0x2000) {
+            ONCE("a shader indexes the register it writes\n");
+            return false;
+        }
         NSString *src[3] = {@"", @"", @""};
         const uint32_t *q = a + 1;
         uint32_t raw[3] = {0};
@@ -1227,12 +1242,14 @@ static bool translate_from(struct translation *x, const uint32_t *p) {
             }
             case 95: v = sampled(x, raw[1] & 15, s1, [NSString stringWithFormat:@", level(float4(%@).w)", s1]); break;
             case 20: case 21: case 22: case 23: case 24: {
-                // Rows of a matrix in consecutive constants.
+                // Rows of a matrix in consecutive registers: constants, mostly, but
+                // skinning shaders blend theirs into temporary ones.
                 int rows = op == 20 || op == 22 ? 4 : op == 24 ? 2 : 3, wide = op == 20 || op == 21;
                 int base = a[2] & 0x7ff;
                 NSMutableArray *parts = [NSMutableArray array];
                 for (int i = 0; i < 4; i++) {
-                    NSString *row = x->defined[(base + i) & 255] ? [NSString stringWithFormat:@"k%d", base + i] : [NSString stringWithFormat:@"c[%d]", base + i];
+                    uint32_t next = (a[2] & ~0x7ffu) | ((base + i) & 0x7ff);
+                    NSString *row = i < rows ? source(x, next, x->major >= 2 && next & 0x2000 ? a[3] : 0) : nil;
                     [parts addObject:i < rows ? [NSString stringWithFormat:wide ? @"dot(float4(%@), %@)" : @"dot(float4(%@).xyz, %@.xyz)", s1, row] : @"0"];
                 }
                 v = [NSString stringWithFormat:@"float4(%@)", [parts componentsJoinedByString:@", "]];
@@ -1582,6 +1599,7 @@ static void capabilities(uint32_t *c) {
     c[36] = 0x03ffffff;            // texture operations
     c[37] = 8, c[38] = 8;
     c[40] = 8, c[41] = 6;
+    c[42] = 4, c[43] = 255;        // matrices blended into one vertex, and to choose among
     ((float *)c)[44] = 64;         // point size
     c[45] = 0x555555, c[46] = 0xffffff, c[47] = 4, c[48] = 508;
     c[49] = 0xfffe0300, c[50] = 256, c[51] = 0xffff0300;
@@ -1647,6 +1665,7 @@ static void defaults(struct device *d) {
     }
     for (int i = 0; i < 16; i++) s->sampler[i][1] = s->sampler[i][2] = s->sampler[i][3] = 1, s->sampler[i][5] = s->sampler[i][6] = 1, s->sampler[i][10] = 1;
     identity(&s->world), identity(&s->view), identity(&s->projection);
+    for (int i = 0; i < 255; i++) identity(&s->blended[i]);
 }
 
 // There is no changing the screen's mode: a program that asks for the whole
@@ -2280,7 +2299,8 @@ int w_IDirect3DDevice9_GetSamplerState(struct device *d, uint32_t n, uint32_t wh
 static matrix *transform(struct device *d, uint32_t which) {
     static matrix unused;
     return which == 2 ? &d->s.view : which == 3 ? &d->s.projection : which == 256 ? &d->s.world
-        : which >= 16 && which < 24 ? &d->s.texture_matrix[which - 16] : &unused;
+        : which >= 16 && which < 24 ? &d->s.texture_matrix[which - 16]
+        : which > 256 && which < 512 ? &d->s.blended[which - 257] : &unused;
 }
 // Row vectors: first `a`, then `b`.
 static matrix times(const matrix *a, const matrix *b) {
@@ -2808,8 +2828,19 @@ static void layout_of_fvf(uint32_t fvf, struct layout *l) {
     uint32_t position = fvf & 0x400e, offset = 0;
     l->transformed = position == 4;
     l->at[0] = (struct slot){0, 0, l->transformed ? MTLVertexFormatFloat4 : MTLVertexFormatFloat3, 1};
-    // Blend weights follow the position in some formats; they are passed over.
     offset = l->transformed || position == 0x4002 ? 16 : position >= 6 ? 12 + 4 * ((position - 4) / 2) : 12;
+    // Blend weights follow the position in some formats, and the last of them
+    // may be the numbers of the matrices instead.
+    if (position >= 6 && position <= 14) {
+        int weights = (position - 4) / 2;
+        if (fvf & 0x9000) {
+            weights--;
+            l->at[13] = fvf & 0x1000 ? (struct slot){0, offset - 4, MTLVertexFormatUChar4Normalized, 255}
+                                    : (struct slot){0, offset - 4, MTLVertexFormatUChar4Normalized_BGRA, 1};
+        }
+        static const MTLVertexFormat formats[] = {MTLVertexFormatFloat, MTLVertexFormatFloat2, MTLVertexFormatFloat3, MTLVertexFormatFloat4};
+        if (weights) l->at[12] = (struct slot){0, 12, formats[(weights < 4 ? weights : 4) - 1], 1};
+    }
     if (fvf & 0x10) l->at[1] = (struct slot){0, offset, MTLVertexFormatFloat3, 1}, offset += 12;
     if (fvf & 0x20) l->at[16] = (struct slot){0, offset, MTLVertexFormatFloat, 1}, offset += 4;
     if (fvf & 0x40) l->at[2] = (struct slot){0, offset, MTLVertexFormatUChar4Normalized_BGRA, 1}, offset += 4;
@@ -2874,7 +2905,8 @@ struct fixed_uniforms {
     // Power of the highlight, whether there is one, and the kind of fog that
     // the vertices carry; start, end and density of fog.
     float power;
-    int highlight, fog, pad;
+    // Blend: how many matrices to a vertex, and 0x100 if the vertex says which.
+    int highlight, fog, blend;
     float fog_range[4], camera[4];
 };
 struct fixed_light { float diffuse[4], specular[4], ambient[4], position[4], direction[4], attenuation[4], cone[4]; };
@@ -2883,17 +2915,33 @@ static NSString *fixed_vertex(void) {
     return @"#include <metal_stdlib>\nusing namespace metal;\n" VARYINGS
     "struct In { float4 a0 [[attribute(0)]]; float4 a1 [[attribute(1)]]; float4 a2 [[attribute(2)]]; float4 a3 [[attribute(3)]];\n"
     " float4 a4 [[attribute(4)]]; float4 a5 [[attribute(5)]]; float4 a6 [[attribute(6)]]; float4 a7 [[attribute(7)]];\n"
-    " float4 a8 [[attribute(8)]]; float4 a9 [[attribute(9)]]; float4 a10 [[attribute(10)]]; float4 a11 [[attribute(11)]]; };\n"
+    " float4 a8 [[attribute(8)]]; float4 a9 [[attribute(9)]]; float4 a10 [[attribute(10)]]; float4 a11 [[attribute(11)]];\n"
+    " float4 a12 [[attribute(12)]]; float4 a13 [[attribute(13)]]; };\n"
     "struct U { float4x4 wvp, wv, world, texture[8]; float4 viewport; float2 half_pixel; int transformed, lighting;\n"
     " float4 diffuse, ambient, emissive, specular, global; int diffuse_from, ambient_from, emissive_from, lights; int4 coordinates[8];\n"
-    " float power; int highlight, fog, pad; float4 fog_range, camera; };\n"
+    " float power; int highlight, fog, blend; float4 fog_range, camera; };\n"
     "struct L { float4 diffuse, specular, ambient, position, direction, attenuation, cone; };\n"
     "static float4 source(int from, float4 material, float4 one, float4 two) { return from == 1 ? one : from == 2 ? two : material; }\n"
-    "vertex V shade(In v [[stage_in]], constant U &u [[buffer(19)]], constant L *lights [[buffer(20)]], constant float *scale [[buffer(21)]]) {\n"
+    "vertex V shade(In v [[stage_in]], constant U &u [[buffer(19)]], constant L *lights [[buffer(20)]], constant float *scale [[buffer(21)]],\n"
+    "               constant float4x4 *world [[buffer(24)]]) {\n"
     "  V out = {}; out.size = 1; out.fog = 1;\n"
     "  float3 position = v.a0.xyz * scale[0], normal = v.a1.xyz * scale[1];\n"
     "  float4 given[8] = { v.a4 * scale[4], v.a5 * scale[5], v.a6 * scale[6], v.a7 * scale[7], v.a8 * scale[8], v.a9 * scale[9], v.a10 * scale[10], v.a11 * scale[11] };\n"
     "  out.color0 = v.a2; out.color1 = v.a3;\n"
+    // The vertex is taken to the world here, and the matrices that follow
+    // start from there.
+    "  if (u.blend && !u.transformed) {\n"
+    "    int count = u.blend & 0xff;\n"
+    "    float4 weight = v.a12 * scale[12], which = v.a13 * scale[13], at = 0, towards = 0;\n"
+    "    float left = 1;\n"
+    "    for (int i = 0; i < count; i++) {\n"
+    "      float w = i == count - 1 ? left : weight[i];\n"
+    "      int m = u.blend & 0x100 ? clamp(int(rint(which[i])), 0, 255) : i;\n"
+    "      at += w * (world[m] * float4(position, 1)); towards += w * (world[m] * float4(normal, 0));\n"
+    "      left -= w;\n"
+    "    }\n"
+    "    position = at.xyz; normal = towards.xyz;\n"
+    "  }\n"
     "  float3 eye = (u.wv * float4(position, 1)).xyz, facing = (u.wv * float4(normal, 0)).xyz;\n"
     "  facing = dot(facing, facing) > 0 ? normalize(facing) : facing;\n"
     "  float4 t[8];\n"
@@ -3154,7 +3202,7 @@ static bool prepare(struct device *d, const uint32_t *strides) {
     int stages = ps ? 0 : stages_of(d, &textured);
     for (int i = 0; i < 16; i++)
         if (d->s.textures[i]) shapes |= (uint32_t)d->s.textures[i]->shape << 2 * i;
-    uint32_t reads = vs ? vs->inputs : 0xfff;
+    uint32_t reads = vs ? vs->inputs : 0x3fff;
 
     id<MTLFunction> vertex = vs ? vs->function : fixed_function(d, fixed_vertex());
     uint32_t read_shapes = 0;
@@ -3171,6 +3219,9 @@ static bool prepare(struct device *d, const uint32_t *strides) {
         d->scale[i] = 1;
         if (!(reads >> i & 1)) continue;
         struct slot s = l.at[i];
+        // The fixed stages take matrix numbers in the order of their bytes,
+        // however the vertex format names them.
+        if (!vs && i == 13 && s.format == MTLVertexFormatUChar4Normalized_BGRA) s.format = MTLVertexFormatUChar4Normalized, s.scale = 255;
         if (s.format) {
             d->scale[i] = s.scale;
             v.attributes[i].format = s.format, v.attributes[i].offset = s.offset, v.attributes[i].bufferIndex = s.stream;
@@ -3299,9 +3350,28 @@ static bool prepare(struct device *d, const uint32_t *strides) {
         [e setVertexBytes:d->s.vs_booleans length:sizeof d->s.vs_booleans atIndex:23];
     } else {
         struct fixed_uniforms u = {0};
-        u.wv = times(&d->s.world, &d->s.view);
+        // D3DRS_VERTEXBLEND: that many weights and one matrix more, or 256 for
+        // one matrix with no weight.
+        uint32_t blend = states[151];
+        int matrices = blend >= 1 && blend <= 3 ? blend + 1 : blend == 256 ? 1 : 0;
+        if (blend == 255) ONCE("tweening between two positions is not implemented\n");
+        if (matrices && !l.transformed) u.blend = matrices | (states[167] ? 0x100 : 0);
+        matrix one;
+        identity(&one);
+        const matrix *world = u.blend ? &one : &d->s.world;
+        u.wv = times(world, &d->s.view);
         u.wvp = times(&u.wv, &d->s.projection);
-        u.world = d->s.world;
+        u.world = *world;
+        matrix worlds[4] = {d->s.world, d->s.blended[0], d->s.blended[1], d->s.blended[2]};
+        if (u.blend & 0x100) {
+            // More than can be given as bytes.
+            id<MTLBuffer> all = [d->gpu newBufferWithLength:256 * sizeof(matrix) options:MTLResourceStorageModeShared];
+            memcpy(all.contents, &d->s.world, sizeof(matrix));
+            memcpy((matrix *)all.contents + 1, d->s.blended, sizeof d->s.blended);
+            [e setVertexBuffer:all offset:0 atIndex:24];
+            [all release];
+        } else
+            [e setVertexBytes:worlds length:sizeof worlds atIndex:24];
         memcpy(u.texture, d->s.texture_matrix, sizeof u.texture);
         u.viewport[0] = d->s.viewport.x, u.viewport[1] = d->s.viewport.y, u.viewport[2] = d->s.viewport.width, u.viewport[3] = d->s.viewport.height;
         u.half[0] = half[0], u.half[1] = half[1], u.transformed = l.transformed;

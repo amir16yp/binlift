@@ -1191,7 +1191,8 @@ int x_d3ddev_GetRenderState(struct im_face *f, uint32_t n, uint32_t *v) {
     *v = n == 41 ? d->color_key : n < 256 ? d->core->s.states[n] : 0;
     return 0;
 }
-static uint32_t im_transform(uint32_t which) { return which == 1 ? 256 : which; }
+// The first world matrix, and the three that vertices are blended with.
+static uint32_t im_transform(uint32_t which) { return which == 1 ? 256 : which >= 4 && which <= 6 ? 253 + which : which; }
 //= i32 IDirect3DDevice2_SetTransform|IDirect3DDevice3_SetTransform|IDirect3DDevice7_SetTransform(ptr, i32, ptr) = x_d3ddev_SetTransform
 int x_d3ddev_SetTransform(struct im_face *f, uint32_t which, const matrix *m) {
     return w_IDirect3DDevice9_SetTransform(((struct im_device *)im_this(f))->core, im_transform(which), m);
