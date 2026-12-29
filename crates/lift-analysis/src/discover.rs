@@ -5,6 +5,7 @@ use crate::transform::{Constants, Context, Inlined, LiteralPools, Transform};
 use lift_core::program::{merge, JumpTable};
 use lift_core::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -746,6 +747,28 @@ impl Walker<'_> {
     }
 }
 
+/// `items.iter().map(f)`, on all processors. The results are in the order of
+/// the items.
+fn map_in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(items.len());
+    // Items differ a lot in cost, so each thread takes the next one when free.
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        loop {
+            let n = next.fetch_add(1, Ordering::Relaxed);
+            let Some(item) = items.get(n) else { return done };
+            done.push((n, f(item)));
+        }
+    };
+    let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
+        workers.into_iter().flat_map(|w| w.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+    });
+    done.sort_unstable_by_key(|&(n, _)| n);
+    done.into_iter().map(|(_, r)| r).collect()
+}
+
 /// The constant memory that an instruction reads at a fixed address.
 fn constants_read<'a>(image: &'a Image, i: &'a Lifted) -> impl Iterator<Item = std::ops::Range<u64>> + 'a {
     i.pre.iter().chain(&i.body).filter_map(|s| match s {
@@ -824,6 +847,10 @@ fn installed_handlers(p: &Program, arch: &dyn Architecture, vectors: &[u64], ima
 }
 
 pub fn discover(arch: &dyn Architecture, platform: &dyn Platform, image: &Image, opts: &Options) -> Program {
+    // Without interrupt vectors there are no handlers to look for first.
+    if platform.vectors().is_empty() {
+        return discover_from(arch, image, opts);
+    }
     // Guesses must not count as installing handlers, so they come last.
     let plain = Options { sweep: false, ..opts.clone() };
     let p = discover_from(arch, image, &plain);
@@ -948,20 +975,32 @@ fn discover_from(arch: &dyn Architecture, image: &Image, opts: &Options) -> Prog
     if let Some(sure) = sure {
         p.guessed = functions.difference(&sure).copied().collect();
     }
-    let mut tables = BTreeMap::new();
-    for (number, &f) in functions.iter().enumerate() {
-        walker.report("functions rebuilt", number, functions.len());
+    // The boundaries are settled, so each function can be rebuilt on its own.
+    let all: Vec<CodeAddr> = functions.iter().copied().collect();
+    let done = AtomicUsize::new(0);
+    let rebuilt = map_in_parallel(&all, |&f| {
+        walker.report("functions rebuilt", done.fetch_add(1, Ordering::Relaxed), all.len());
         let mut w = walker.walk(f, &functions);
         if w.insns.is_empty() {
-            continue;
+            return None;
         }
         // What a guess reads is not taken to be anything but data.
         let guessed = p.guessed.contains(&f);
-        let found = std::mem::take(&mut w.tables);
-        tables.extend(found.into_iter().filter(|_| !guessed).map(|t| (t.at, t)));
-        p.literal_pools.extend(w.insns.values().filter(|_| !guessed).flat_map(|i| constants_read(image, i)));
+        let mut tables = std::mem::take(&mut w.tables);
+        let mut pools: Vec<_> = w.insns.values().flat_map(|i| constants_read(image, i)).collect();
+        if guessed {
+            tables.clear();
+            pools.clear();
+        }
         let name = names.get(&f).map_or_else(|| format!("sub_{:08x}", f.addr), |n| n.to_string());
-        p.functions.insert(f, build(f, name, w));
+        Some((build(f, name, w), tables, pools))
+    });
+    // In address order, so that a later function's table wins, as ever.
+    let mut tables = BTreeMap::new();
+    for (function, found, pools) in rebuilt.into_iter().flatten() {
+        tables.extend(found.into_iter().map(|t| (t.at, t)));
+        p.literal_pools.extend(pools);
+        p.functions.insert(function.at, function);
     }
     p.literal_pools = merge(p.literal_pools);
     p.jump_tables = tables.into_values().collect();
