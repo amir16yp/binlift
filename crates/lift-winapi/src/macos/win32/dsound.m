@@ -1,6 +1,7 @@
 // DirectSound 8: buffers of samples in the program's memory,
-// mixed to the default output. A sound placed in space fades with its distance
-// and leans to its side; there is no doppler shift and no cones.
+// mixed to the default output, and recorded from the default input. A sound
+// placed in space fades with its distance and leans to its side; velocities and
+// cones are kept but not heard, and there are no effects.
 //
 // BINLIFT_MUTE plays nothing, and BINLIFT_AUDIO names a file to write what was
 // mixed to, as two 32-bit floats a frame.
@@ -13,6 +14,8 @@
 #include "guest.h"
 
 extern int x_SetEvent(int64_t);
+extern _Thread_local void *bl_cpu __asm("_bl.cpu");
+extern uint64_t bl_callback(void *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) __asm("_bl.callback");
 
 #define RATE 44100
 #define FRAMES 1024
@@ -22,6 +25,9 @@ struct notify { uint32_t offset; guest event; };
 // The first member of what the program holds is its table of functions.
 struct device { guest table; uint32_t refs; };
 struct part { guest table; struct buffer *of; };
+// The fields of DS3DBUFFER and DS3DLISTENER after their sizes, in their order.
+struct at3d { float position[3], velocity[3]; uint32_t inside, outside; float cone[3]; int outside_volume; float nearest, farthest; uint32_t mode; };
+struct ears { float position[3], velocity[3], front[3], top[3], distance, rolloff, doppler; };
 struct buffer {
     guest table;
     uint32_t refs, flags;
@@ -31,8 +37,10 @@ struct buffer {
     int volume, pan;
     bool playing, looping;
     double at;              // the frame being played
-    float position[3], nearest, farthest;
-    uint32_t mode;          // 1 the position is from the listener, 2 not placed
+    struct at3d at3d;       // mode 1 the position is from the listener, 2 not placed
+    bool capture;           // recorded into; playing means recording
+    AudioQueueRef input;
+    uint32_t cursor;        // the byte recorded next
     struct part *notify, *space, *listener;
     struct notify *notes;
     uint32_t notes_count;
@@ -41,13 +49,14 @@ struct buffer {
 
 static pthread_mutex_t mixing = PTHREAD_MUTEX_INITIALIZER;
 static struct buffer *buffers;
-static struct { float position[3], front[3], top[3], rolloff; } listener = {{0}, {0, 0, 1}, {0, 1, 0}, 1};
+static struct ears listener = {{0}, {0}, {0, 0, 1}, {0, 1, 0}, 1, 1, 1};
+static uint32_t speakers = 4;   // stereo
 
 // What a placed sound is heard at on each side.
 static void place(const struct buffer *b, float side[2]) {
     float to[3], far = 0, right[3], across = 0;
     for (int i = 0; i < 3; i++) {
-        to[i] = b->position[i] - (b->mode == 1 ? 0 : listener.position[i]);
+        to[i] = b->at3d.position[i] - (b->at3d.mode == 1 ? 0 : listener.position[i]);
         far += to[i] * to[i];
     }
     far = sqrtf(far);
@@ -57,8 +66,8 @@ static void place(const struct buffer *b, float side[2]) {
         right[i] = listener.top[j] * listener.front[k] - listener.top[k] * listener.front[j];
         across += right[i] * to[i];
     }
-    float heard = fminf(far, b->farthest);
-    float gain = heard > b->nearest ? b->nearest / (b->nearest + listener.rolloff * (heard - b->nearest)) : 1;
+    float heard = fminf(far, b->at3d.farthest), nearest = b->at3d.nearest;
+    float gain = heard > nearest ? nearest / (nearest + listener.rolloff * (heard - nearest)) : 1;
     float lean = far > 0 ? fminf(1, fmaxf(-1, across / far)) : 0;
     side[0] *= gain * (lean > 0 ? 1 - lean : 1);
     side[1] *= gain * (lean < 0 ? 1 + lean : 1);
@@ -82,7 +91,7 @@ static void mix_one(struct buffer *b, float *to, int count) {
     float gain = powf(10, b->volume / 2000.f), side[2] = {gain, gain};
     if (b->pan > 0) side[0] *= powf(10, -b->pan / 2000.f);
     if (b->pan < 0) side[1] *= powf(10, b->pan / 2000.f);
-    if (b->flags & 0x10 && b->mode != 2) place(b, side);
+    if (b->flags & 0x10 && b->at3d.mode != 2) place(b, side);
     uint32_t before = (uint32_t)at * align;
     for (int i = 0; i < count; i++) {
         uint32_t f = at, n = f + 1 < frames ? f + 1 : b->looping ? 0 : f;
@@ -160,7 +169,7 @@ static struct buffer *buffer_new(void) {
     if (!table) table = table_of("IDirectSoundBuffer8", names, 24);
     struct buffer *b = guest_calloc(1, sizeof *b);
     b->table = table, b->refs = 1, b->channels = 2, b->bits = 16, b->rate = RATE;
-    b->nearest = 1, b->farthest = 1e9f;
+    b->at3d = (struct at3d){.inside = 360, .outside = 360, .cone = {0, 0, 1}, .nearest = 1, .farthest = 1e9f};
     return b;
 }
 static void add(struct buffer *b) {
@@ -235,8 +244,7 @@ int x_IDirectSound8_DuplicateSoundBuffer(struct device *d, struct buffer *from, 
     b->flags = from->flags, b->channels = from->channels, b->bits = from->bits, b->rate = from->rate;
     b->frequency = from->frequency, b->volume = from->volume, b->pan = from->pan;
     b->data = from->data, b->data->users++;
-    memcpy(b->position, from->position, sizeof b->position);
-    b->nearest = from->nearest, b->farthest = from->farthest, b->mode = from->mode;
+    b->at3d = from->at3d;
     add(b);
     *to = bl_guest(b);
     return 0;
@@ -254,11 +262,14 @@ int x_IDirectSound8_SetCooperativeLevel(struct device *d, guest window, uint32_t
 int x_IDirectSound8_Compact(struct device *d) { return 0; }
 //= i32 IDirectSound8_GetSpeakerConfig(ptr, ptr)
 int x_IDirectSound8_GetSpeakerConfig(struct device *d, uint32_t *to) {
-    *to = 4;   // stereo
+    *to = speakers;
     return 0;
 }
 //= i32 IDirectSound8_SetSpeakerConfig|IDirectSound8_Initialize(ptr, i32)
-int x_IDirectSound8_SetSpeakerConfig(struct device *d, uint32_t v) { return 0; }
+int x_IDirectSound8_SetSpeakerConfig(struct device *d, uint32_t v) {
+    speakers = v;
+    return 0;
+}
 int x_IDirectSound8_Initialize(struct device *d, uint32_t v) { return 0; }
 //= i32 IDirectSound8_VerifyCertification(ptr, ptr)
 int x_IDirectSound8_VerifyCertification(struct device *d, uint32_t *to) {
@@ -293,6 +304,13 @@ int x_IDirectSoundBuffer8_QueryInterface(struct buffer *b, const uint32_t *iid, 
     static guest tables[3];
     // IDirectSoundNotify, IDirectSound3DBuffer, IDirectSound3DListener
     if (iid[0] == 0xb0210783) return give_part(b, &b->notify, "IDirectSoundNotify", notify, 4, &tables[0], to);
+    if (b->capture) {
+        // IDirectSoundCaptureBuffer, IDirectSoundCaptureBuffer8
+        if (iid[0] != 0xb0210782 && iid[0] != 0x00990df4 && iid[0] != 0) return 0x80004002;
+        b->refs++;
+        *to = bl_guest(b);
+        return 0;
+    }
     if (iid[0] == 0x279afa86) return give_part(b, &b->space, "IDirectSound3DBuffer", space, 21, &tables[1], to);
     if (iid[0] == 0x279afa84) return give_part(b, &b->listener, "IDirectSound3DListener", listener, 18, &tables[2], to);
     if (iid[0] == 0x6825a449 || iid[0] == 0x279afa85 || iid[0] == 0) {   // the buffer itself
@@ -318,6 +336,8 @@ int x_IDirectSoundBuffer8_Release(struct buffer *b) {
             break;
         }
     pthread_mutex_unlock(&mixing);
+    // Waits for the last of the recording, which takes the lock.
+    if (b->input) AudioQueueDispose(b->input, true);
     if (b->data && !--b->data->users) guest_free(b->data->bytes), guest_free(b->data);
     if (b->notify) guest_free(b->notify);
     if (b->space) guest_free(b->space);
@@ -374,8 +394,10 @@ int x_IDirectSoundBuffer8_GetFormat(struct buffer *b, struct format *to, uint32_
 }
 //= i32 IDirectSoundBuffer8_SetFormat(ptr, ptr)
 int x_IDirectSoundBuffer8_SetFormat(struct buffer *b, const struct format *f) {
-    // Only the primary buffer's can be set, and it has no samples.
-    return 0;
+    // Only the primary buffer's can be set, and it has no samples: what is
+    // asked for is kept, and what is heard is mixed as before.
+    if (b->data) return 0x88780032;
+    return take_format(b, f) ? 0 : 0x88780064;
 }
 //= i32 IDirectSoundBuffer8_GetVolume(ptr, ptr)
 int x_IDirectSoundBuffer8_GetVolume(struct buffer *b, int *to) {
@@ -468,86 +490,91 @@ int x_IDirectSoundBuffer8_GetObjectInPath(struct buffer *b, const void *class, u
 
 // ---- Sound in space ---------------------------------------------------------------
 
-// Velocities, cones and the doppler shift are taken and not used.
+// Velocities, cones and the doppler shift are kept and not heard. Changes take
+// effect at once, so there is nothing to commit.
 //= i32 IDirectSound3DBuffer_QueryInterface(ptr, ptr, ptr) = x_IDirectSoundNotify_QueryInterface
 //= i32 IDirectSound3DBuffer_AddRef(ptr) = x_IDirectSoundNotify_AddRef
 //= i32 IDirectSound3DBuffer_Release(ptr) = x_IDirectSoundNotify_Release
 //= i32 IDirectSound3DListener_QueryInterface(ptr, ptr, ptr) = x_IDirectSoundNotify_QueryInterface
 //= i32 IDirectSound3DListener_AddRef(ptr) = x_IDirectSoundNotify_AddRef
 //= i32 IDirectSound3DListener_Release(ptr) = x_IDirectSoundNotify_Release
-//= i32 IDirectSound3DBuffer_SetConeAngles(ptr, i32, i32, i32) = x_dsound_three
-//= i32 IDirectSound3DBuffer_SetConeOrientation(ptr, float, float, float, i32) = x_dsound_vector
-//= i32 IDirectSound3DBuffer_SetVelocity(ptr, float, float, float, i32) = x_dsound_vector
-//= i32 IDirectSound3DBuffer_SetConeOutsideVolume(ptr, i32, i32) = x_dsound_two_numbers
-//= i32 IDirectSound3DListener_SetDistanceFactor(ptr, float, i32) = x_dsound_amount
-//= i32 IDirectSound3DListener_SetDopplerFactor(ptr, float, i32) = x_dsound_amount
-//= i32 IDirectSound3DListener_SetVelocity(ptr, float, float, float, i32) = x_dsound_vector
-//= i32 IDirectSound3DListener_CommitDeferredSettings(ptr) = x_dsound_one
-int x_dsound_one(void *o) { return 0; }
-int x_dsound_two(void *o, const void *p, uint32_t apply) { return 0; }
-int x_dsound_three(void *o, uint32_t a, uint32_t b, uint32_t apply) { return 0; }
-int x_dsound_two_numbers(void *o, uint32_t a, uint32_t apply) { return 0; }
-int x_dsound_amount(void *o, float a, uint32_t apply) { return 0; }
-int x_dsound_vector(void *o, float x, float y, float z, uint32_t apply) { return 0; }
+//= i32 IDirectSound3DListener_CommitDeferredSettings(ptr)
+int x_IDirectSound3DListener_CommitDeferredSettings(void *o) { return 0; }
+static void three(float to[3], float x, float y, float z) { to[0] = x, to[1] = y, to[2] = z; }
 //= i32 IDirectSound3DBuffer_GetAllParameters(ptr, ptr)
-int x_IDirectSound3DBuffer_GetAllParameters(void *o, uint32_t *to0) { memset(to0 + 1, 0, to0[0] > 4 ? to0[0] - 4 : 0); return 0; }
+int x_IDirectSound3DBuffer_GetAllParameters(struct part *p, uint32_t *to) {
+    memcpy(to + 1, &p->of->at3d, sizeof p->of->at3d);
+    return 0;
+}
 //= i32 IDirectSound3DBuffer_GetConeAngles(ptr, ptr, ptr)
-int x_IDirectSound3DBuffer_GetConeAngles(void *o, uint32_t *to0, uint32_t *to1) { memset(to0, 0, 4); memset(to1, 0, 4); return 0; }
+int x_IDirectSound3DBuffer_GetConeAngles(struct part *p, uint32_t *inside, uint32_t *outside) {
+    *inside = p->of->at3d.inside, *outside = p->of->at3d.outside;
+    return 0;
+}
 //= i32 IDirectSound3DBuffer_GetConeOrientation(ptr, ptr)
-int x_IDirectSound3DBuffer_GetConeOrientation(void *o, uint32_t *to0) { memset(to0, 0, 12); return 0; }
+int x_IDirectSound3DBuffer_GetConeOrientation(struct part *p, float *to) { return memcpy(to, p->of->at3d.cone, 12), 0; }
 //= i32 IDirectSound3DBuffer_GetConeOutsideVolume(ptr, ptr)
-int x_IDirectSound3DBuffer_GetConeOutsideVolume(void *o, uint32_t *to0) { memset(to0, 0, 4); return 0; }
+int x_IDirectSound3DBuffer_GetConeOutsideVolume(struct part *p, int *to) { return *to = p->of->at3d.outside_volume, 0; }
 //= i32 IDirectSound3DBuffer_GetMaxDistance(ptr, ptr)
-int x_IDirectSound3DBuffer_GetMaxDistance(void *o, uint32_t *to0) { memset(to0, 0, 4); return 0; }
+int x_IDirectSound3DBuffer_GetMaxDistance(struct part *p, float *to) { return *to = p->of->at3d.farthest, 0; }
 //= i32 IDirectSound3DBuffer_GetMinDistance(ptr, ptr)
-int x_IDirectSound3DBuffer_GetMinDistance(void *o, uint32_t *to0) { memset(to0, 0, 4); return 0; }
+int x_IDirectSound3DBuffer_GetMinDistance(struct part *p, float *to) { return *to = p->of->at3d.nearest, 0; }
 //= i32 IDirectSound3DBuffer_GetMode(ptr, ptr)
-int x_IDirectSound3DBuffer_GetMode(void *o, uint32_t *to0) { memset(to0, 0, 4); return 0; }
+int x_IDirectSound3DBuffer_GetMode(struct part *p, uint32_t *to) { return *to = p->of->at3d.mode, 0; }
 //= i32 IDirectSound3DBuffer_GetPosition(ptr, ptr)
-int x_IDirectSound3DBuffer_GetPosition(void *o, uint32_t *to0) { memset(to0, 0, 12); return 0; }
+int x_IDirectSound3DBuffer_GetPosition(struct part *p, float *to) { return memcpy(to, p->of->at3d.position, 12), 0; }
 //= i32 IDirectSound3DBuffer_GetVelocity(ptr, ptr)
-int x_IDirectSound3DBuffer_GetVelocity(void *o, uint32_t *to0) { memset(to0, 0, 12); return 0; }
+int x_IDirectSound3DBuffer_GetVelocity(struct part *p, float *to) { return memcpy(to, p->of->at3d.velocity, 12), 0; }
+//= i32 IDirectSound3DBuffer_SetConeAngles(ptr, i32, i32, i32)
+int x_IDirectSound3DBuffer_SetConeAngles(struct part *p, uint32_t inside, uint32_t outside, uint32_t apply) {
+    p->of->at3d.inside = inside, p->of->at3d.outside = outside;
+    return 0;
+}
+//= i32 IDirectSound3DBuffer_SetConeOrientation(ptr, float, float, float, i32)
+int x_IDirectSound3DBuffer_SetConeOrientation(struct part *p, float x, float y, float z, uint32_t apply) {
+    return three(p->of->at3d.cone, x, y, z), 0;
+}
+//= i32 IDirectSound3DBuffer_SetConeOutsideVolume(ptr, i32, i32)
+int x_IDirectSound3DBuffer_SetConeOutsideVolume(struct part *p, int volume, uint32_t apply) { return p->of->at3d.outside_volume = volume, 0; }
+//= i32 IDirectSound3DBuffer_SetVelocity(ptr, float, float, float, i32)
+int x_IDirectSound3DBuffer_SetVelocity(struct part *p, float x, float y, float z, uint32_t apply) {
+    return three(p->of->at3d.velocity, x, y, z), 0;
+}
 //= i32 IDirectSound3DListener_GetAllParameters(ptr, ptr)
-int x_IDirectSound3DListener_GetAllParameters(void *o, uint32_t *to0) { memset(to0 + 1, 0, to0[0] > 4 ? to0[0] - 4 : 0); return 0; }
+int x_IDirectSound3DListener_GetAllParameters(void *o, uint32_t *to) { return memcpy(to + 1, &listener, sizeof listener), 0; }
 //= i32 IDirectSound3DListener_GetDistanceFactor(ptr, ptr)
-int x_IDirectSound3DListener_GetDistanceFactor(void *o, uint32_t *to0) { memset(to0, 0, 4); return 0; }
+int x_IDirectSound3DListener_GetDistanceFactor(void *o, float *to) { return *to = listener.distance, 0; }
 //= i32 IDirectSound3DListener_GetDopplerFactor(ptr, ptr)
-int x_IDirectSound3DListener_GetDopplerFactor(void *o, uint32_t *to0) { memset(to0, 0, 4); return 0; }
+int x_IDirectSound3DListener_GetDopplerFactor(void *o, float *to) { return *to = listener.doppler, 0; }
 //= i32 IDirectSound3DListener_GetOrientation(ptr, ptr, ptr)
-int x_IDirectSound3DListener_GetOrientation(void *o, uint32_t *to0, uint32_t *to1) { memset(to0, 0, 12); memset(to1, 0, 12); return 0; }
+int x_IDirectSound3DListener_GetOrientation(void *o, float *front, float *top) {
+    return memcpy(front, listener.front, 12), memcpy(top, listener.top, 12), 0;
+}
 //= i32 IDirectSound3DListener_GetPosition(ptr, ptr)
-int x_IDirectSound3DListener_GetPosition(void *o, uint32_t *to0) { memset(to0, 0, 12); return 0; }
+int x_IDirectSound3DListener_GetPosition(void *o, float *to) { return memcpy(to, listener.position, 12), 0; }
 //= i32 IDirectSound3DListener_GetRolloffFactor(ptr, ptr)
-int x_IDirectSound3DListener_GetRolloffFactor(void *o, uint32_t *to0) { memset(to0, 0, 4); return 0; }
+int x_IDirectSound3DListener_GetRolloffFactor(void *o, float *to) { return *to = listener.rolloff, 0; }
 //= i32 IDirectSound3DListener_GetVelocity(ptr, ptr)
-int x_IDirectSound3DListener_GetVelocity(void *o, uint32_t *to0) { memset(to0, 0, 12); return 0; }
+int x_IDirectSound3DListener_GetVelocity(void *o, float *to) { return memcpy(to, listener.velocity, 12), 0; }
+//= i32 IDirectSound3DListener_SetDistanceFactor(ptr, float, i32)
+int x_IDirectSound3DListener_SetDistanceFactor(void *o, float factor, uint32_t apply) { return listener.distance = factor, 0; }
+//= i32 IDirectSound3DListener_SetDopplerFactor(ptr, float, i32)
+int x_IDirectSound3DListener_SetDopplerFactor(void *o, float factor, uint32_t apply) { return listener.doppler = factor, 0; }
+//= i32 IDirectSound3DListener_SetVelocity(ptr, float, float, float, i32)
+int x_IDirectSound3DListener_SetVelocity(void *o, float x, float y, float z, uint32_t apply) { return three(listener.velocity, x, y, z), 0; }
 //= i32 IDirectSound3DBuffer_SetPosition(ptr, float, float, float, i32)
 int x_IDirectSound3DBuffer_SetPosition(struct part *p, float x, float y, float z, uint32_t apply) {
-    float *to = p->of->position;
-    to[0] = x, to[1] = y, to[2] = z;
-    return 0;
+    return three(p->of->at3d.position, x, y, z), 0;
 }
 //= i32 IDirectSound3DBuffer_SetMinDistance(ptr, float, i32)
-int x_IDirectSound3DBuffer_SetMinDistance(struct part *p, float d, uint32_t apply) {
-    p->of->nearest = d;
-    return 0;
-}
+int x_IDirectSound3DBuffer_SetMinDistance(struct part *p, float d, uint32_t apply) { return p->of->at3d.nearest = d, 0; }
 //= i32 IDirectSound3DBuffer_SetMaxDistance(ptr, float, i32)
-int x_IDirectSound3DBuffer_SetMaxDistance(struct part *p, float d, uint32_t apply) {
-    p->of->farthest = d;
-    return 0;
-}
+int x_IDirectSound3DBuffer_SetMaxDistance(struct part *p, float d, uint32_t apply) { return p->of->at3d.farthest = d, 0; }
 //= i32 IDirectSound3DBuffer_SetMode(ptr, i32, i32)
-int x_IDirectSound3DBuffer_SetMode(struct part *p, uint32_t mode, uint32_t apply) {
-    p->of->mode = mode;
-    return 0;
-}
+int x_IDirectSound3DBuffer_SetMode(struct part *p, uint32_t mode, uint32_t apply) { return p->of->at3d.mode = mode, 0; }
 //= i32 IDirectSound3DBuffer_SetAllParameters(ptr, ptr, i32)
-int x_IDirectSound3DBuffer_SetAllParameters(struct part *p, const float *all, uint32_t apply) {
-    memcpy(p->of->position, all + 1, 12);
-    p->of->nearest = all[13], p->of->farthest = all[14];
-    memcpy(&p->of->mode, all + 15, 4);
-    return 0;
+int x_IDirectSound3DBuffer_SetAllParameters(struct part *p, const uint32_t *all, uint32_t apply) {
+    return memcpy(&p->of->at3d, all + 1, sizeof p->of->at3d), 0;
 }
 //= i32 IDirectSound3DListener_SetPosition(ptr, float, float, float, i32)
 int x_IDirectSound3DListener_SetPosition(void *o, float x, float y, float z, uint32_t apply) {
@@ -566,8 +593,233 @@ int x_IDirectSound3DListener_SetRolloffFactor(void *o, float factor, uint32_t ap
     return 0;
 }
 //= i32 IDirectSound3DListener_SetAllParameters(ptr, ptr, i32)
-int x_IDirectSound3DListener_SetAllParameters(void *o, const float *all, uint32_t apply) {
-    memcpy(listener.position, all + 1, 12), memcpy(listener.front, all + 7, 12), memcpy(listener.top, all + 10, 12);
-    listener.rolloff = all[14];
+int x_IDirectSound3DListener_SetAllParameters(void *o, const uint32_t *all, uint32_t apply) {
+    return memcpy(&listener, all + 1, sizeof listener), 0;
+}
+
+// ---- Recording --------------------------------------------------------------------
+
+enum { NODRIVER = (int)0x88780078 };
+
+static void stopped(const struct buffer *b) {
+    for (uint32_t i = 0; i < b->notes_count; i++)
+        if (b->notes[i].offset == 0xffffffff) x_SetEvent(b->notes[i].event);
+}
+static void captured(void *context, AudioQueueRef queue, AudioQueueBufferRef in, const AudioTimeStamp *at, UInt32 packets,
+                     const AudioStreamPacketDescription *descriptions) {
+    struct buffer *b = context;
+    pthread_mutex_lock(&mixing);
+    uint32_t done = 0, count = in->mAudioDataByteSize, size = b->data->size;
+    while (b->playing && done < count) {
+        uint32_t from = b->cursor, here = count - done < size - from ? count - done : size - from;
+        memcpy(b->data->bytes + from, (const uint8_t *)in->mAudioData + done, here);
+        passed(b, from, from + here);
+        done += here, b->cursor = from + here;
+        if (b->cursor < size) continue;
+        b->cursor = 0;
+        if (!b->looping) b->playing = false, stopped(b);
+    }
+    pthread_mutex_unlock(&mixing);
+    AudioQueueEnqueueBuffer(queue, in, 0, NULL);
+}
+// DSCBUFFERDESC starts as DSBUFFERDESC does.
+static int capture_buffer(const struct description *what, guest *to) {
+    static const char *const names[] = {"QueryInterface", "AddRef", "Release", "GetCaps", "GetCurrentPosition", "GetFormat",
+        "GetStatus", "Initialize", "Lock", "Start", "Stop", "Unlock", "GetObjectInPath", "GetFXStatus"};
+    static guest table;
+    if (!table) table = table_of("IDirectSoundCaptureBuffer8", names, 14);
+    *to = 0;
+    struct buffer *b = guest_calloc(1, sizeof *b);
+    b->table = table, b->refs = 1, b->capture = true, b->flags = what->flags;
+    const struct format *f = H(what->format);
+    if (!what->format || !what->bytes || !take_format(b, f)) {
+        guest_free(b);
+        return 0x80070057;
+    }
+    b->data = guest_calloc(1, sizeof *b->data);
+    b->data->users = 1, b->data->size = what->bytes;
+    b->data->bytes = guest_malloc(what->bytes);
+    memset(b->data->bytes, b->bits == 8 ? 128 : 0, what->bytes);
+    uint32_t frame = b->channels * b->bits / 8;
+    AudioStreamBasicDescription d = {b->rate, kAudioFormatLinearPCM,
+        (b->bits == 16 ? kLinearPCMFormatFlagIsSignedInteger : 0) | kAudioFormatFlagIsPacked, frame, 1, frame, b->channels, b->bits, 0};
+    if (AudioQueueNewInput(&d, captured, b, NULL, NULL, 0, &b->input)) {
+        guest_free(b->data->bytes), guest_free(b->data), guest_free(b);
+        return NODRIVER;
+    }
+    for (int i = 0; i < 3; i++) {
+        AudioQueueBufferRef piece;
+        AudioQueueAllocateBuffer(b->input, (b->rate / 50 + 1) * frame, &piece);
+        AudioQueueEnqueueBuffer(b->input, piece, 0, NULL);
+    }
+    *to = bl_guest(b);
     return 0;
+}
+static guest capture_new(void) {
+    static const char *const names[] = {"QueryInterface", "AddRef", "Release", "CreateCaptureBuffer", "GetCaps", "Initialize"};
+    static guest table;
+    if (!table) table = table_of("IDirectSoundCapture8", names, 6);
+    struct device *d = guest_calloc(1, sizeof *d);
+    d->table = table, d->refs = 1;
+    return bl_guest(d);
+}
+//= i32 DirectSoundCaptureCreate8|DirectSoundCaptureCreate(ptr, ptr, ptr)
+int x_DirectSoundCaptureCreate8(const void *which, guest *to, void *outer) { return *to = capture_new(), 0; }
+int x_DirectSoundCaptureCreate(const void *which, guest *to, void *outer) { return x_DirectSoundCaptureCreate8(which, to, outer); }
+//= i32 IDirectSoundCapture8_QueryInterface(ptr, ptr, ptr) = x_IDirectSound8_QueryInterface
+//= i32 IDirectSoundCapture8_AddRef(ptr) = x_IDirectSound8_AddRef
+//= i32 IDirectSoundCapture8_Release(ptr) = x_IDirectSound8_Release
+//= i32 IDirectSoundCapture8_CreateCaptureBuffer(ptr, ptr, ptr, ptr)
+int x_IDirectSoundCapture8_CreateCaptureBuffer(struct device *d, const struct description *what, guest *to, void *outer) {
+    return capture_buffer(what, to);
+}
+// DSCCAPS
+//= i32 IDirectSoundCapture8_GetCaps(ptr, ptr)
+int x_IDirectSoundCapture8_GetCaps(struct device *d, uint32_t *c) {
+    c[1] = 0, c[2] = 0xfff, c[3] = 2;
+    return 0;
+}
+//= i32 IDirectSoundCapture8_Initialize(ptr, ptr)
+int x_IDirectSoundCapture8_Initialize(struct device *d, const void *which) { return 0; }
+
+//= i32 IDirectSoundCaptureBuffer8_QueryInterface(ptr, ptr, ptr) = x_IDirectSoundBuffer8_QueryInterface
+//= i32 IDirectSoundCaptureBuffer8_AddRef(ptr) = x_IDirectSoundBuffer8_AddRef
+//= i32 IDirectSoundCaptureBuffer8_Release(ptr) = x_IDirectSoundBuffer8_Release
+//= i32 IDirectSoundCaptureBuffer8_GetFormat(ptr, ptr, i32, ptr) = x_IDirectSoundBuffer8_GetFormat
+//= i32 IDirectSoundCaptureBuffer8_Unlock(ptr, ptr, i32, ptr, i32) = x_IDirectSoundBuffer8_Unlock
+//= i32 IDirectSoundCaptureBuffer8_GetObjectInPath(ptr, ptr, i32, ptr, ptr) = x_IDirectSoundBuffer8_GetObjectInPath
+// DSCBCAPS
+//= i32 IDirectSoundCaptureBuffer8_GetCaps(ptr, ptr)
+int x_IDirectSoundCaptureBuffer8_GetCaps(struct buffer *b, uint32_t *c) {
+    c[1] = b->flags, c[2] = b->data->size, c[3] = 0;
+    return 0;
+}
+//= i32 IDirectSoundCaptureBuffer8_GetCurrentPosition(ptr, ptr, ptr)
+int x_IDirectSoundCaptureBuffer8_GetCurrentPosition(struct buffer *b, uint32_t *capture, uint32_t *read) {
+    pthread_mutex_lock(&mixing);
+    if (capture) *capture = b->cursor;
+    if (read) *read = b->cursor;   // all that was recorded is in place
+    pthread_mutex_unlock(&mixing);
+    return 0;
+}
+//= i32 IDirectSoundCaptureBuffer8_GetStatus(ptr, ptr)
+int x_IDirectSoundCaptureBuffer8_GetStatus(struct buffer *b, uint32_t *to) {
+    *to = b->playing ? 1 | (b->looping ? 2 : 0) : 0;
+    return 0;
+}
+//= i32 IDirectSoundCaptureBuffer8_Initialize(ptr, ptr, ptr) = x_IDirectSoundBuffer8_Initialize
+//= i32 IDirectSoundCaptureBuffer8_Lock(ptr, i32, i32, ptr, ptr, ptr, ptr, i32)
+int x_IDirectSoundCaptureBuffer8_Lock(struct buffer *b, uint32_t offset, uint32_t count, guest *first, uint32_t *first_count,
+                                     guest *second, uint32_t *second_count, uint32_t flags) {
+    // The flag for all of it is that of writing from the cursor in playback.
+    if (flags & 1) count = b->data->size;
+    return x_IDirectSoundBuffer8_Lock(b, offset, count, first, first_count, second, second_count, 0);
+}
+//= i32 IDirectSoundCaptureBuffer8_Start(ptr, i32)
+int x_IDirectSoundCaptureBuffer8_Start(struct buffer *b, uint32_t flags) {
+    pthread_mutex_lock(&mixing);
+    b->playing = true, b->looping = flags & 1;
+    pthread_mutex_unlock(&mixing);
+    return AudioQueueStart(b->input, NULL) ? NODRIVER : 0;
+}
+//= i32 IDirectSoundCaptureBuffer8_Stop(ptr)
+int x_IDirectSoundCaptureBuffer8_Stop(struct buffer *b) {
+    pthread_mutex_lock(&mixing);
+    if (b->playing) b->playing = false, stopped(b);
+    pthread_mutex_unlock(&mixing);
+    AudioQueuePause(b->input);
+    return 0;
+}
+//= i32 IDirectSoundCaptureBuffer8_GetFXStatus(ptr, i32, ptr)
+int x_IDirectSoundCaptureBuffer8_GetFXStatus(struct buffer *b, uint32_t count, uint32_t *status) { return count ? 0x80004001 : 0; }
+
+// ---- Both at once -----------------------------------------------------------------
+
+static int duplex(const struct description *record, const struct description *play, guest *capture, guest *render) {
+    *capture = 0, *render = 0;
+    struct device d = {0};
+    int error = capture_buffer(record, capture);
+    if (error) return error;
+    start_output();
+    error = x_IDirectSound8_CreateSoundBuffer(&d, play, render, 0);
+    if (error) x_IDirectSoundBuffer8_Release(H(*capture)), *capture = 0;
+    return error;
+}
+static guest duplex_new(void) {
+    static const char *const names[] = {"QueryInterface", "AddRef", "Release", "Initialize"};
+    static guest table;
+    if (!table) table = table_of("IDirectSoundFullDuplex", names, 4);
+    struct device *d = guest_calloc(1, sizeof *d);
+    d->table = table, d->refs = 1;
+    return bl_guest(d);
+}
+//= i32 DirectSoundFullDuplexCreate(ptr, ptr, ptr, ptr, i64, i32, ptr, ptr, ptr, ptr)
+int x_DirectSoundFullDuplexCreate(const void *from, const void *to_device, const struct description *record,
+                                  const struct description *play, guest window, uint32_t level, guest *to, guest *capture,
+                                  guest *render, void *outer) {
+    *to = 0;
+    int error = duplex(record, play, capture, render);
+    if (!error) *to = duplex_new();
+    return error;
+}
+//= i32 IDirectSoundFullDuplex_QueryInterface(ptr, ptr, ptr) = x_IDirectSound8_QueryInterface
+//= i32 IDirectSoundFullDuplex_AddRef(ptr) = x_IDirectSound8_AddRef
+//= i32 IDirectSoundFullDuplex_Release(ptr) = x_IDirectSound8_Release
+//= i32 IDirectSoundFullDuplex_Initialize(ptr, ptr, ptr, ptr, ptr, i64, i32, ptr, ptr)
+int x_IDirectSoundFullDuplex_Initialize(struct device *d, const void *from, const void *to_device, const struct description *record,
+                                        const struct description *play, guest window, uint32_t level, guest *capture, guest *render) {
+    return duplex(record, play, capture, render);
+}
+
+// ---- The devices -----------------------------------------------------------------
+
+// There is one of each, the default of the system.
+static const uint32_t playback_device[4] = {0xbd6dd71a, 0x11d13deb, 0xc00071b1, 0x0000c24f};
+static const uint32_t capture_device[4] = {0xbd6dd71b, 0x11d13deb, 0xc00071b1, 0x0000c24f};
+
+static guest text(const char *s, bool wide) {
+    size_t n = strlen(s);
+    uint8_t *to = guest_calloc(n + 1, wide ? 2 : 1);
+    for (size_t i = 0; i < n; i++) to[wide ? 2 * i : i] = s[i];
+    return bl_guest(to);
+}
+// DSEnumCallback: the primary driver, without an identifier, then the device.
+static int enumerate(guest callback, guest context, bool capture, bool wide) {
+    if (!callback) return 0x80070057;
+    guest primary = text(capture ? "Primary Sound Capture Driver" : "Primary Sound Driver", wide);
+    guest name = text(capture ? "macOS Sound Input" : "macOS Sound Output", wide);
+    guest none = text("", wide), module = text(capture ? "coreaudio-in" : "coreaudio-out", wide);
+    uint32_t *which = guest_calloc(4, 4);
+    memcpy(which, capture ? capture_device : playback_device, 16);
+    if ((int)bl_callback(bl_cpu, callback, 0, primary, none, context))
+        bl_callback(bl_cpu, callback, bl_guest(which), name, module, context);
+    guest_free(which), guest_free(H(primary)), guest_free(H(name)), guest_free(H(none)), guest_free(H(module));
+    return 0;
+}
+//= i32 DirectSoundEnumerateA(i64, i64)
+int x_DirectSoundEnumerateA(guest callback, guest context) { return enumerate(callback, context, false, false); }
+//= i32 DirectSoundEnumerateW(i64, i64)
+int x_DirectSoundEnumerateW(guest callback, guest context) { return enumerate(callback, context, false, true); }
+//= i32 DirectSoundCaptureEnumerateA(i64, i64)
+int x_DirectSoundCaptureEnumerateA(guest callback, guest context) { return enumerate(callback, context, true, false); }
+//= i32 DirectSoundCaptureEnumerateW(i64, i64)
+int x_DirectSoundCaptureEnumerateW(guest callback, guest context) { return enumerate(callback, context, true, true); }
+// DSDEVID_DefaultPlayback, DefaultCapture and those for voice stand for these.
+//= i32 GetDeviceID(ptr, ptr)
+int x_GetDeviceID(const uint32_t *from, uint32_t *to) {
+    if (!to) return 0x80070057;
+    uint32_t first = from ? from[0] : 0xdef00000;
+    if ((first & ~3u) == 0xdef00000) memcpy(to, first & 1 ? capture_device : playback_device, 16);
+    else memcpy(to, from, 16);
+    return 0;
+}
+
+// For CoCreateInstance, by the first part of the class.
+int bl_dsound_instance(uint32_t class, guest *to) {
+    switch (class) {
+    case 0x47d4d946: case 0x3901cc3f: return x_DirectSoundCreate8(0, to, 0);
+    case 0xb0210780: case 0xe4bcac13: return *to = capture_new(), 0;
+    case 0xfea4300c: return *to = duplex_new(), 0;
+    default: return (int)0x80040154;
+    }
 }

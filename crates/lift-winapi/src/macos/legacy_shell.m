@@ -298,3 +298,15 @@ stored w_SHBrowseForFolderA(const struct browse *b) {
         return as_stored(path);
     }
 }
+
+// The text of a GUID, in memory that CoTaskMemFree frees.
+//= i32 StringFromCLSID|StringFromIID(ptr, ptr) = w_StringFromCLSID
+int w_StringFromCLSID(const uint8_t *g, stored *to) {
+    char text[40];
+    snprintf(text, sizeof text, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", *(const uint32_t *)g,
+             *(const uint16_t *)(g + 4), *(const uint16_t *)(g + 6), g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]);
+    uint16_t *wide = malloc(39 * sizeof *wide);
+    for (int i = 0; i < 39; i++) wide[i] = text[i];
+    *to = as_stored(wide);
+    return 0;
+}

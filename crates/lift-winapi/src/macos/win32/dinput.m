@@ -115,13 +115,14 @@ int x_IDirectInput8_EnumDevices(struct input *o, uint32_t class, guest callback,
 //= i32 IDirectInput8_GetDeviceStatus(ptr, ptr)
 int x_IDirectInput8_GetDeviceStatus(struct input *o, const void *guid) { return 0; }
 
-//= i32 IDirectInputDevice8_SetDataFormat|IDirectInputDevice8_SetProperty(ptr, ptr, ptr)
+//= i32 IDirectInputDevice8_SetProperty(ptr, ptr, ptr)
 int x_IDirectInputDevice8_SetProperty(struct input *d, const void *what, const uint32_t *value) {
     // DIPROP_BUFFERSIZE is the number 1 in place of a GUID.
     if (bl_guest(what) == 1) d->buffered = value[4];
     return 0;
 }
-int x_IDirectInputDevice8_SetDataFormat(struct input *d, const void *format, const uint32_t *unused) { return 0; }
+//= i32 IDirectInputDevice8_SetDataFormat(ptr, ptr)
+int x_IDirectInputDevice8_SetDataFormat(struct input *d, const void *format) { return 0; }
 //= i32 IDirectInputDevice8_Acquire|IDirectInputDevice8_Unacquire|IDirectInputDevice8_Poll(ptr)
 int x_IDirectInputDevice8_Acquire(struct input *d) {
     w_mouse_motion(d->last);

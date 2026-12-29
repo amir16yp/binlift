@@ -228,6 +228,16 @@ impl Lookup {
                 match (dll.trim_end_matches(".dll"), i.ordinal) {
                     ("comctl32", 17) => self.names.get("InitCommonControls"),
                     ("oleaut32", 8) => self.names.get("VariantInit"),
+                    ("dsound", n) => {
+                        // Its exports by number, 4 and 5 being those of COM.
+                        const DSOUND: [(u16, &str); 10] = [
+                            (1, "DirectSoundCreate"), (2, "DirectSoundEnumerateA"), (3, "DirectSoundEnumerateW"),
+                            (6, "DirectSoundCaptureCreate"), (7, "DirectSoundCaptureEnumerateA"), (8, "DirectSoundCaptureEnumerateW"),
+                            (9, "GetDeviceID"), (10, "DirectSoundFullDuplexCreate"), (11, "DirectSoundCreate8"),
+                            (12, "DirectSoundCaptureCreate8"),
+                        ];
+                        self.names.get(DSOUND.iter().find(|(o, _)| *o == n)?.1)
+                    }
                     _ => None,
                 }
             }

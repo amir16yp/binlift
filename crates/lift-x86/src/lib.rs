@@ -39,7 +39,7 @@ pub use decode::decode;
 pub use insn::Insn;
 pub use state::State;
 
-use insn::{Arg, Op};
+use insn::{Arg, Op, RegClass};
 use lift_core::*;
 
 /// 32-bit protected mode.
@@ -132,6 +132,96 @@ pub static LONG_MODE: X86 = X86::new(Level::Skylake, MODE_64);
 /// The original: nothing but the 8086 and 8087.
 pub static I8086: X86 = X86::new(Level::I8086, MODE_REAL);
 
+impl X86 {
+    /// Where a routine comes back to that is entered by calling the next
+    /// instruction, moves the return address that this pushed further on, and
+    /// returns to somewhere else: `CALL $+5; ...; ADD [rSP+4], n; RET`.
+    /// Protections hide calls to the system like this, so that the address after
+    /// them appears nowhere.
+    fn computed_return(&self, code: &dyn CodeSource, call: &insn::Insn) -> Option<u64> {
+        let next = call.addr + call.len as u64;
+        let calls_next = call.op == Op::Call && call.args().next() == Some(Arg::Rel(next));
+        if !calls_next || !matches!(self.mode, MODE_32 | MODE_64) {
+            return None;
+        }
+        let (mut at, mut skip) = (next, None);
+        for _ in 0..MAX_STUB {
+            let i = decode(self.level, code, at, call.mode)?;
+            match i.op {
+                Op::Ret => return skip.map(|n| next.wrapping_add(n)),
+                Op::Call | Op::Jmp | Op::Jcc => return None,
+                Op::Add if i.has_arg(1) => {
+                    if let (Arg::Mem(m), Arg::Imm(n, _)) = (i.arg(0), i.arg(1)) {
+                        if m.base == Some(RSP) && m.index.is_none() {
+                            skip = Some(n);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            at += i.len as u64;
+        }
+        None
+    }
+    /// An address that is written as arithmetic on words of the program and
+    /// swapped onto the stack, to be returned to or passed on:
+    /// `MOV reg, [a]; ...; XCHG [rSP], reg`. The words are taken as they are in
+    /// the file.
+    fn computed_jump(&self, code: &dyn CodeSource, first: &insn::Insn) -> Option<u64> {
+        if self.mode != MODE_32 || first.op != Op::Mov || !first.has_arg(1) {
+            return None;
+        }
+        let word = |a: Arg| match a {
+            Arg::Mem(m) if m.base.is_none() && m.index.is_none() => code.fetch32(m.disp as u32 as u64),
+            _ => None,
+        };
+        let register = |a: Arg| match a {
+            Arg::Reg(r) if r.class == RegClass::Gpr(32) => Some(r.num as usize & 7),
+            _ => None,
+        };
+        let mut known = [None; 8];
+        known[register(first.arg(0))?] = Some(word(first.arg(1))?);
+        let mut at = first.addr + first.len as u64;
+        for _ in 0..MAX_STUB {
+            let i = decode(self.level, code, at, first.mode)?;
+            at += i.len as u64;
+            match i.op {
+                Op::Push | Op::Pushf | Op::Popf | Op::Nop => {}
+                Op::Pop => known[register(i.arg(0))?] = None,
+                Op::Xchg => {
+                    let (Arg::Mem(m), other) = (i.arg(0), i.arg(1)) else { return None };
+                    return known[register(other)?].filter(|_| m.base == Some(RSP)).map(u64::from);
+                }
+                Op::Mov | Op::Add | Op::Sub | Op::Xor | Op::Ror | Op::Rol => {
+                    let to = register(i.arg(0))?;
+                    let by = match i.arg(1) {
+                        Arg::Imm(v, _) => Some(v as u32),
+                        // CL, as rotations count with.
+                        Arg::Reg(r) if r.class == RegClass::Gpr(8) && r.num == 1 => known[1],
+                        a => register(a).map_or_else(|| word(a), |r| known[r]),
+                    };
+                    known[to] = match (i.op, known[to], by) {
+                        (Op::Mov, _, by) => by,
+                        (Op::Add, Some(v), Some(by)) => Some(v.wrapping_add(by)),
+                        (Op::Sub, Some(v), Some(by)) => Some(v.wrapping_sub(by)),
+                        (Op::Xor, Some(v), Some(by)) => Some(v ^ by),
+                        (Op::Ror, Some(v), Some(by)) => Some(v.rotate_right(by & 31)),
+                        (Op::Rol, Some(v), Some(by)) => Some(v.rotate_left(by & 31)),
+                        _ => None,
+                    };
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+}
+
+/// The number of the stack pointer among the registers.
+const RSP: u8 = 4;
+/// Instructions from such a call to its return, at most.
+const MAX_STUB: usize = 12;
+
 impl Architecture for X86 {
     fn isa(&self) -> Isa {
         match self.mode {
@@ -198,6 +288,12 @@ impl Architecture for X86 {
     }
     fn address_taken(&self, code: &dyn CodeSource, at: CodeAddr) -> Option<u64> {
         let i = decode(self.level, code, at.addr, at.mode)?;
+        if let Some(back) = self.computed_return(code, &i) {
+            return Some(back);
+        }
+        if let Some(to) = self.computed_jump(code, &i) {
+            return Some(to);
+        }
         let address = i.args().find_map(|a| match a {
             // RIP-relative, or in 32-bit code an absolute address.
             Arg::Mem(m) if i.op == Op::Lea && m.base.is_none() && m.index.is_none() => Some(m.disp as u64),
@@ -211,10 +307,19 @@ impl Architecture for X86 {
         CodeAddr::new(value, self.mode)
     }
     fn is_prologue(&self, code: &dyn CodeSource, at: CodeAddr) -> bool {
-        let mut bytes = [0; 4];
-        for (i, b) in bytes.iter_mut().enumerate() {
+        let mut long = [0; 13];
+        for (i, b) in long.iter_mut().enumerate() {
             *b = code.fetch8(at.addr + i as u64).unwrap_or(0);
         }
+        // How 32-bit Windows programs begin a function that handles exceptions:
+        // PUSH -1 and MOV EAX, FS:[0] in either order, or with the handler
+        // pushed between them.
+        let seh = matches!(long, [0x6a, 0xff, 0x64, 0xa1, 0, 0, 0, 0, ..] | [0x64, 0xa1, 0, 0, 0, 0, 0x6a, 0xff, ..])
+            || matches!(long, [0x6a, 0xff, 0x68, _, _, _, _, 0x64, 0xa1, 0, 0, 0, 0]);
+        if at.mode == MODE_32 && seh {
+            return true;
+        }
+        let bytes = [long[0], long[1], long[2], long[3]];
         // PUSH rBP; MOV rBP, rSP, in either encoding.
         // Windows has `MOV EDI, EDI` before, for functions that can be patched.
         matches!(bytes, [0x55, 0x89, 0xe5, _] | [0x55, 0x8b, 0xec, _])

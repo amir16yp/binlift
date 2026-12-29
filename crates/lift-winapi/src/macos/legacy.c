@@ -3,6 +3,7 @@
 //
 #include "windows_api.h"
 #include <copyfile.h>
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <fcntl.h>
 #include <sys/mount.h>
@@ -298,4 +299,21 @@ int w_GetTempFileNameA(const char *directory, const char *prefix, uint32_t uniqu
 int w_WinExec(const char *command, int show) {
     fprintf(stderr, "binlift: the program starts %s, which is a Windows program and cannot be run from here\n", command);
     return 2;
+}
+
+// ---- Sockets ------------------------------------------------------------------
+//
+// None can be made, so a program finds no network.
+
+//= i64 socket#23(i32, i32, i32) => -1
+//= i32 connect#4(i64, ptr, i32) => -1
+//= i32 send#19|recv#16(i64, ptr, i32, i32) => -1
+//= i32 closesocket#3(i64) => -1
+#undef htons
+//= i32 htons#9(i32) = w_htons
+uint32_t w_htons(uint32_t v) { return __builtin_bswap16((uint16_t)v); }
+//= i32 inet_addr#11(ptr) = w_inet_addr
+uint32_t w_inet_addr(const char *text) {
+    struct in_addr a;
+    return text && inet_aton(text, &a) ? a.s_addr : 0xffffffff;
 }

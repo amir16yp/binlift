@@ -650,7 +650,17 @@ impl Walker<'_> {
                 let s = self.image.segment(a)?;
                 s.bytes.get((a - s.addr) as usize)
             });
-            at % 16 == 0 && self.image.is_executable(at) && matches!(before, Some(0x90 | 0xc3 | 0xcc))
+            // Or set off by nothing but the table of a switch before it, and
+            // there are those that open in a way that nothing else does.
+            let code_word = |back: u64| {
+                let s = self.image.segment(at.checked_sub(back)?)?;
+                let n = (at - back - s.addr) as usize;
+                let word = u32::from_le_bytes(s.bytes.get(n..n + 4)?.try_into().ok()?);
+                Some(self.image.is_executable(word as u64))
+            };
+            let after_table = code_word(4) == Some(true) && code_word(8) == Some(true);
+            at % 16 == 0 && self.image.is_executable(at) && (matches!(before, Some(0x90 | 0xc3 | 0xcc)) || after_table)
+                || self.arch.is_prologue(self.image, self.arch.code_pointer(at))
         };
         // Aligned, with padding before it that follows a return or a jump.
         let after_padding = |at: u64| {
@@ -817,7 +827,8 @@ fn discover_from(arch: &dyn Architecture, image: &Image, opts: &Options) -> Prog
     // The first word of a run may be the end of the code before a table, with
     // its padding, which happens to read as an address. So only what is past
     // that word is taken to be table.
-    let in_table = |w: &Walk| w.insns.keys().any(|a| within(&runs, a.addr) && within(&runs, a.addr - 4));
+    // Nor is the last word: a function after a table may read as one more.
+    let in_table = |w: &Walk| w.insns.keys().any(|a| [a.addr - 4, a.addr, a.addr + 4].iter().all(|&a| within(&runs, a)));
     // Constants that instructions read from among the code.
     let mut pools = Vec::new();
     // The functions there were before any guessing.
@@ -872,7 +883,9 @@ fn discover_from(arch: &dyn Architecture, image: &Image, opts: &Options) -> Prog
                 // Real code does not run into undefined instructions.
                 if !functions.contains(&c) {
                     let w = walker.walk(c, &functions);
-                    if !w.hit_undefined && !in_table(&w) {
+                    // Code can read like a table by chance, so one that opens as
+                    // functions do is believed.
+                    if !w.hit_undefined && (!in_table(&w) || arch.is_prologue(image, c)) {
                         work.push(c);
                     }
                 }

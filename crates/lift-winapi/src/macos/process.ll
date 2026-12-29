@@ -324,7 +324,7 @@ make:
 
 ; The program itself without a name, and one handle for all of Windows's DLLs.
 ; Others would have to be loaded, which cannot be done.
-@dlls = private constant [12 x ptr] [ptr @d11, ptr @d0, ptr @d1, ptr @d2, ptr @d3, ptr @d4, ptr @d5, ptr @d6, ptr @d7, ptr @d8, ptr @d9, ptr @d10]
+@dlls = private constant [17 x ptr] [ptr @d11, ptr @d0, ptr @d1, ptr @d2, ptr @d3, ptr @d4, ptr @d5, ptr @d6, ptr @d7, ptr @d8, ptr @d9, ptr @d10, ptr @d12, ptr @d13, ptr @d14, ptr @d15, ptr @d16]
 @d0 = private constant [9 x i8] c"kernel32\00"
 @d1 = private constant [11 x i8] c"kernelbase\00"
 @d2 = private constant [6 x i8] c"ntdll\00"
@@ -337,6 +337,12 @@ make:
 @d11 = private constant [9 x i8] c"opengl32\00"
 @d9 = private constant [7 x i8] c"bcrypt\00"
 @d10 = private constant [6 x i8] c"winmm\00"
+@d12 = private constant [5 x i8] c"d3d9\00"
+@d13 = private constant [6 x i8] c"ddraw\00"
+@d14 = private constant [7 x i8] c"dsound\00"
+@d15 = private constant [8 x i8] c"dinput8\00"
+; DirectPlay's, which installers of DirectX are checked for by.
+@d16 = private constant [9 x i8] c"dpnhpast\00"
 
 define ptr @process.module(ptr %name) {
 entry:
@@ -355,7 +361,7 @@ library:
   ret ptr %own.p
 loop:
   %n = phi i64 [ 0, %shipped ], [ %n.next, %next ]
-  %end = icmp eq i64 %n, 12
+  %end = icmp eq i64 %n, 17
   br i1 %end, label %unknown, label %compare
 compare:
   %d.p = getelementptr ptr, ptr @dlls, i64 %n

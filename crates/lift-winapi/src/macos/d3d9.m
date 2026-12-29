@@ -1519,10 +1519,17 @@ static void mode(uint32_t *to) {
     to[0] = screen.frame.size.width * k ?: 1920, to[1] = screen.frame.size.height * k ?: 1080, to[2] = 60, to[3] = X8R8G8B8;
 }
 int w_IDirect3D9_GetAdapterCount(struct object *f) { return 1; }
-int w_IDirect3D9_GetAdapterModeCount(struct object *f, uint32_t adapter, uint32_t format) { return format == X8R8G8B8 ? 1 : 0; }
+// The sizes that programs look for, and then the screen's own.
+static const uint32_t mode_sizes[][2] = {{640, 480}, {800, 600}, {1024, 768}, {1280, 720}, {1280, 1024}, {1600, 900}, {1920, 1080}};
+#define MODE_SIZES (sizeof mode_sizes / sizeof *mode_sizes)
+int w_IDirect3D9_GetAdapterModeCount(struct object *f, uint32_t adapter, uint32_t format) {
+    return format == X8R8G8B8 || format == R5G6B5 ? MODE_SIZES + 1 : 0;
+}
 int w_IDirect3D9_EnumAdapterModes(struct object *f, uint32_t adapter, uint32_t format, uint32_t n, uint32_t *to) {
-    if (n || format != X8R8G8B8) return INVALIDCALL;
+    if ((format != X8R8G8B8 && format != R5G6B5) || n > MODE_SIZES) return INVALIDCALL;
     mode(to);
+    if (n < MODE_SIZES) to[0] = mode_sizes[n][0], to[1] = mode_sizes[n][1];
+    to[3] = format;
     return 0;
 }
 int w_IDirect3D9_GetAdapterDisplayMode(struct object *f, uint32_t adapter, uint32_t *to) {
@@ -1565,6 +1572,7 @@ static void capabilities(uint32_t *c) {
     c[9] = 0x07732191;             // raster
     c[10] = c[13] = 0xff;          // comparisons
     c[11] = c[12] = 0x3fff;        // blend factors
+    c[14] = 0x00084208;            // shading: Gouraud color, specular, alpha and fog
     c[15] = 0x0001e85f;            // textures
     c[16] = 0x03030700;            // filters
     c[19] = 0x3f;                  // addressing
@@ -1641,6 +1649,24 @@ static void defaults(struct device *d) {
     identity(&s->world), identity(&s->view), identity(&s->projection);
 }
 
+// There is no changing the screen's mode: a program that asks for the whole
+// screen gets a window of the size that it asked for.
+static void fit(const struct device *d, const struct present *p) {
+    extern int w_SetWindowPos(uint64_t, uint64_t, int, int, int, int, uint32_t);
+    extern int w_ShowWindow(uint64_t, int);
+    extern int w_GetWindowRect(uint64_t, rect *);
+    extern int w_GetClientRect(uint64_t, rect *);
+    if (p->windowed || !d->window || !p->width || !p->height) return;
+    // The size is that of what is drawn on, to which its frame is added:
+    // programs refuse to draw on less than they asked for.
+    rect outer, inner;
+    w_GetWindowRect(d->window, &outer);
+    w_GetClientRect(d->window, &inner);
+    int width = p->width + (outer.right - outer.left) - inner.right;
+    int height = p->height + (outer.bottom - outer.top) - inner.bottom;
+    w_SetWindowPos(d->window, 0, 0, 0, width, height, 0x16);   // only its size
+    w_ShowWindow(d->window, 5);
+}
 int w_IDirect3D9_CreateDevice(struct object *f, uint32_t adapter, uint32_t type, handle focus, uint32_t flags, struct present *p, struct device **to) {
     struct device *d = object_new(sizeof *d, DEVICE, device_table());
     @autoreleasepool {
@@ -1654,6 +1680,7 @@ int w_IDirect3D9_CreateDevice(struct object *f, uint32_t adapter, uint32_t type,
         d->samplers = [NSMutableDictionary new], d->fixed = [NSMutableDictionary new];
         d->factory = f, d->window = p->window ?: focus;
         current_device = d;
+        fit(d, p);
         make_buffers(d, p);
         defaults(d);
     }
@@ -1904,6 +1931,7 @@ int w_IDirect3DDevice9_Present(struct device *d, const rect *from, const rect *t
 int w_IDirect3DDevice9_Reset(struct device *d, struct present *p) {
     @autoreleasepool {
         submit(d, true);
+        fit(d, p);
         make_buffers(d, p);
         defaults(d);
     }

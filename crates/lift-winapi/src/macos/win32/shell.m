@@ -27,6 +27,7 @@ extern char *bl_windows_path(const char *) __asm("_bl.windows_path");
 //= i32 SHChangeNotify(i32, i32, ptr, ptr) => 0
 
 extern int bl_ddraw_instance(const void *, const void *, uint32_t *);
+extern int bl_dsound_instance(uint32_t, uint32_t *);
 
 //= i32 CoCreateInstance(ptr, ptr, i32, ptr, ptr)
 int x_CoCreateInstance(const void *class, void *outer, uint32_t context, const void *interface, uint32_t *to) {
@@ -34,5 +35,6 @@ int x_CoCreateInstance(const void *class, void *outer, uint32_t context, const v
     // DirectDraw, DirectDraw7 and the clipper.
     uint32_t first = *(const uint32_t *)class;
     if (to && (first == 0xd7b70ee0 || first == 0x3c305196 || first == 0x593817a0)) return bl_ddraw_instance(class, interface, to);
-    return (int)0x80040154;   // the class is not registered
+    // DirectSound's, and otherwise the class is not registered.
+    return to ? bl_dsound_instance(first, to) : (int)0x80040154;
 }

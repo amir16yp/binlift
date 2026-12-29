@@ -140,7 +140,7 @@ static struct present present_of(const uint32_t *p) {
 }
 static void fill_screen(struct device *d, const struct present *p) {
     // A full screen shows the window too (SWP_SHOWWINDOW).
-    if (!p->windowed) w_SetWindowPos(p->window ?: d->window, 0, 0, 0, d->present.width, d->present.height, 0x44);
+    if (!p->windowed) w_SetWindowPos(p->window ?: d->window, 0, 0, 0, 0, 0, 0x45);   // its size is set already
 }
 //= i32 IDirect3D8_CreateDevice(ptr, i32, i32, i64, i32, ptr, ptr)
 int x_IDirect3D8_CreateDevice(struct object *f, uint32_t adapter, uint32_t type, handle focus, uint32_t flags, uint32_t *p, uint32_t *to) {

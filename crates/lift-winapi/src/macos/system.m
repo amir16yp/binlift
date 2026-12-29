@@ -4,6 +4,8 @@
 //= i32 GetSystemDirectoryW|GetSystemWow64DirectoryW(ptr, i32) = w_GetSystemDirectoryW
 //= i32 GetSystemDirectoryA(ptr, i32)
 //= i32 GetWindowsDirectoryA(ptr, i32)
+//= i32 GetVolumeInformationA(ptr, ptr, i32, ptr, ptr, ptr, ptr, i32)
+//= i32 GetLogicalDriveStringsA(i32, ptr)
 //= i32 ExpandEnvironmentStringsA(ptr, ptr, i32)
 //= i64 CreateFileMappingA(i64, ptr, i32, i32, i32, ptr)
 //= i64 OpenFileMappingA(i32, i32, ptr)
@@ -262,6 +264,20 @@ int w_UnmapViewOfFile(void *at) {
 }
 
 // ---- With narrow text -------------------------------------------------------
+
+int w_GetLogicalDriveStringsA(int room, char *to) {
+    if (room >= 5) memcpy(to, "C:\\\0", 5);
+    return 4;
+}
+int w_GetVolumeInformationA(const char *root, char *name, int name_room, uint32_t *serial, uint32_t *longest,
+                            uint32_t *flags, char *system, int system_room) {
+    if (name && name_room) bl_give("Macintosh HD", name, name_room, false);
+    if (serial) *serial = 0x1234abcd;
+    if (longest) *longest = 255;
+    if (flags) *flags = 6;
+    if (system && system_room) bl_give("NTFS", system, system_room, false);
+    return 1;
+}
 
 int w_GetWindowsDirectoryA(char *to, int room) { return bl_give("C:\\Windows", to, room, false); }
 int w_ExpandEnvironmentStringsA(const char *from, char *to, int room) {

@@ -604,6 +604,7 @@ int x_ChangeDisplaySettingsExW(const void *device, const uint8_t *mode, uint64_t
 //= i32 RegDeleteValueW(i64, ptr) = w_RegDeleteValueW
 //= i32 RegDeleteKeyW(i64, ptr) = w_RegDeleteKeyW
 //= i32 RegEnumKeyExW(i64, i32, ptr, ptr, ptr, ptr, ptr, ptr) = w_RegEnumKeyExW
+//= i32 RegEnumKeyExA(i64, i32, ptr, ptr, ptr, ptr, ptr, ptr) = w_RegEnumKeyExA
 //= i32 RegEnumValueW(i64, i32, ptr, ptr, ptr, ptr, ptr, ptr) = w_RegEnumValueW
 //= i32 RegQueryInfoKeyW(i64, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr) = w_RegQueryInfoKeyW
 //= i32 SHDeleteKeyW(i64, ptr) = w_SHDeleteKeyW

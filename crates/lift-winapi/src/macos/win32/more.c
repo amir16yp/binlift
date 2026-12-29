@@ -62,6 +62,8 @@
 //= i32 GetComputerNameExW(i32, ptr, ptr) = w_GetComputerNameExW
 //= i32 GetDriveTypeW(ptr) = w_GetDriveTypeW
 //= i32 GetLogicalDriveStringsW(i32, ptr) = w_GetLogicalDriveStringsW
+//= i32 GetLogicalDriveStringsA(i32, ptr) = w_GetLogicalDriveStringsA
+//= i32 GetVolumeInformationA(ptr, ptr, i32, ptr, ptr, ptr, ptr, i32) = w_GetVolumeInformationA
 //= i32 GetDiskFreeSpaceExW(ptr, ptr, ptr, ptr) = w_GetDiskFreeSpaceExW
 //= i32 GetVolumeInformationW(ptr, ptr, i32, ptr, ptr, ptr, ptr, i32) = w_GetVolumeInformationW
 //= i32 QueryDosDeviceW(ptr, ptr, i32) = w_QueryDosDeviceW

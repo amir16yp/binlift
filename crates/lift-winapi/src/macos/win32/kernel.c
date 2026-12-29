@@ -145,25 +145,52 @@ int64_t x_CreateFileA(const char *name, uint32_t access, uint32_t share, void *s
 int64_t x_CreateFileW(const char *name, uint32_t access, uint32_t share, void *security, uint32_t creation, uint32_t flags, int64_t like) {
     return open_file(name, access, creation);
 }
+// An OVERLAPPED says where to read or write. It is done before the call returns,
+// which Windows may do too.
+struct overlapped { uint32_t status, count, offset, offset_high, event; };
+extern int x_SetEvent(int64_t);
+static void completed(struct overlapped *o, uint32_t status, uint32_t count) {
+    o->status = status, o->count = count;
+    if (o->event) x_SetEvent((int32_t)(o->event & ~1u));
+}
+static off_t place(const struct overlapped *o) { return (off_t)((uint64_t)o->offset_high << 32 | o->offset); }
 //= i32 ReadFile(i64, ptr, i32, ptr, ptr)
-int x_ReadFile(int64_t h, void *to, uint32_t n, uint32_t *done, void *overlapped) {
-    ssize_t got = read(descriptor(h), to, n);
+int x_ReadFile(int64_t h, void *to, uint32_t n, uint32_t *done, struct overlapped *o) {
+    ssize_t got = o ? pread(descriptor(h), to, n, place(o)) : read(descriptor(h), to, n);
     if (done) *done = got < 0 ? 0 : got;
-    if (got < 0) bl_fail();
-    return got >= 0;
+    if (got < 0) {
+        bl_fail();
+        return 0;
+    }
+    if (o && !got && n) {
+        completed(o, 0xc0000011, 0);
+        bl_error(38);   // ERROR_HANDLE_EOF
+        return 0;
+    }
+    if (o) completed(o, 0, got);
+    return 1;
 }
 //= i32 WriteFile(i64, ptr, i32, ptr, ptr)
-int x_WriteFile(int64_t h, const void *from, uint32_t n, uint32_t *done, void *overlapped) {
+int x_WriteFile(int64_t h, const void *from, uint32_t n, uint32_t *done, struct overlapped *o) {
     int f = descriptor(h);
     ssize_t total = 0;
     while (total < n) {
-        ssize_t did = write(f, (const char *)from + total, n - total);
+        const char *next = (const char *)from + total;
+        ssize_t did = o ? pwrite(f, next, n - total, place(o) + total) : write(f, next, n - total);
         if (did <= 0) break;
         total += did;
     }
     if (done) *done = total;
     if (total < n) bl_fail();
+    else if (o) completed(o, 0, total);
     return total == n;
+}
+//= i32 GetOverlappedResult(i64, ptr, ptr, i32)
+int x_GetOverlappedResult(int64_t h, const struct overlapped *o, uint32_t *count, int wait) {
+    *count = o->count;
+    if (!o->status) return 1;
+    bl_error(38);
+    return 0;
 }
 //= i32 SetFilePointer(i64, i32, ptr, i32)
 int x_SetFilePointer(int64_t h, int32_t low, int32_t *high, int method) {
@@ -407,7 +434,9 @@ int x_IsProcessorFeaturePresent(int feature) { return feature == 3 || feature ==
 static char *module_name(void) { return bl_argv[0]; }
 int64_t x_GetModuleHandleA(const char *name);
 // The system's own libraries that there is something for.
-static const char *const libraries[] = {"kernel32", "user32", "gdi32", "advapi32", "shell32", "d3d8", "dinput8", "dsound", "ddraw", "opengl32", "glu32"};
+static const char *const libraries[] = {"kernel32", "user32", "gdi32", "advapi32", "shell32", "d3d8", "dinput8", "dsound", "ddraw", "opengl32", "glu32",
+    "d3d9",
+    "dpnhpast"};   // DirectPlay's, which installers of DirectX are checked for by
 #define LIBRARY 0x70000000
 static int64_t library(const char *name) {
     const char *file = strrchr(name, '\\');

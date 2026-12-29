@@ -1131,15 +1131,36 @@ slash:
   %c = load i8, ptr %p
   %n.next = add i64 %n, 1
   %end = icmp eq i8 %c, 0
-  br i1 %end, label %prefix, label %put
+  br i1 %end, label %trim, label %put
 put:
   %back = icmp eq i8 %c, 92
   %c.new = select i1 %back, i8 47, i8 %c
   store i8 %c.new, ptr %p
   br label %slash
+trim:
+  ; As Windows does, take no notice of spaces and dots at the end of a name.
+  ; The names `.` and `..` stay.
+  %m = phi i64 [ %n, %slash ], [ %m.less, %cut ]
+  %tiny = icmp ule i64 %m, 1
+  br i1 %tiny, label %prefix, label %last
+last:
+  %m.less = sub i64 %m, 1
+  %last.p = getelementptr i8, ptr %to, i64 %m.less
+  %last.c = load i8, ptr %last.p
+  switch i8 %last.c, label %prefix [ i8 32, label %cut
+                                     i8 46, label %dot ]
+dot:
+  %m.two = sub i64 %m, 2
+  %prev.p = getelementptr i8, ptr %to, i64 %m.two
+  %prev.c = load i8, ptr %prev.p
+  switch i8 %prev.c, label %cut [ i8 46, label %prefix
+                                  i8 47, label %prefix ]
+cut:
+  store i8 0, ptr %last.p
+  br label %trim
 prefix:
   ; `\\?\` and `\\.\` in front.
-  %long = icmp uge i64 %n, 4
+  %long = icmp uge i64 %m, 4
   br i1 %long, label %look, label %drive
 look:
   %head = load i32, ptr %to, align 1

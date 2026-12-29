@@ -17,6 +17,7 @@
 //= i32 RegOpenKeyW(i64, ptr, ptr)
 //= i32 RegCreateKeyW(i64, ptr, ptr)
 //= i32 RegOpenKeyExA(i64, ptr, i32, i32, ptr)
+//= i32 RegEnumKeyExA(i64, i32, ptr, ptr, ptr, ptr, ptr, ptr)
 //= i32 RegCreateKeyExA(i64, ptr, i32, ptr, i32, i32, ptr, ptr, ptr)
 //= i32 RegQueryValueExA(i64, ptr, ptr, ptr, ptr, ptr)
 //= i32 RegSetValueExA(i64, ptr, i32, i32, ptr, i32)
@@ -258,6 +259,19 @@ int w_RegEnumKeyExW(uint64_t key, uint32_t n, utf16 *name, uint32_t *room, void 
         }
         return NO_MORE;
     }
+}
+int w_RegEnumKeyExA(uint64_t key, uint32_t n, char *name, uint32_t *room, void *reserved, char *class, uint32_t *class_room, uint64_t *time) {
+    utf16 wide[256];
+    uint32_t length = 256;
+    int r = w_RegEnumKeyExW(key, n, wide, &length, 0, 0, 0, time);
+    if (r) return r;
+    char *s = bl_narrow(wide);
+    size_t bytes = strlen(s);
+    if (bytes >= *room) r = MORE;
+    else memcpy(name, s, bytes + 1), *room = (uint32_t)bytes;
+    free(s);
+    if (!r && class && class_room) *class = 0, *class_room = 0;
+    return r;
 }
 int w_RegEnumValueW(uint64_t key, uint32_t n, utf16 *name, uint32_t *room, void *reserved, uint32_t *type, void *to, uint32_t *size) {
     @autoreleasepool {

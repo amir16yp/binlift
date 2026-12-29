@@ -4,6 +4,7 @@
 ;= i64 CreateFileA(path, i32, i32, ptr, i32, i32) = files.open
 ;= i64 CreateFileW(wpath, i32, i32, ptr, i32, i32) = files.open
 ;= i32 ReadFile(i64, ptr, i32, ptr, ptr) = files.read blocks
+;= i32 GetOverlappedResult(i64, ptr, ptr, i32) = files.overlapped_result
 ;= i32 WriteFile(i64, ptr, i32, ptr, ptr) = files.write blocks
 ;= ok FlushFileBuffers(i64) = files.flush
 ;= i32 SetFilePointer(i64, i32, ptr, i32) = files.seek_old
@@ -171,6 +172,40 @@ define internal i64 @place(ptr %overlapped) {
   ret i64 %v
 }
 
+; Note in the OVERLAPPED how it went, and set its event.
+define internal void @completed(ptr %overlapped, i64 %status, i64 %n) {
+  store i64 %status, ptr %overlapped
+  %count.p = getelementptr i8, ptr %overlapped, i64 8
+  store i64 %n, ptr %count.p
+  %event.p = getelementptr i8, ptr %overlapped, i64 24
+  %event = load i64, ptr %event.p
+  %even = and i64 %event, -2
+  %none = icmp eq i64 %even, 0
+  br i1 %none, label %done, label %set
+set:
+  %h = inttoptr i64 %even to ptr
+  %r = call i32 @threads.set(ptr %h)
+  br label %done
+done:
+  ret void
+}
+
+define i32 @files.overlapped_result(i64 %file, ptr %overlapped, ptr %count, i32 %wait) {
+  %status = load i64, ptr %overlapped
+  %count.p = getelementptr i8, ptr %overlapped, i64 8
+  %n = load i64, ptr %count.p
+  %n.n = trunc i64 %n to i32
+  store i32 %n.n, ptr %count
+  %good = icmp eq i64 %status, 0
+  br i1 %good, label %yes, label %no
+yes:
+  ret i32 1
+no:
+  call void @bl.error(i32 38)
+  ret i32 0
+}
+declare i32 @threads.set(ptr)
+
 define internal i32 @transferred(i64 %n, ptr %count) {
   %bad = icmp slt i64 %n, 0
   %n.n = trunc i64 %n to i32
@@ -202,6 +237,7 @@ there:
 eof:
   ; ERROR_HANDLE_EOF.
   %t = call i32 @transferred(i64 0, ptr %count)
+  call void @completed(ptr %overlapped, i64 3221225489, i64 0)
   call void @bl.error(i32 38)
   ret i32 0
 here:
@@ -210,6 +246,13 @@ here:
 done:
   %n = phi i64 [ %n1, %there ], [ %n2, %here ]
   %r = call i32 @transferred(i64 %n, ptr %count)
+  %worked = icmp sge i64 %n, 0
+  %tell = and i1 %placed, %worked
+  br i1 %tell, label %note, label %out
+note:
+  call void @completed(ptr %overlapped, i64 0, i64 %n)
+  br label %out
+out:
   ret i32 %r
 }
 
@@ -228,6 +271,13 @@ here:
 done:
   %n = phi i64 [ %n1, %there ], [ %n2, %here ]
   %r = call i32 @transferred(i64 %n, ptr %count)
+  %worked = icmp sge i64 %n, 0
+  %tell = and i1 %placed, %worked
+  br i1 %tell, label %note, label %out
+note:
+  call void @completed(ptr %overlapped, i64 0, i64 %n)
+  br label %out
+out:
   ret i32 %r
 }
 

@@ -173,7 +173,13 @@ void *guest_realloc(void *p, size_t size) {
     if (!p) return guest_malloc(size);
     if (!inside(p)) return realloc(p, size);
     struct header *h = (struct header *)p - 1;
-    if (h->class < 11 && (32u << h->class) >= size + 16) {
+    // In place while it fits, large blocks in their pages: programs shrink a
+    // block and go on using what points into it, as Windows lets them.
+    size_t room = 0, length;
+    guest base;
+    if (h->class < 11) room = 32u << h->class;
+    else if (guest_region(bl_guest(h), &base, &length)) room = length;
+    if (size < room && size + 16 <= room) {
         h->size = size;
         return p;
     }
@@ -362,6 +368,10 @@ void blrt_call_indirect(void *cpu, uint64_t until) {
                 if (at >= code_ranges[i][0] && at < code_ranges[i][1]) what = "the lifter missed the code at %#x";
             fputs("binlift: ", stderr);
             fprintf(stderr, what, at);
+            // A call leaves the way back on the stack.
+            uint32_t esp = ESP(cpu);
+            if (esp) fprintf(stderr, " (the stack has %#x, %#x, %#x, %#x)", ((uint32_t *)H(esp))[0], ((uint32_t *)H(esp))[1],
+                             ((uint32_t *)H(esp))[2], ((uint32_t *)H(esp))[3]);
             fputc('\n', stderr);
             die();
         }
