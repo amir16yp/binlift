@@ -265,6 +265,11 @@ pub fn take_arguments32(api: &Api, externs: &mut BTreeMap<String, String>) -> St
         declare("void", "bl.leave", "");
         declare("void", "bl.enter", "");
     }
+    // It has set the registers itself.
+    if ret == "jump" {
+        o += "  ret void\n}\n";
+        return o;
+    }
     if ret == "ok" {
         o += "  %ok = call i32 @bl.result(i32 %r)\n";
         declare("i32", "bl.result", "i32");

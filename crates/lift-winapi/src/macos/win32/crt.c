@@ -883,12 +883,6 @@ int crt_signal(int which, uint32_t f) { return 0; }
 // Exceptions are not handled: what would be caught ends the program.
 //= i32 _XcptFilter(i32, ptr)
 int x__XcptFilter(uint32_t code, void *pointers) { return 0; }
-//= i32 _except_handler3(ptr, ptr, ptr, ptr)
-int x__except_handler3(void *record, void *frame, void *context, void *dispatcher) {
-    fprintf(stderr, "binlift: the program had an exception, which is not supported\n");
-    crt_exit_now(70);
-    return 1;
-}
 
 // ---- What 64-bit programs have ------------------------------------------------
 
@@ -1567,12 +1561,6 @@ int x__initterm_e(const uint32_t *from, const uint32_t *end) {
 // ---- Exceptions: what would be caught ends the program ----
 
 //= i32 _setjmp|_setjmp3|_setjmpex(ptr, i32) => 0
-//= i32 __CxxFrameHandler3(ptr, ptr, ptr, ptr) => 1
-//= void _CxxThrowException(ptr, ptr)
-void x__CxxThrowException(void *object, void *what) {
-    fprintf(stderr, "binlift: the program threw an exception, which is not supported\n");
-    crt_exit_now(70);
-}
 //= void __std_exception_copy(ptr, ptr)
 void x___std_exception_copy(const uint32_t *from, uint32_t *to) {
     to[0] = from[0] && (uint8_t)from[1] ? bl_guest(guest_strdup(H(from[0]))) : from[0];

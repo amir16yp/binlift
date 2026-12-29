@@ -82,6 +82,11 @@ async function start() {
   // Sound may start now that there was a click.
   const sound = new AudioContext();
   await sound.audioWorklet.addModule("audio.js");
+  // All of it passes these, a side each, for the mixer's volume.
+  const sides = [sound.createGain(), sound.createGain()];
+  const split = sound.createChannelSplitter(2), merge = sound.createChannelMerger(2);
+  sides.forEach((gain, i) => { split.connect(gain, i); gain.connect(merge, 0, i); });
+  merge.connect(sound.destination);
   const memory = new WebAssembly.Memory({ initial: PAGES, maximum: MOST, shared: true });
   const control = new Int32Array(new SharedArrayBuffer(4 * (RING + 4 * EVENTS)));
   const began = Date.now();
@@ -117,13 +122,18 @@ async function start() {
       } else if (m.type === "audio") {
         const node = new AudioWorkletNode(sound, "voices", { numberOfInputs: 0, outputChannelCount: [2] });
         node.port.postMessage({ memory: memory.buffer, at: m.at, count: m.count });
-        node.connect(sound.destination);
+        node.connect(split);
         window.binlift.mixer = node;
         // How many of the voices have a sound buffer.
         window.binlift.voices = () => {
           const v = new Uint32Array(memory.buffer, m.at, m.count * 11);
           return Array.from({ length: m.count }, (_, i) => v[i * 11 + 1]).filter(Boolean).length;
         };
+      } else if (m.type === "volume") {
+        sides[0].gain.value = m.left;
+        sides[1].gain.value = m.right;
+      } else if (m.type === "gamma") {
+        gamma(m.ramp);
       } else if (m.type === "mouse") {
         hold(m.held);
       } else if (m.type === "file") {
@@ -151,6 +161,47 @@ async function start() {
     Atomics.add(control, CHANGED, 1);
     Atomics.notify(control, CHANGED);
   }
+  // The screen's gamma ramp, as a filter over the picture.
+  let filter = null;
+  function gamma(ramp) {
+    // The straight ramp changes nothing, and costs nothing without the filter.
+    if (ramp.every((v, i) => Math.abs(v - (i % 256) * 257) < 257)) {
+      canvas.style.filter = "";
+      return;
+    }
+    const NS = "http://www.w3.org/2000/svg";
+    if (!filter) {
+      const svg = document.createElementNS(NS, "svg");
+      svg.setAttribute("width", "0");
+      svg.setAttribute("height", "0");
+      svg.style.position = "absolute";
+      filter = svg.appendChild(document.createElementNS(NS, "filter"));
+      filter.id = "gamma";
+      filter.setAttribute("color-interpolation-filters", "sRGB");
+      const each = filter.appendChild(document.createElementNS(NS, "feComponentTransfer"));
+      for (const c of ["R", "G", "B"]) each.appendChild(document.createElementNS(NS, "feFunc" + c)).setAttribute("type", "table");
+      document.body.appendChild(svg);
+    }
+    [...filter.firstChild.children].forEach((part, c) => part.setAttribute("tableValues",
+      Array.from(ramp.subarray(256 * c, 256 * c + 256), (v) => (v / 65535).toFixed(4)).join(" ")));
+    canvas.style.filter = "url(#gamma)";
+  }
+  // The first gamepad, as buttons and two sticks, when it changes.
+  let seen = "0,0,0";
+  setInterval(() => {
+    const pad = [...(navigator.getGamepads?.() || [])].find((p) => p && p.connected);
+    let buttons = 0, sticks = [0, 0];
+    if (pad) {
+      pad.buttons.slice(0, 16).forEach((b, i) => { if (b.pressed) buttons |= 1 << i; });
+      buttons = (buttons | 1 << 31) >>> 0;
+      const axis = (i) => Math.round(((pad.axes[i] || 0) + 1) * 32767.5);
+      sticks = [0, 2].map((i) => (axis(i) | axis(i + 1) << 16) >>> 0);
+    }
+    const now = `${buttons},${sticks}`;
+    if (now === seen) return;
+    seen = now;
+    send(9, buttons | 0, sticks[0] | 0, sticks[1] | 0);
+  }, 16);
   // The scan codes that keyboards send, with 256 for those of the second set.
   const SCANS = {
     Escape: 1, Minus: 12, Equal: 13, Backspace: 14, Tab: 15, BracketLeft: 26, BracketRight: 27, Enter: 28, ControlLeft: 29,

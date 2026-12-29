@@ -183,6 +183,22 @@ fn rest_of_opengl() {
     assert_eq!(shop.report(), expected, "{log}");
 }
 
+/// Buffers, programs for vertices and fragments, combiners and ATI's shaders:
+/// what can be asked of them is as Windows says it, and all become shaders.
+#[test]
+fn extensions_of_opengl() {
+    if let Some(why) = missing() {
+        return eprintln!("skipped: {why}");
+    }
+    let shop = Shop::new("more");
+    shop.link("more.exe", &shop.compile("opengl/more.cpp"), &["kernel32", "user32", "gdi32"], &[]);
+    let log = shop.play("more.exe", &[]);
+    let expected = fs::read_to_string(guest("opengl/more.txt")).unwrap().replace("\r\n", "\n");
+    assert_eq!(shop.report(), expected, "{log}");
+    let shaders = log.lines().find_map(|l| l.strip_prefix("shaders: ")).and_then(|n| n.parse::<u32>().ok());
+    assert!(shaders.is_some_and(|n| n > 50), "{log}");
+}
+
 /// Timers, messages to threads, files of chunks, converters of sound and streams
 /// of notes.
 #[test]

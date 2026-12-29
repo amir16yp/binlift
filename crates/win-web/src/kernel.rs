@@ -195,17 +195,6 @@ pub extern "C" fn x_SetUnhandledExceptionFilter(f: u32) -> i32 {
 pub extern "C" fn x_UnhandledExceptionFilter(_info: u32) -> i32 {
     1
 }
-// Exceptions are not thrown through lifted code.
-//= void RaiseException(i32, i32, i32, ptr)
-#[no_mangle]
-pub extern "C" fn x_RaiseException(code: u32, _flags: u32, _n: u32, _arguments: u32) {
-    die(&format!("binlift: the program raised the exception {code:#x}, which is not supported"));
-}
-//= void RtlUnwind(ptr, ptr, ptr, ptr)
-#[no_mangle]
-pub extern "C" fn x_RtlUnwind(_frame: u32, _to: u32, _record: u32, _value: u32) {
-    die("binlift: the program unwound its stack for an exception, which is not supported");
-}
 //= i32 IsProcessorFeaturePresent(i32)
 #[no_mangle]
 pub extern "C" fn x_IsProcessorFeaturePresent(feature: u32) -> i32 {
@@ -1077,9 +1066,72 @@ pub extern "C" fn x_SizeofResource(_module: u32, entry: u32) -> i32 {
 //= i32 SetThreadExecutionState(i32) => -2147483648
 //= i32 SetEnvironmentVariableW(ptr, ptr) => 1
 // There are no other processes, and no lists of them.
-//= i64 OpenProcess(i32, i32, i32) => 0
-//= i64 CreateToolhelp32Snapshot(i32, i32) => -1
-//= i32 Module32First|Module32Next|Process32First|Process32Next(i64, ptr) => 0
+/// There is no process but this one.
+//= i64 OpenProcess(i32, i32, i32)
+#[no_mangle]
+pub extern "C" fn x_OpenProcess(_access: u32, _inherit: u32, process: u32) -> i64 {
+    if process as i32 == x_GetCurrentProcessId() {
+        return x_GetCurrentProcess();
+    }
+    set_error(87);
+    0
+}
+
+/// What is left of a snapshot: the modules, and whether the process was told.
+struct Snapshot {
+    modules: std::collections::VecDeque<(String, u32, u32)>,
+    process: bool,
+}
+const SNAPSHOT: u32 = 0x7ffe_0000;
+fn snapshots() -> &'static mut std::collections::BTreeMap<u32, Snapshot> {
+    global!(SNAPSHOTS: std::collections::BTreeMap<u32, Snapshot> = Default::default())
+}
+//= i64 CreateToolhelp32Snapshot(i32, i32)
+#[no_mangle]
+pub extern "C" fn x_CreateToolhelp32Snapshot(_what: u32, _process: u32) -> i64 {
+    let id = SNAPSHOT + 4 * (1 + snapshots().keys().last().map_or(0, |k| (k - SNAPSHOT) / 4));
+    snapshots().insert(id, Snapshot { modules: rt::module_list().into(), process: true });
+    id as i64
+}
+fn next_module(snapshot: i64, to: u32) -> i32 {
+    let next = snapshots().get_mut(&(snapshot as u32)).and_then(|s| s.modules.pop_front());
+    let Some((name, base, size)) = next else {
+        // `ERROR_NO_MORE_FILES`.
+        set_error(18);
+        return 0;
+    };
+    // `MODULEENTRY32`.
+    bytes(to + 4, 544).fill(0);
+    for (at, v) in [(4, 1), (8, x_GetCurrentProcessId() as u32), (12, 1), (16, 1), (20, base), (24, size), (28, base)] {
+        write(to + at, v);
+    }
+    put_str(to + 32, 256, name.as_bytes());
+    put_str(to + 288, 260, format!("{FOLDER}\\{name}").as_bytes());
+    1
+}
+//= i32 Module32First(i64, ptr)
+//= i32 Module32Next(i64, ptr) = x_Module32First
+#[no_mangle]
+pub extern "C" fn x_Module32First(snapshot: i64, to: u32) -> i32 {
+    next_module(snapshot, to)
+}
+//= i32 Process32First(i64, ptr)
+//= i32 Process32Next(i64, ptr) = x_Process32First
+#[no_mangle]
+pub extern "C" fn x_Process32First(snapshot: i64, to: u32) -> i32 {
+    let Some(s) = snapshots().get_mut(&(snapshot as u32)).filter(|s| s.process) else {
+        set_error(18);
+        return 0;
+    };
+    s.process = false;
+    let name = s.modules.front().map_or_else(|| "game.exe".into(), |m| m.0.clone());
+    // `PROCESSENTRY32`.
+    bytes(to + 4, 292).fill(0);
+    write(to + 8, x_GetCurrentProcessId() as u32);
+    write(to + 20, 1u32);
+    put_str(to + 36, 260, name.as_bytes());
+    1
+}
 //= i32 CreateProcessA(ptr, ptr, ptr, ptr, i32, i32, ptr, ptr, ptr, ptr)
 #[no_mangle]
 pub extern "C" fn x_CreateProcessA(

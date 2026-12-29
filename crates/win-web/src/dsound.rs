@@ -196,6 +196,49 @@ pub fn ring(rate: u32, channels: u32, length: u32) -> Option<usize> {
     v.playing = 1;
     Some(i)
 }
+/// Have a ring hold samples of so many bits.
+pub fn ring_bits(i: usize, bits: u32) {
+    let v = voice(i);
+    v.bits = bits;
+    if bits == 8 {
+        bytes(v.data, v.length).fill(128);
+    }
+}
+pub fn ring_set(i: usize, playing: bool, left: f32, right: f32) {
+    let v = voice(i);
+    (v.playing, v.left, v.right) = (playing as u32, left, right);
+}
+pub fn ring_close(i: usize) {
+    let (data, seek) = (voice(i).data, voice(i).seek);
+    *voice(i) = Voice { seek: seek.wrapping_add(1), ..SILENT };
+    free(data);
+}
+
+/// One device, which is the primary one: its name and that of no driver.
+fn enumerate(callback: u32, context: u32, wide: bool) -> i32 {
+    let text = |s: &str| {
+        let at = alloc(64);
+        let out: Vec<u8> =
+            if wide { s.encode_utf16().flat_map(u16::to_le_bytes).collect() } else { s.as_bytes().to_vec() };
+        bytes(at, out.len() as u32).copy_from_slice(&out);
+        at
+    };
+    let (name, driver) = (text("Primary Sound Driver"), text(""));
+    call(callback, &[0, name, driver, context]);
+    free(name);
+    free(driver);
+    0
+}
+//= i32 DirectSoundEnumerateA(i32, i32)
+#[no_mangle]
+pub extern "C" fn x_DirectSoundEnumerateA(callback: u32, context: u32) -> i32 {
+    enumerate(callback, context, false)
+}
+//= i32 DirectSoundEnumerateW(i32, i32)
+#[no_mangle]
+pub extern "C" fn x_DirectSoundEnumerateW(callback: u32, context: u32) -> i32 {
+    enumerate(callback, context, true)
+}
 /// Where its data is, and how far it is heard.
 pub fn ring_at(i: usize) -> (u32, u32) {
     (voice(i).data, unsafe { std::ptr::read_volatile(&voice(i).position) })

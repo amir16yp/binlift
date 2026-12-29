@@ -25,7 +25,7 @@ pub fn array_on(what: u32) -> Option<bool> {
         0x8077 => g.indices.on,
         0x8078 => g.uv[g.client].on,
         0x8079 => g.edge.on,
-        _ => return None,
+        _ => return buffers::client_on(what),
     })
 }
 /// Whether a name stands for parts of 1, which are asked as whole numbers in
@@ -77,6 +77,7 @@ pub fn values(what: u32) -> Option<Vec<f64>> {
         0xb64 => real(&[s.fog.3]),
         0xb65 => whole(&[s.fog.0]),
         0xb66 => color(s.fog.4),
+        0x855a => whole(&[s.fog_by]),
         0xb80 => real(&s.accumulated),
         0xb91 => whole(&[s.clear.2]),
         0xb92 => whole(&[s.stencil[0]]),
@@ -324,7 +325,10 @@ pub extern "C" fn x_glGetPointerv(what: u32, to: u32) {
         0x8093 => g.edge.at,
         0xdf0 => feedback,
         0xdf3 => select,
-        _ => return wrong(INVALID_ENUM),
+        _ => match buffers::pointer(what) {
+            Some(at) => at,
+            None => return wrong(INVALID_ENUM),
+        },
     };
     write(to, at);
 }

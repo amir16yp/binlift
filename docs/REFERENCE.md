@@ -140,21 +140,36 @@ and vertex buffers are not freed.
 OpenGL is version 1.3 with four texture units, S3TC, cube maps and the texture
 environments of `ARB_texture_env_combine` and `ARB_texture_env_dot3`, with all
 that 1.3 has: display lists, evaluators, selection and feedback, stipples, 3D
-textures, accumulation and reading depths and stencils. There are no vertex or
-fragment programs and no vertex buffers. Smooth points and lines are drawn with
-hard edges, polygon offset moves filled polygons only, and the front and back
-buffers are one picture. `wglUseFontBitmaps`, `wglUseFontOutlines` and
-`wglSwapMultipleBuffers` are not there.
+textures, accumulation and reading depths and stencils. Smooth points and lines
+are drawn with hard edges, polygon offset moves filled polygons only, and the
+front and back buffers are one picture. `wglUseFontBitmaps`,
+`wglUseFontOutlines` and `wglSwapMultipleBuffers` are not there.
+
+Its extensions are those that games of 2003 look for: vertex buffers
+(`ARB_vertex_buffer_object`), vertex and fragment programs
+(`ARB_vertex_program`, `ARB_fragment_program`), NVIDIA's register combiners,
+vertex array range, fences and fog by distance, and ATI's fragment shaders,
+vertex array objects, element arrays and PN triangles. Programs become WGSL.
+`GL_EXTENSIONS` names both makers' at once, which no card did, so a program takes
+whichever it looks for first. `NV_texture_shader`, `NV_vertex_program`,
+`ATI_envmap_bumpmap` and GLSL are not there. ATI's were written from their
+specifications and compared with the same pictures made by fragment programs, not
+with an ATI card.
 
 MIDI, also in streams, is played by a small synthesizer, so its instruments only
 resemble those of Windows. The converters of `msacm32` are those for PCM, A-law,
 mu-law and both kinds of ADPCM.
 
-Not there otherwise: `waveOut` and recording, DirectDraw but for asking about
-memory, GDI drawing, dialog boxes, game controllers and the network. Exceptions
-that a program raises end it. DirectShow says at once that a video is over.
+`waveOut` plays 8 and 16 bit PCM, and winmm's mixer sets how loud the page is.
+The first gamepad is winmm's joystick. The gamma ramp of the screen is applied
+to the picture.
 
-`cargo test -p binlift --test windows_web` rebuilds five test programs and runs
+Not there otherwise: recording and CDs, DirectDraw but for asking about memory,
+GDI drawing, dialog boxes, the clipboard, game controllers through DirectInput
+and the network. Exceptions that a program raises end it. DirectShow says at
+once that a video is over.
+
+`cargo test -p binlift --test windows_web` rebuilds six test programs and runs
 them in Node; on Windows it also compares two with what Windows itself does. It
 is skipped where clang, LLVM's tools, Node or a built `win-web` are missing.
 

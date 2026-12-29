@@ -21,7 +21,6 @@
 //= ptr GetEnvironmentStrings|GetEnvironmentStringsA()
 //= i32 FreeEnvironmentStringsA(ptr)
 //= void GlobalMemoryStatus(ptr)
-//= void RtlUnwind(ptr, ptr, ptr, ptr)
 //= i32 GetExitCodeProcess(i64, ptr)
 //= i32 SuspendThread(ptr)
 //= i32 TerminateThread(ptr, i32)
@@ -190,10 +189,6 @@ void w_GlobalMemoryStatus(struct memory_status *to) {
     size_t n = sizeof total;
     sysctlbyname("hw.memsize", &total, &n, NULL, 0);
     *to = (struct memory_status){sizeof *to, 25, total, total / 2, total * 2, total, 1ull << 47, 1ull << 46};
-}
-void w_RtlUnwind(void *frame, void *to, void *record, void *value) {
-    fprintf(stderr, "binlift: the program unwinds after an exception, which is not supported\n");
-    _exit(70);
 }
 
 // Only this process is known to have not ended.

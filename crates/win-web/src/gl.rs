@@ -14,12 +14,18 @@ use pixels::Store;
 use std::collections::BTreeMap;
 
 mod ask;
+mod assemble;
+mod buffers;
 mod choose;
+mod combine;
 mod evaluate;
 mod forms;
 mod lists;
+mod patches;
 mod pixels;
+mod program;
 mod raster;
+mod shade;
 
 type Matrix = [f32; 16];
 
@@ -42,6 +48,9 @@ mod op {
     pub const SCISSOR: u32 = 38;
     pub const CLIP: u32 = 39;
     pub const USE: u32 = 40;
+    pub const DECLARATION: u32 = 41;
+    pub const SHADER: u32 = 42;
+    pub const CONSTANTS: u32 = 43;
     pub const DRAW: u32 = 45;
     pub const STRETCH: u32 = 46;
     pub const MIPMAPS: u32 = 48;
@@ -56,7 +65,9 @@ const BEFORE: u32 = 3;
 const PATTERN: u32 = 4;
 const FIRST_TEXTURE: u32 = 16;
 const LEVELS: [f32; 4] = [-1000.0, 1000.0, 0.0, 1000.0];
-const UNITS: usize = 4;
+const UNITS: usize = 8;
+/// Matrices that only programs use.
+const OTHERS: usize = 8;
 const LIGHTS: usize = 8;
 const LARGEST: u32 = 4096;
 /// A state of its own: pixels are where they are, not half a pixel off, and
@@ -66,6 +77,13 @@ const EXACT: u32 = 300;
 /// whether polygons have holes by the pattern.
 const LOGIC: u32 = 301;
 const STIPPLE: u32 = 302;
+/// What fog goes by: 0 is the depth, 1 the distance, 2 what a program says.
+const FOG_BY: u32 = 303;
+/// Whether the other side of polygons has its own colors: 1 if that is what
+/// WebGPU calls the front, 2 if not.
+const TWO_SIDES: u32 = 304;
+/// Whether a program says how large points are.
+const SIZES: u32 = 305;
 
 const INVALID_ENUM: u32 = 0x500;
 const INVALID_VALUE: u32 = 0x501;
@@ -111,6 +129,10 @@ struct Array {
     kind: u32,
     stride: u32,
     at: u32,
+    /// The buffer that it is in, where `at` is counted from, and whether whole
+    /// numbers are parts of 1, for those of programs.
+    buffer: u32,
+    part: bool,
 }
 
 /// One of the functions that generate a texture coordinate.
@@ -157,7 +179,9 @@ struct Light {
 
 #[derive(Clone, Copy)]
 struct Vertex {
+    /// Divided by the fourth, unless that is 0.
     position: [f32; 3],
+    w: f32,
     normal: [f32; 3],
     /// As Direct3D has colors: blue in the lowest byte.
     color: u32,
@@ -166,6 +190,8 @@ struct Vertex {
     edge: bool,
     /// What is added after the textures.
     second: u32,
+    /// Which row of `program::rows` it is, for a program.
+    row: u32,
 }
 
 /// What `glPushAttrib` keeps, but for the color.
@@ -197,6 +223,7 @@ struct Settings {
     viewport: [i32; 4],
     scissor: [i32; 4],
     fog: (u32, f32, f32, f32, u32),
+    fog_by: u32,
     ambient: u32,
     /// Of the front and of the back: diffuse, ambient, specular and emissive,
     /// then the power and the indices.
@@ -256,8 +283,8 @@ struct Context {
     saved: Vec<(u32, Settings, Vertex, u32)>,
     textures: BTreeMap<u32, Texture>,
     next: u32,
-    /// Of the model, of the projection and of each unit.
-    stacks: [Vec<Matrix>; 2 + UNITS],
+    /// Of the model, of the projection, of each unit, and those for programs.
+    stacks: [Vec<Matrix>; 2 + UNITS + OTHERS],
     mode: u32,
     position: Array,
     normal: Array,
@@ -339,6 +366,7 @@ fn settings() -> Settings {
         viewport: [0; 4],
         scissor: [0; 4],
         fog: (0x800, 1.0, 0.0, 1.0, 0),
+        fog_by: 0x855c,
         ambient: 0xff33_3333,
         materials: [material; 2],
         tracks: (0x408, 0x1602),
@@ -376,7 +404,7 @@ fn gl() -> &'static mut Context {
         index: 1.0,
         error: 0,
         client: 0,
-        now: Vertex { position: [0.0; 3], normal: [0.0, 0.0, 1.0], color: !0, uv: [[0.0, 0.0, 0.0, 1.0]; UNITS], edge: true, second: 0 },
+        now: Vertex { position: [0.0; 3], w: 1.0, normal: [0.0, 0.0, 1.0], color: !0, uv: [[0.0, 0.0, 0.0, 1.0]; UNITS], edge: true, second: 0, row: 0 },
         begun: None,
         vertices: Vec::new(),
         lit: false,
@@ -454,9 +482,27 @@ pub extern "C" fn x_SwapBuffers(_dc: u32) -> i32 {
     }
     1
 }
-// The page has no ramp, so that programs brighten their textures themselves.
-//= i32 SetDeviceGammaRamp(i32, ptr) => 0
-//= i32 GetDeviceGammaRamp(i32, ptr) => 0
+/// The screen's ramp, which the page applies to the picture.
+fn ramp() -> &'static mut [u16; 768] {
+    global!(RAMP: [u16; 768] = std::array::from_fn(|i| (i % 256) as u16 * 257))
+}
+//= i32 SetDeviceGammaRamp(i32, ptr)
+#[no_mangle]
+pub extern "C" fn x_SetDeviceGammaRamp(_dc: u32, from: u32) -> i32 {
+    for (i, v) in ramp().iter_mut().enumerate() {
+        *v = read(from + 2 * i as u32);
+    }
+    unsafe { crate::host::blw_gamma(ramp().as_ptr()) };
+    1
+}
+//= i32 GetDeviceGammaRamp(i32, ptr)
+#[no_mangle]
+pub extern "C" fn x_GetDeviceGammaRamp(_dc: u32, to: u32) -> i32 {
+    for (i, v) in ramp().iter().enumerate() {
+        write(to + 2 * i as u32, *v);
+    }
+    1
+}
 
 //= i32 wglCreateContext(i32) => 1
 //= i32 wglCreateLayerContext(i32, i32) => 1
@@ -487,6 +533,11 @@ pub extern "C" fn x_wglDeleteContext(_context: u32) -> i32 {
     choose::reset();
     raster::reset();
     pixels::reset();
+    buffers::reset();
+    program::reset();
+    combine::reset();
+    shade::reset();
+    patches::reset();
     1
 }
 //= i32 wglMakeCurrent(i32, i32)
@@ -553,10 +604,12 @@ fn surfaces(width: u32, height: u32) {
 
 // ---- What is asked ----------------------------------------------------------------------
 
-const EXTENSIONS: &str = "GL_ARB_multitexture GL_ARB_texture_compression GL_ARB_texture_cube_map GL_ARB_texture_env_add \
-    GL_ARB_texture_env_combine GL_ARB_texture_env_dot3 GL_EXT_abgr GL_EXT_bgra GL_EXT_compiled_vertex_array \
-    GL_EXT_draw_range_elements GL_EXT_texture_compression_s3tc GL_EXT_texture_edge_clamp GL_EXT_texture_env_add \
-    GL_EXT_texture3D GL_EXT_texture_env_combine GL_EXT_texture_filter_anisotropic GL_SGIS_generate_mipmap GL_SGIS_texture_edge_clamp \
+const EXTENSIONS: &str = "GL_ARB_fragment_program GL_ARB_multitexture GL_ARB_texture_compression GL_ARB_texture_cube_map GL_ARB_texture_env_add \
+    GL_ARB_texture_env_combine GL_ARB_texture_env_dot3 GL_ARB_vertex_buffer_object GL_ARB_vertex_program GL_ATI_element_array \
+    GL_ATI_fragment_shader GL_ATI_pn_triangles GL_ATI_vertex_array_object GL_EXT_abgr GL_EXT_bgra GL_EXT_compiled_vertex_array \
+    GL_EXT_draw_range_elements GL_EXT_rescale_normal GL_EXT_texture_compression_s3tc GL_EXT_texture_edge_clamp GL_EXT_texture_env_add \
+    GL_EXT_texture3D GL_EXT_texture_env_combine GL_EXT_texture_filter_anisotropic GL_NV_fence GL_NV_fog_distance \
+    GL_NV_register_combiners GL_NV_register_combiners2 GL_NV_vertex_array_range GL_NV_vertex_array_range2 GL_SGIS_generate_mipmap GL_SGIS_texture_edge_clamp \
     WGL_EXT_swap_control WGL_EXT_extensions_string ";
 
 fn string(which: u32, text: &str) -> i32 {
@@ -574,6 +627,7 @@ pub extern "C" fn x_glGetString(which: u32) -> i32 {
         0x1f01 => "WebGPU",
         0x1f02 => "1.3.0",
         0x1f03 => EXTENSIONS,
+        0x8874 => program::fault(),
         _ => return 0,
     };
     string(which, text)
@@ -590,7 +644,8 @@ pub extern "C" fn x_glGetError() -> i32 {
 }
 
 fn all(what: u32) -> Vec<f64> {
-    ask::values(what).unwrap_or_else(|| values(what))
+    let more = buffers::values(what).or_else(|| program::values(what)).or_else(|| combine::values(what)).or_else(|| patches::values(what));
+    more.or_else(|| ask::values(what)).unwrap_or_else(|| values(what))
 }
 /// The values of a name, which each of the functions gives in its own type.
 fn values(what: u32) -> Vec<f64> {
@@ -988,6 +1043,7 @@ fn fog(what: u32, v: [f32; 4]) {
         0x0b65 => f.0 = v[0] as u32,
         0x0b66 => f.4 = packed(v),
         0x0b61 => set().fog_index = v[0],
+        0x855a if matches!(v[0] as u32, 0x2502 | 0x855b | 0x855c) => set().fog_by = v[0] as u32,
         _ => wrong(INVALID_ENUM)
     }
 }
@@ -1079,7 +1135,7 @@ pub extern "C" fn x_glPopAttrib() {
         s.lights.iter_mut().zip(old.lights).for_each(|(l, o)| l.on = o.on);
     }
     if has(0x80) {
-        (s.fog, s.fog_index) = (old.fog, old.fog_index);
+        (s.fog, s.fog_index, s.fog_by) = (old.fog, old.fog_index, old.fog_by);
     }
     if has(0x100) {
         (s.depth, s.clear.1) = (old.depth, old.clear.1);
@@ -1301,7 +1357,15 @@ fn normals() -> Option<Matrix> {
     let m = top(0x1700);
     let dot = |a: usize, b: usize| (0..3).map(|i| m[4 * a + i] * m[4 * b + i]).sum::<f32>();
     let same = (0..3).all(|a| (a..3).all(|b| (dot(a, b) - (a == b) as u8 as f32).abs() < 1e-4));
-    (!same).then(|| inverse(m))
+    (!same).then(|| {
+        let back = inverse(m);
+        if !set().on.contains(&0x803a) {
+            return back;
+        }
+        // As long as they were, if all is scaled alike.
+        let by = [2, 6, 10].iter().map(|&i| back[i] * back[i]).sum::<f32>().sqrt().max(1e-20);
+        back.map(|v| v / by)
+    })
 }
 fn normal_in_eye(back: &Option<Matrix>, n: [f32; 3]) -> [f32; 3] {
     let n = [n[0], n[1], n[2], 0.0];
@@ -1323,6 +1387,7 @@ fn stack(mode: u32) -> &'static mut Vec<Matrix> {
     let i = match mode {
         0x1701 => 1,
         0x1702 => 2 + g.settings.unit,
+        0x88c0..=0x88df => 2 + UNITS + (mode as usize - 0x88c0).min(OTHERS - 1),
         _ => 0,
     };
     &mut g.stacks[i]
@@ -2148,7 +2213,7 @@ fn client(what: u32, on: bool) {
         0x8077 => g.indices.on = on,
         0x8079 => g.edge.on = on,
         0x8078 => g.uv[g.client].on = on,
-        _ => {}
+        _ => buffers::client(what, on),
     }
 }
 //= void glEnableClientState(i32)
@@ -2173,7 +2238,11 @@ fn width(kind: u32) -> u32 {
 }
 fn array(a: &mut Array, size: u32, kind: u32, stride: u32, at: u32) {
     let stride = if stride == 0 { size * width(kind) } else { stride };
-    *a = Array { on: a.on, size, kind, stride, at };
+    *a = Array { on: a.on, size, kind, stride, at, buffer: buffers::bound(), part: false };
+}
+/// An array with where it is in memory.
+fn there(a: &Array) -> Array {
+    Array { at: buffers::place(a.buffer, a.at), ..*a }
 }
 //= void glVertexPointer(i32, i32, i32, ptr)
 #[no_mangle]
@@ -2235,16 +2304,26 @@ fn fetch(first: u32, count: u32) -> Vec<Vertex> {
     let g = gl();
     let mut out = vec![g.now; count as usize];
     let each = first..first + count;
-    let a = g.position;
+    let a = there(&g.edge);
+    if a.on {
+        out.iter_mut().zip(each.clone()).for_each(|(v, i)| v.edge = read::<u8>(a.at.wrapping_add(i.wrapping_mul(a.stride))) != 0);
+    }
+    if program::vertex_on() {
+        // The program reads what it needs by itself.
+        let from = program::rows(first, count);
+        out.iter_mut().enumerate().for_each(|(i, v)| v.row = from + i as u32);
+        return out;
+    }
+    let a = there(program::positions());
     if a.size == 3 && a.kind == 0x1406 {
         out.iter_mut().zip(each.clone()).for_each(|(v, i)| v.position = read(a.at.wrapping_add(i.wrapping_mul(a.stride))));
     } else {
         for (v, i) in out.iter_mut().zip(each.clone()) {
             let [x, y, z, w] = numbers(&a, i, false);
-            v.position = if w == 0.0 { [x, y, z] } else { [x / w, y / w, z / w] };
+            (v.position, v.w) = (if w == 0.0 { [x, y, z] } else { [x / w, y / w, z / w] }, w);
         }
     }
-    let a = g.color;
+    let a = there(&g.color);
     if a.on && a.size == 4 && a.kind == 0x1401 {
         for (v, i) in out.iter_mut().zip(each.clone()) {
             let c: u32 = read(a.at.wrapping_add(i.wrapping_mul(a.stride)));
@@ -2253,25 +2332,21 @@ fn fetch(first: u32, count: u32) -> Vec<Vertex> {
     } else if a.on {
         out.iter_mut().zip(each.clone()).for_each(|(v, i)| v.color = packed(numbers(&a, i, true)));
     }
-    let a = g.normal;
+    let a = there(&g.normal);
     if a.on {
         for (v, i) in out.iter_mut().zip(each.clone()) {
             let [x, y, z, _] = numbers(&a, i, true);
             v.normal = [x, y, z];
         }
     }
-    let a = g.edge;
-    if a.on {
-        out.iter_mut().zip(each.clone()).for_each(|(v, i)| v.edge = read::<u8>(a.at.wrapping_add(i.wrapping_mul(a.stride))) != 0);
-    }
-    for (n, a) in g.uv.iter().enumerate().filter(|(_, a)| a.on) {
+    for (n, a) in g.uv.iter().map(there).enumerate().filter(|(_, a)| a.on) {
         if a.size == 2 && a.kind == 0x1406 {
             for (v, i) in out.iter_mut().zip(each.clone()) {
                 let [s, t]: [f32; 2] = read(a.at.wrapping_add(i.wrapping_mul(a.stride)));
                 v.uv[n] = [s, t, 0.0, 1.0];
             }
         } else {
-            out.iter_mut().zip(each.clone()).for_each(|(v, i)| v.uv[n] = numbers(a, i, false));
+            out.iter_mut().zip(each.clone()).for_each(|(v, i)| v.uv[n] = numbers(&a, i, false));
         }
     }
     out
@@ -2279,17 +2354,27 @@ fn fetch(first: u32, count: u32) -> Vec<Vertex> {
 
 /// Draw the primitives of a mode from vertices in this order: as points, lines
 /// or triangles, which are all that the page draws.
-fn shapes(mode: u32, mut vertices: Vec<Vertex>, order: &[u32]) {
-    let n = order.len();
-    let s = set();
+fn shapes(mut mode: u32, mut vertices: Vec<Vertex>, order: &[u32]) {
     if mode > 9 {
         return wrong(INVALID_ENUM);
     }
+    if program::broken() {
+        return wrong(INVALID_OPERATION);
+    }
+    let (rounded, mut order) = (std::cell::OnceCell::new(), order);
+    if let Some((more, list)) = patches::round(mode, &vertices, order) {
+        (mode, vertices, order) = (4, more, rounded.get_or_init(|| list));
+    }
+    let n = order.len();
+    let s = set();
+    let programmed = program::vertex_on();
     let on = |what: u32| s.on.contains(&what);
-    let stroked = (mode != 0 && (mode < 4 || s.polygon == 0x1b01)) && (s.line.0.round() > 1.0 || on(0xb24));
+    // Where a program puts lines is not known here, so that it has thin ones.
+    let stroked = !programmed && (mode != 0 && (mode < 4 || s.polygon == 0x1b01)) && (s.line.0.round() > 1.0 || on(0xb24));
     // What the page cannot do of the lights is done here.
-    let shines = s.materials[0][8..11].iter().any(|v| *v > 0.0) && !units().is_empty();
+    let shines = s.materials[0][8..11].iter().any(|v| *v > 0.0) && (!units().is_empty() || program::pixels_on());
     let by_hand = on(0xb50)
+        && !programmed
         && (s.model.0 || (s.model.1 && mode > 3) || (shines && !s.model.2) || stroked || (mode > 3 && s.polygon != 0x1b02) || !choose::drawing());
     if by_hand {
         gl().unlit = vertices.iter().map(|v| v.color).collect();
@@ -2372,7 +2457,7 @@ fn primitives(mode: u32, mut vertices: Vec<Vertex>, order: &[u32], n: usize, str
         return draw(4, vertices, out);
     }
     // Their edges or corners, if the side that is seen is not left out.
-    let culled = s.on.contains(&0xb44);
+    let culled = s.on.contains(&0xb44) && !program::vertex_on();
     for (corners, last, flags) in &polygons {
         if culled && !choose::seen(corners.iter().map(|c| vertices[*c as usize].position)) {
             continue;
@@ -2468,7 +2553,7 @@ fn strokes(vertices: &[Vertex], lines: &[(u32, u32, bool)]) {
                 c[0] += (side * aside[0] - behind[0]) * 2.0 / wide * c[3];
                 c[1] += (side * aside[1] - behind[1]) * 2.0 / high * c[3];
                 let [x, y, z, w] = turn(&back, c);
-                v.position = [x / w, y / w, z / w];
+                (v.position, v.w) = ([x / w, y / w, z / w], 1.0);
                 v
             };
             let (start, end) = (first as f32 / count as f32, i as f32 / count as f32);
@@ -2490,6 +2575,8 @@ fn between(a: &Vertex, b: &Vertex, by: f32) -> Vertex {
     };
     Vertex {
         position: std::array::from_fn(|i| mix(a.position[i], b.position[i])),
+        w: 1.0,
+        row: 0,
         normal: std::array::from_fn(|i| mix(a.normal[i], b.normal[i])),
         color: color(a.color, b.color),
         uv: std::array::from_fn(|u| std::array::from_fn(|i| mix(a.uv[u][i], b.uv[u][i]))),
@@ -2509,12 +2596,15 @@ fn index(kind: u32, at: u32, i: u32) -> u32 {
 //= void glDrawElements(i32, i32, i32, ptr)
 #[no_mangle]
 pub extern "C" fn x_glDrawElements(mode: u32, count: u32, kind: u32, at: u32) {
+    elements(mode, count, kind, buffers::elements_at(at));
+}
+fn elements(mode: u32, count: u32, kind: u32, at: u32) {
     let (mut low, mut high) = (u32::MAX, 0);
     for i in 0..count {
         let v = index(kind, at, i);
         (low, high) = (low.min(v), high.max(v));
     }
-    if low > high || !gl().position.on {
+    if low > high || !program::positions().on {
         return;
     }
     let order: Vec<u32> = (0..count).map(|i| index(kind, at, i)).collect();
@@ -2531,7 +2621,7 @@ pub extern "C" fn x_glDrawRangeElements(mode: u32, _low: u32, _high: u32, count:
 //= void glDrawArrays(i32, i32, i32)
 #[no_mangle]
 pub extern "C" fn x_glDrawArrays(mode: u32, first: u32, count: u32) {
-    if gl().position.on && count != 0 {
+    if program::positions().on && count != 0 {
         let order: Vec<u32> = (0..count).collect();
         if lists::building() {
             return lists::elements(mode, &order.iter().map(|i| i + first).collect::<Vec<_>>());
@@ -2546,9 +2636,16 @@ pub extern "C" fn x_glBegin(mode: u32) {
     if later(move || x_glBegin(mode)) {
         return;
     }
+    if mode > 9 {
+        return wrong(INVALID_ENUM);
+    }
+    if program::broken() {
+        return wrong(INVALID_OPERATION);
+    }
     let g = gl();
     g.begun = Some(mode);
     g.vertices.clear();
+    program::begin();
 }
 //= void glEnd()
 #[no_mangle]
@@ -2568,9 +2665,12 @@ pub extern "C" fn x_glArrayElement(i: u32) {
     if lists::building() {
         return lists::element(i);
     }
+    if program::vertex_on() {
+        return program::element(i);
+    }
     let mut v = fetch(i, 1)[0];
     let g = gl();
-    if g.position.on {
+    if program::positions().on {
         g.vertices.push(v);
         // Its other parts are the current ones from now on.
         v.position = g.now.position;
@@ -2578,8 +2678,14 @@ pub extern "C" fn x_glArrayElement(i: u32) {
     }
 }
 fn vertex(x: f32, y: f32, z: f32) {
+    corner([x, y, z, 1.0]);
+}
+fn corner(at: [f32; 4]) {
     let g = gl();
-    g.vertices.push(Vertex { position: [x, y, z], ..g.now });
+    let [x, y, z, w] = at;
+    let position = if w == 0.0 || w == 1.0 { [x, y, z] } else { [x / w, y / w, z / w] };
+    let row = if program::vertex_on() { program::row(at) } else { 0 };
+    g.vertices.push(Vertex { position, w, row, ..g.now });
 }
 //= void glVertex2f(float, float)
 #[no_mangle]
@@ -2645,7 +2751,7 @@ pub extern "C" fn x_glVertex4f(x: f32, y: f32, z: f32, w: f32) {
     if later(move || x_glVertex4f(x, y, z, w)) {
         return;
     }
-    vertex(x / w, y / w, z / w);
+    corner([x, y, z, w]);
 }
 //= void glColor3f(float, float, float)
 #[no_mangle]
@@ -2916,7 +3022,7 @@ fn stage(e: &Environment, t: &Texture) -> [[u32; 4]; 2] {
             let (function, sources, operands, scale) = e.combine[i];
             let argument = |k: usize| {
                 let source = match sources[k] {
-                    0x1702 | 0x84c0..=0x84c3 => TEXTURE,
+                    0x1702 | 0x84c0..=0x84c7 => TEXTURE,
                     0x8576 => CONSTANT,
                     0x8577 => DIFFUSE,
                     _ => CURRENT,
@@ -2957,8 +3063,8 @@ fn wrap(how: u32) -> u32 {
     }
 }
 
-/// Say everything that a draw depends on.
-fn say(units: &[(usize, usize)], lit: bool, primitive: u32) {
+/// Say everything that a draw depends on, but for its textures and shaders.
+fn say(lit: bool, primitive: u32) {
     let g = gl();
     let s = &g.settings;
     let on = |what: u32| s.on.contains(&what);
@@ -3035,7 +3141,9 @@ fn say(units: &[(usize, usize)], lit: bool, primitive: u32) {
             state(what, v);
         }
     }
-    state(28, flag(0xb60));
+    // Some programs for pixels have fog of their own.
+    state(28, flag(0xb60) & !program::fogs() as u32);
+    state(FOG_BY, if program::vertex_on() { 2 } else { (s.fog_by == 0x855b) as u32 });
     if on(0xb60) {
         let (mode, density, start, end, color) = s.fog;
         state(34, color);
@@ -3047,7 +3155,7 @@ fn say(units: &[(usize, usize)], lit: bool, primitive: u32) {
     for (what, v) in [(154, s.point.round().max(1.0)), (155, 1.0), (166, 64.0)] {
         state(what, v.to_bits());
     }
-    let planes: u32 = (0..6).map(|i| flag(0x3000 + i) << i).sum();
+    let planes: u32 = if program::cuts() { (0..6).map(|i| flag(0x3000 + i) << i).sum() } else { 0 };
     state(152, planes);
     for i in (0..6).filter(|i| planes >> i & 1 != 0) {
         let mut w = vec![i];
@@ -3057,7 +3165,7 @@ fn say(units: &[(usize, usize)], lit: bool, primitive: u32) {
 
     state(137, lit as u32);
     if lit {
-        state(143, flag(0xba1) | flag(0x803a));
+        state(143, flag(0xba1));
         state(139, s.ambient);
         state(141, 1);
         state(29, s.materials[0][8..11].iter().any(|v| *v > 0.0) as u32);
@@ -3074,14 +3182,21 @@ fn say(units: &[(usize, usize)], lit: bool, primitive: u32) {
             }
         }
     } else {
-        state(29, 0);
+        state(29, (program::vertex_on() && on(0x8458)) as u32);
     }
+}
 
-    for (i, &(unit, kind)) in units.iter().enumerate() {
-        let (i, u) = (i as u32, &s.units[unit]);
-        let key = if u.bound[kind] == 0 { u32::MAX - kind as u32 } else { u.bound[kind] };
-        let Some(t) = g.textures.get(&key) else { continue };
-        let [color, alpha] = stage(&u.environment, t);
+/// The texture that a unit has of a kind.
+fn texture_of(unit: usize, kind: usize) -> Option<&'static Texture> {
+    let g = gl();
+    let name = g.settings.units[unit].bound[kind];
+    g.textures.get(&if name == 0 { u32::MAX - kind as u32 } else { name }).filter(|t| t.there & 1 != 0)
+}
+
+/// How a sampler reads a texture of a unit.
+fn sampled(i: u32, unit: usize, t: &Texture) {
+    let u = &gl().settings.units[unit];
+    {
         let (least, most) = t.filter;
         let smooth = matches!(least, 0x2601 | 0x2701 | 0x2703);
         let level = match least {
@@ -3093,9 +3208,6 @@ fn say(units: &[(usize, usize)], lit: bool, primitive: u32) {
         let level = if t.there & 2 != 0 || t.levels == 1 { level } else { 0 };
         let sharp = t.anisotropy > 1 && smooth;
         for (what, v) in [
-            (1, color[0]), (2, color[1]), (3, color[2]), (26, color[3]),
-            (4, alpha[0]), (5, alpha[1]), (6, alpha[2]), (27, alpha[3]),
-            (28, 1), (11, i), (24, 0), (32, u.environment.color),
             (13, wrap(t.wrap.0)), (14, wrap(t.wrap.1)), (25, wrap(t.deep)), (15, t.border),
             (16, if most == 0x2601 { 2 } else { 1 }),
             (17, if sharp { 3 } else if smooth { 2 } else { 1 }),
@@ -3105,12 +3217,36 @@ fn say(units: &[(usize, usize)], lit: bool, primitive: u32) {
         }
         tell(op::TEXTURE_AT, 1, &[i, t.id]);
     }
-    let after = units.len() as u32;
-    // The first that does nothing ends them.
-    tell(op::STAGE, 2, &[after, 1, 1]);
-    for n in 1..4 {
-        tell(op::USE, 1, &[n, 0]);
+}
+
+/// Say how textures are combined where no program does that. With `apart` each
+/// unit has the stage of its own number, as a program's coordinates do.
+fn textures(units: &[(usize, usize)], apart: bool) {
+    let mut n = 0;
+    for &(unit, kind) in units {
+        let Some(t) = texture_of(unit, kind) else { continue };
+        while apart && n < unit as u32 {
+            // This one leaves the color as it was.
+            for (what, v) in [(1, 2), (2, CURRENT), (3, CURRENT), (26, CURRENT), (4, 2), (5, CURRENT), (6, CURRENT), (27, CURRENT), (28, 1)] {
+                tell(op::STAGE, 2, &[n, what, v]);
+            }
+            n += 1;
+        }
+        let e = &gl().settings.units[unit].environment;
+        let [color, alpha] = stage(e, t);
+        for (what, v) in [
+            (1, color[0]), (2, color[1]), (3, color[2]), (26, color[3]),
+            (4, alpha[0]), (5, alpha[1]), (6, alpha[2]), (27, alpha[3]),
+            (28, 1), (11, n), (24, if apart && kind != 2 { 4 | 256 } else { 0 }), (32, e.color),
+        ] {
+            tell(op::STAGE, 2, &[n, what, v]);
+        }
+        sampled(n, unit, t);
+        n += 1;
     }
+    // The first that does nothing ends them.
+    tell(op::STAGE, 2, &[n, 1, 1]);
+    tell(op::USE, 1, &[3, 0]);
 }
 
 /// A light as `D3DLIGHT9`.
@@ -3183,6 +3319,15 @@ fn coordinates(u: &Unit, m: &Matrix, unit: usize, vertices: &mut [Vertex]) {
     }
 }
 
+/// The beginning of a draw whose vertices, `total` of `words` each, and list
+/// follow.
+fn head(primitive: u32, count: usize, list: usize, total: usize, words: usize) -> Vec<u32> {
+    let mut w = Vec::with_capacity(15 + total * words + list);
+    w.extend([primitive, count as u32, 0, 0, 1, 0, 4, list as u32]);
+    w.extend([(4 * total * words) as u32, 1, 0, 0, 0, 4 * words as u32, 0]);
+    w
+}
+
 fn draw(primitive: u32, mut vertices: Vec<Vertex>, indices: Vec<u32>) {
     if choose::chosen(primitive, &vertices, &indices) {
         return;
@@ -3191,10 +3336,24 @@ fn draw(primitive: u32, mut vertices: Vec<Vertex>, indices: Vec<u32>) {
     if indices.is_empty() || g.size == (0, 0) || (set().on.contains(&0xb44) && set().cull == 0x408 && primitive == 4) {
         return;
     }
-    let units = units();
-    let lit = set().on.contains(&0xb50) && !g.lit;
+    let own = program::vertex_code();
+    let given = program::pixels();
+    let units = if given.is_some() { Vec::new() } else { units() };
+    let lit = set().on.contains(&0xb50) && !g.lit && own.is_none();
     let second = g.lit && vertices.iter().any(|v| v.second & 0xff_ffff != 0);
-    say(&units, lit, primitive);
+    say(lit, primitive);
+    match &given {
+        Some(p) => program::say_pixels(p),
+        None => textures(&units, own.is_some()),
+    }
+    program::say_sides(own.as_deref(), primitive);
+    if let Some(code) = own {
+        return program::draw(&code, primitive, &vertices, &indices);
+    }
+    tell(op::USE, 1, &[1, 0]);
+    tell(op::USE, 1, &[2, 0]);
+    // A program for pixels gets the coordinates that it reads as they are.
+    let units = given.as_ref().map_or(units, |p| p.code.coordinates().map(|unit| (unit, usize::MAX)).collect());
 
     // The format: a position, a normal, a color and coordinates.
     let (mut format, mut words) = (2 | 0x40, 4);
@@ -3203,9 +3362,10 @@ fn draw(primitive: u32, mut vertices: Vec<Vertex>, indices: Vec<u32>) {
     }
     if let Some(back) = normals().filter(|_| lit) {
         // The page turns them as it does points.
+        let undo = inverse(top(0x1700));
         for v in &mut vertices {
             let [x, y, z] = normal_in_eye(&Some(back), v.normal);
-            let [x, y, z, _] = turn(&back, [x, y, z, 0.0]);
+            let [x, y, z, _] = turn(&undo, [x, y, z, 0.0]);
             v.normal = [x, y, z];
         }
     }
@@ -3222,11 +3382,15 @@ fn draw(primitive: u32, mut vertices: Vec<Vertex>, indices: Vec<u32>) {
                 *uv = [uv[0] / uv[3], uv[1] / uv[3], uv[2] / uv[3], 1.0];
             }
         }
+        let whole = kind == usize::MAX;
         let divided = kind < 2 && vertices.iter().any(|v| v.uv[unit][3] != 1.0);
-        let (count, name) = if kind >= 2 { (3, 1) } else if divided { (4, 2) } else { (2, 0) };
+        let (count, name) = if whole { (4, 2) } else if kind >= 2 { (3, 1) } else if divided { (4, 2) } else { (2, 0) };
         format |= name << (16 + 2 * i);
         // 4 with 256: all are divided by the last, for each pixel.
-        tell(op::STAGE, 2, &[i as u32, 24, if divided { 4 | 256 } else { 0 }]);
+        tell(op::STAGE, 2, &[if whole { unit as u32 } else { i as u32 }, 24, if divided { 4 | 256 } else { 0 }]);
+        if whole {
+            tell(op::STAGE, 2, &[unit as u32, 11, i as u32]);
+        }
         parts.push((unit, count));
         words += count;
     }
@@ -3240,9 +3404,7 @@ fn draw(primitive: u32, mut vertices: Vec<Vertex>, indices: Vec<u32>) {
     let each: Box<dyn Iterator<Item = &Vertex>> =
         if primitive == 1 { Box::new(indices.iter().map(|i| &vertices[*i as usize])) } else { Box::new(vertices.iter()) };
     let (total, list) = if primitive == 1 { (indices.len(), &[][..]) } else { (vertices.len(), &indices[..]) };
-    let mut w = Vec::with_capacity(15 + total * words + list.len());
-    w.extend([primitive, indices.len() as u32, 0, 0, 1, 0, 4, list.len() as u32]);
-    w.extend([(4 * total * words) as u32, 1, 0, 0, 0, 4 * words as u32, 0]);
+    let mut w = head(primitive, indices.len(), list.len(), total, words);
     for v in each {
         w.extend(v.position.map(f32::to_bits));
         if lit {

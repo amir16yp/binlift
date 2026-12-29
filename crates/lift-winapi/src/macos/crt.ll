@@ -42,8 +42,7 @@
 ;= i32 _controlfp_s(ptr, i32, i32) => 0
 ;= void _lock|_unlock(i32) = crt.nothing
 ;= i32 _seh_filter_exe|_seh_filter_dll|_XcptFilter(i32, ptr) => 0
-;= i32 __C_specific_handler|__CxxFrameHandler3|__CxxFrameHandler4(ptr, ptr, ptr, ptr) => 1
-;= void _CxxThrowException(ptr, ptr) = crt.thrown
+;= i32 __CxxFrameHandler3|__CxxFrameHandler4(ptr, ptr, ptr, ptr) => 1
 ;= void __std_exception_copy(ptr, ptr) = crt.copy_exception
 ;= void __std_exception_destroy(ptr) = crt.destroy_exception
 ;= void __std_type_info_destroy_list(ptr) = crt.nothing_p
@@ -330,7 +329,6 @@
 @name.c = private constant [2 x i8] c"C\00"
 @name.c.w = private constant [2 x i16] [i16 67, i16 0]
 @m.start = private constant [42 x i8] c"binlift: the C runtime gave up: error %d\0A\00"
-@m.thrown = private constant [79 x i8] c"binlift: the program threw a C++ exception, which lifted code does not handle\0A\00"
 
 declare ptr @process.command_line()
 declare ptr @process.command_line_w()
@@ -626,11 +624,6 @@ define void @crt.abort() {
 define void @crt.message_exit(i32 %n) {
   %p = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr @m.start, i32 %n)
   call void @_exit(i32 255)
-  unreachable
-}
-define void @crt.thrown(ptr %object, ptr %info) {
-  %p = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr @m.thrown)
-  call void @bl.die()
   unreachable
 }
 ; An exception's message, and whether it owns it.

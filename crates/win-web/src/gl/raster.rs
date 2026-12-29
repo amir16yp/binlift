@@ -102,7 +102,8 @@ fn pieces(all: &[Piece], picture: bool) {
     let stacks = std::mem::replace(&mut g.stacks, std::array::from_fn(|_| vec![IDENTITY]));
     let s = &mut g.settings;
     // They are no polygons, have their light and fog, and lie in the window.
-    for what in [0xb44, 0xb50, 0xb60, 0xb42, 0x8037].into_iter().chain(0x3000..0x3006) {
+    // Programs do not work on them.
+    for what in [0xb44, 0xb50, 0xb60, 0xb42, 0x8037, 0x8522, 0x8620, 0x8804, 0x8920].into_iter().chain(0x3000..0x3006) {
         s.on.remove(&what);
     }
     (s.viewport, s.range, s.flat, s.polygon) = ([0, 0, width as i32, height as i32], (0.0, 1.0), false, 0x1b02);
@@ -127,7 +128,7 @@ fn pieces(all: &[Piece], picture: bool) {
             if picture {
                 uv[0] = [u, v, 0.0, 1.0];
             }
-            vertices.push(Vertex { position: [x, y, piece.depth], normal: [0.0, 0.0, 1.0], color: piece.color, uv, edge: true, second: 0 });
+            vertices.push(Vertex { position: [x, y, piece.depth], normal: [0.0, 0.0, 1.0], color: piece.color, uv, w: 1.0, edge: true, second: 0, row: 0 });
         }
         order.extend([0, 1, 2, 0, 2, 3].map(|i| n + i));
     }

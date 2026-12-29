@@ -124,7 +124,7 @@ pub fn lit(v: &Vertex, side: usize, back: &Option<Matrix>) -> [[f32; 4]; 2] {
     let dot = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
     let eye = turn(top(0x1700), [v.position[0], v.position[1], v.position[2], 1.0]);
     let mut n = normal_in_eye(back, v.normal);
-    if s.on.contains(&0xba1) || s.on.contains(&0x803a) {
+    if s.on.contains(&0xba1) {
         n = unit(n);
     }
     if side == 1 {

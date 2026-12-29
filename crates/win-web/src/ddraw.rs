@@ -7,6 +7,14 @@ use crate::core::*;
 /// The video memory that programs are told of.
 const VIDEO: u32 = 256 << 20;
 
+// The methods of the first `IDirectDraw` are the first of the seventh, so that
+// the same object serves.
+//= i32 DirectDrawCreate(ptr, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_DirectDrawCreate(_device: u32, to: u32, _outer: u32) -> i32 {
+    write(to, com::create("IDirectDraw7"));
+    0
+}
 //= i32 DirectDrawCreateEx(ptr, ptr, ptr, ptr)
 #[no_mangle]
 pub extern "C" fn x_DirectDrawCreateEx(_device: u32, to: u32, _iid: u32, _outer: u32) -> i32 {

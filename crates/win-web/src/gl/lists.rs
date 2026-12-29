@@ -78,8 +78,9 @@ pub fn keep(at: u32, length: u32) -> u32 {
 /// Arrays are read when the list is made: each vertex becomes the calls for it.
 pub fn element(i: u32) {
     let g = gl();
-    let v = fetch(i, 1)[0];
-    let index = g.indices;
+    program::list_element(i);
+    let v = program::fixed(|| fetch(i, 1)[0]);
+    let index = there(&g.indices);
     if index.on {
         forms::x_glIndexf(numbers(&index, i, false)[0]);
     }
@@ -97,8 +98,9 @@ pub fn element(i: u32) {
     if g.edge.on {
         forms::x_glEdgeFlag(v.edge as u8);
     }
-    if g.position.on {
-        x_glVertex3f(v.position[0], v.position[1], v.position[2]);
+    if program::positions().on {
+        let [x, y, z] = v.position.map(|p| if v.w == 0.0 { p } else { p * v.w });
+        x_glVertex4f(x, y, z, v.w);
     }
 }
 pub fn elements(mode: u32, order: &[u32]) {

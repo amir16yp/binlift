@@ -506,7 +506,7 @@ pub extern "C" fn x_glSampleCoverage(v: f32, inverted: u8) {
 // ---- The program's side --------------------------------------------------------------------------------
 
 /// What `glPushClientAttrib` keeps: how pixels lie, and the arrays.
-type Kept = (u32, [pixels::Store; 2], [Array; 5], [Array; UNITS], usize);
+type Kept = (u32, [pixels::Store; 2], [Array; 5], [Array; UNITS], usize, buffers::Client);
 fn kept() -> &'static mut Vec<Kept> {
     global!(KEPT: Vec<Kept> = Vec::new())
 }
@@ -523,19 +523,20 @@ pub extern "C" fn x_glPushClientAttrib(which: u32) {
     if kept().len() >= 16 {
         return wrong(OVERFLOW);
     }
-    kept().push((which, [g.unpack, g.pack], [g.position, g.normal, g.color, g.edge, g.indices], g.uv, g.client));
+    kept().push((which, [g.unpack, g.pack], [g.position, g.normal, g.color, g.edge, g.indices], g.uv, g.client, buffers::kept()));
 }
 //= void glPopClientAttrib()
 #[no_mangle]
 pub extern "C" fn x_glPopClientAttrib() {
     let g = gl();
-    let Some((which, stores, arrays, uv, client)) = kept().pop() else { return wrong(UNDERFLOW) };
+    let Some((which, stores, arrays, uv, client, more)) = kept().pop() else { return wrong(UNDERFLOW) };
     if which & 1 != 0 {
         [g.unpack, g.pack] = stores;
     }
     if which & 2 != 0 {
         [g.position, g.normal, g.color, g.edge, g.indices] = arrays;
         (g.uv, g.client) = (uv, client);
+        buffers::restore(more);
     }
 }
 

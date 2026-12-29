@@ -563,7 +563,7 @@ class Gpu {
 
   activeStages() {
     const out = [];
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < (this.nine ? 8 : 4); i++) {
       const s = this.stages[i];
       if (s.get(1) === 1) break;
       const args = [s.get(2), s.get(3), s.get(5), s.get(6), s.get(26), s.get(27)];

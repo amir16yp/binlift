@@ -198,6 +198,7 @@ pub fn pump() {
                 post(window, 0x1c, e[1], 0);
                 post(window, 6, e[1], 0);
             }
+            9 => crate::joystick::seen(e[1], e[2], e[3]),
             _ => {}
         }
     }
@@ -723,10 +724,50 @@ pub extern "C" fn x_CallWindowProcA(procedure: u32, window: u32, message: u32, w
 //= i32 UnregisterHotKey(i32, i32) => 1
 //= i32 LoadImageA(ptr, ptr, i32, i32, i32, i32) => 0
 // The clipboard is empty.
+/// The number of a name that programs make up for a message or a format: the
+/// same for the same name, whatever its letters' case.
+fn registered(name: u32) -> i32 {
+    let names = global!(NAMES: Vec<String> = Vec::new());
+    let name = String::from_utf8_lossy(cstr(name)).to_ascii_lowercase();
+    let n = names.iter().position(|n| *n == name).unwrap_or_else(|| {
+        names.push(name);
+        names.len() - 1
+    });
+    0xc000 + n as i32
+}
+//= i32 RegisterWindowMessageA(ptr)
+//= i32 RegisterClipboardFormatA(ptr) = x_RegisterWindowMessageA
+#[no_mangle]
+pub extern "C" fn x_RegisterWindowMessageA(name: u32) -> i32 {
+    registered(name)
+}
+// No window has popups of its own, so that the last is itself.
+//= i32 GetLastActivePopup(i32)
+#[no_mangle]
+pub extern "C" fn x_GetLastActivePopup(window: u32) -> i32 {
+    window as i32
+}
+//= i32 GetProcessWindowStation() => 65024
+/// Of a window station, only whether it is seen: it is.
+//= i32 GetUserObjectInformationA(i32, i32, ptr, i32, ptr)
+#[no_mangle]
+pub extern "C" fn x_GetUserObjectInformationA(_object: u32, what: u32, to: u32, room: u32, needed: u32) -> i32 {
+    // `UOI_FLAGS`, of a `USEROBJECTFLAGS`.
+    if what != 1 {
+        return 0;
+    }
+    put(needed, 12u32);
+    if room < 12 {
+        return 0;
+    }
+    for (at, v) in [0u32, 0, 1].iter().enumerate() {
+        write(to + 4 * at as u32, *v);
+    }
+    1
+}
 //= i32 OpenClipboard(i32) => 0
 //= i32 CloseClipboard() => 1
 //= i32 GetClipboardData(i32) => 0
-//= i32 RegisterClipboardFormatA(ptr) => 49152
 
 //= i32 SetTextColor(i32, i32) => 0
 //= i32 SetBkColor(i32, i32) => 16777215
@@ -870,7 +911,21 @@ pub extern "C" fn x_RegOpenKeyExA(key: u32, sub: u32, _options: u32, _access: u3
 }
 //= i32 RegCreateKeyA(i32, ptr, ptr) = x_RegOpenKeyA
 //= i32 RegEnumKeyExA(i32, i32, ptr, ptr, ptr, ptr, ptr, ptr) => 259
-//= i32 RegDeleteKeyA(i32, ptr) => 2
+//= i32 RegDeleteKeyA(i32, ptr)
+#[no_mangle]
+pub extern "C" fn x_RegDeleteKeyA(key: u32, sub: u32) -> i32 {
+    let name = key_name(key, sub);
+    let inside = format!("{name}\\");
+    let registry = &mut user().registry;
+    let before = registry.len();
+    registry.retain(|k, _| !k.starts_with(&inside));
+    // `ERROR_FILE_NOT_FOUND`.
+    if registry.len() == before {
+        2
+    } else {
+        0
+    }
+}
 //= i32 RegSetValueA(i32, ptr, i32, ptr, i32)
 #[no_mangle]
 pub extern "C" fn x_RegSetValueA(key: u32, sub: u32, kind: u32, data: u32, _size: u32) -> i32 {

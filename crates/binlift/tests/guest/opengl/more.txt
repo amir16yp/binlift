@@ -1,0 +1,123 @@
+GL_ARB_vertex_buffer_object 1
+GL_ARB_vertex_program 1
+GL_ARB_fragment_program 1
+GL_EXT_rescale_normal 1
+GL_NV_fence 1
+GL_NV_fog_distance 1
+GL_NV_register_combiners 1
+GL_NV_register_combiners2 1
+GL_NV_vertex_array_range 1
+GL_NV_vertex_array_range2 1
+before 0
+wrong 1282
+is known 1
+is said 1
+in vain 1282
+bad
+made 0
+bound 1
+binding 1
+size 0
+usage 35044
+access 35002
+mapped 0
+size 16
+usage 35048
+part 2 3
+contents 1 2 3 4
+where 1
+mapped 1
+while mapped 1282
+nothing 1
+twice 1282
+unmapped 1
+again 0
+not mapped 1282
+too far 1281
+less than nothing 1281
+no usage 1280
+no target 1280
+of vertices 1
+pointer 8
+deleted 0
+binding 0
+none is bound 1282
+a program 0
+taken 0
+a program 1
+wrong at -1
+length 188
+format 34933
+is bound 1
+within limits 1
+attributes 2
+addresses 0
+the same text 1
+environment 1 2 3 4
+local 4 3 2 1
+no such constant 1281
+of the other kind 1282
+of no kind 1280
+no format 1280
+a program 0
+bound 0
+on 0
+on 1
+size 3
+stride 20
+type 5123
+parts 1
+place 1
+current 7 -8 9 1
+current 25 0 0 10
+no such attribute 1281
+too many parts 1281
+attributes 16
+matrices 8
+the current one 1 0 0 0 0 1 0 0 0 0 1 0 1 2 3 1
+combiners 8
+used 1
+clamped 1
+colors 34092 34102 6407
+alpha 34092 34102 6406
+colors 0 34103 6407
+alpha 0 34103 6406
+colors 0 34102 6407
+alpha 0 34102 6406
+colors 0 34102 6407
+alpha 0 34102 6406
+colors 0 0 0 0 0 34096 34096 34094
+alpha 0 0 0 0 0 34096 34096 34094
+last 2912 34102 6406
+last 34098 34102 6407
+last 2912 34102 6407
+last 0 34102 6407
+last 0 34102 6407
+last 0 34102 6407
+last 34094 34102 6406
+set 33984 34106 6406
+set 1 1 0 34111 0 34094 34095 34096
+clamped 1 1 1 1
+no blue 1282
+no fog 1282
+no colors 1282
+twice 1282
+scale and bias 1282
+too many 1281
+no total 1282
+not the first 1282
+alpha only 1282
+no mapping 1280
+a fence 0
+not set 1282
+no condition 1280
+a fence 1
+done 1
+status 1
+condition 34034
+a fence 0
+range 0
+fog by 34140
+fog by 34139
+rescaled 0
+error 0

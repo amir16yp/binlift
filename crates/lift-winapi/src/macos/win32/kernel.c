@@ -415,19 +415,6 @@ int x_SetUnhandledExceptionFilter(uint32_t filter) {
 }
 //= i32 UnhandledExceptionFilter(ptr)
 int x_UnhandledExceptionFilter(void *pointers) { return 0; }
-//= void RaiseException(i32, i32, i32, ptr)
-void x_RaiseException(uint32_t code, uint32_t flags, uint32_t count, const uint32_t *arguments) {
-    // Continuable ones that only tell a debugger something.
-    if (code == 0x406d1388 || code == 0x40010006) return;
-    fprintf(stderr, "binlift: the program raised exception %#x, which is not supported\n", code);
-    fflush(NULL);
-    _exit(70);
-}
-//= void RtlUnwind(ptr, ptr, ptr, ptr)
-void x_RtlUnwind(void *frame, void *to, void *record, void *value) {
-    fprintf(stderr, "binlift: the program unwinds after an exception, which is not supported\n");
-    _exit(70);
-}
 //= i32 IsProcessorFeaturePresent(i32)
 int x_IsProcessorFeaturePresent(int feature) { return feature == 3 || feature == 6 || feature == 10 || feature == 8; }
 

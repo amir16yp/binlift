@@ -45,6 +45,7 @@ pub static MACOS32: System = System {
         "win32-quartz", "win32/quartz.m", "DirectShow videos, over at once, for 32-bit programs", "", "";
         "win32-ddraw", "win32/ddraw.m", "DirectDraw for 32-bit programs", "", "";
         "win32-opengl", "win32/opengl.m" shares "opengl.m", "OpenGL and WGL for 32-bit programs", "", "";
+        "win32-exceptions", "win32/eh.c", "exceptions of 32-bit programs", "", "";
         "win32-more", "win32/more.c", "what is shared with 64-bit programs", "", "";
         "win-legacy", "legacy.c", "settings files and the file calls of 16 bits", "", "";
         "win-legacy-shell", "legacy_shell.m", "COM's allocator and streams, and the shell with narrow text", "-framework Cocoa", "";
@@ -115,6 +116,7 @@ pub static MACOS: System = System {
         "win-security", "security.m", "the user and their identifiers", "", "security";
         "win-com", "com.m", "COM's identifiers, memory and strings", "-framework Foundation", "com";
         "win-devices", "devices.m", "devices, sessions, networks and sound", "-framework Cocoa", "devices";
+        "win-exceptions", "eh64.c", "exceptions of 64-bit programs", "", "";
         "win-directx", "directx.c", "what DirectX and the sound need besides", "", "windows";
         "win32-winmm", "win32/winmm.m" + "win32/audio.m", "winmm and msacm32 to AudioToolbox, AVFoundation and CoreMIDI", "-framework AudioToolbox -framework AVFoundation -framework CoreMIDI -framework CoreAudio -framework GameController", "windows";
         "win32-dsound", "win32/dsound.m", "DirectSound 8 to AudioToolbox", "-framework AudioToolbox", "windows";

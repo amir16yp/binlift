@@ -32,6 +32,11 @@ pub static WEB32: System = System {
         "win32-d3d8", "d3d8.rs", "Direct3D 8 to WebGPU";
         "win32-d3d9", "d3d9.rs", "Direct3D 9 to WebGPU";
         "win32-opengl", "gl.rs", "OpenGL 1.3 to WebGPU";
+        "win32-opengl-buffers", "gl/buffers.rs", "OpenGL's buffers, arrays in them, and fences";
+        "win32-opengl-combine", "gl/combine.rs", "OpenGL's register combiners of NVIDIA";
+        "win32-opengl-patches", "gl/patches.rs", "OpenGL's rounded triangles of ATI";
+        "win32-opengl-program", "gl/program.rs", "OpenGL's vertex and fragment programs";
+        "win32-opengl-shade", "gl/shade.rs", "OpenGL's fragment shaders of ATI";
         "win32-opengl-ask", "gl/ask.rs", "what OpenGL is asked of its state";
         "win32-opengl-choose", "gl/choose.rs", "OpenGL's selection and feedback";
         "win32-opengl-evaluate", "gl/evaluate.rs", "OpenGL's evaluators";
@@ -45,7 +50,11 @@ pub static WEB32: System = System {
         "win32-ddraw", "ddraw.rs", "DirectDraw 7 without pictures";
         "win32-winmm", "winmm.rs", "winmm's timers";
         "win32-mmio", "mmio.rs", "winmm's files of chunks";
+        "win32-exceptions", "eh.rs", "exceptions of 32-bit programs";
         "win32-midi", "midi.rs", "winmm's notes, by a synthesizer";
+        "win32-waveout", "waveout.rs", "winmm's waves out, to Web Audio";
+        "win32-mixer", "mixer.rs", "winmm's mixer, of the page's volume";
+        "win32-joystick", "joystick.rs", "winmm's joysticks, from a gamepad";
         "win32-acm", "acm.rs", "msacm32's converters";
         "win32-net", "net.rs", "Sockets that reach nobody";
     },

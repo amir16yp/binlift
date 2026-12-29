@@ -21,7 +21,25 @@ function number9(word) {
   return /[.e]/.test(text) ? text : text + ".0";
 }
 
+// Shaders of OpenGL come as WGSL, which `gl/program.rs` writes: after this word
+// whether it is for pixels, flags, what it reads of the stage before, the
+// textures that it reads as [sampler, kind, how], and the text.
+const GIVEN9 = 0x4c534757;
+function given9(words) {
+  let at = 3;
+  const list = (read) => Array.from({ length: words[at++] }, () => read(words[at++]));
+  const needs = list((w) => semantic(w >> 8, w & 255));
+  const samples = list((w) => [w & 255, w >> 8 & 255, w >> 16 ? "b" : ""]);
+  const length = words[at++];
+  const text = new TextDecoder().decode(new Uint8Array(words.buffer, words.byteOffset + 4 * at, length).slice());
+  return {
+    given: true, pixel: words[1] !== 0, major: 0, needs, samples, text, samplers: new Map(samples), written: new Set(), outputs: [],
+    depth: (words[2] & 1) !== 0, sum: (words[2] & 2) !== 0, invariant: (words[2] & 4) !== 0,
+  };
+}
+
 function parse9(words) {
+  if (words[0] === GIVEN9) return given9(words);
   const s = {
     pixel: words[0] >>> 16 === 0xffff, major: words[0] >>> 8 & 255, minor: words[0] & 255,
     list: [], labels: new Map(), inputs: [], outputs: [],
@@ -83,6 +101,10 @@ const HELPERS9 = `
 fn rcp(x: f32) -> f32 { return select(1.0 / x, 3.4e38, x == 0.0); }
 fn rsq(x: f32) -> f32 { return select(inverseSqrt(abs(x)), 3.4e38, x == 0.0); }
 fn lg(x: f32) -> f32 { return select(log2(abs(x)), -3.4e38, x == 0.0); }
+fn power(x: f32, y: f32) -> f32 { return select(select(exp2(y * lg(x)), 0.0, x == 0.0), 1.0, y == 0.0); }
+fn shine(s: vec4f) -> vec4f {
+  return vec4f(1.0, max(s.x, 0.0), select(0.0, power(max(s.y, 0.0), clamp(s.w, -127.9961, 127.9961)), s.x > 0.0), 1.0);
+}
 fn lit(s: vec4f) -> vec4f {
   let d = max(s.x, 0.0);
   return vec4f(1.0, d, select(0.0, pow(max(s.y, 0.0), clamp(s.w, -127.9961, 127.9961)), s.x > 0.0 && s.y > 0.0), 1.0);
@@ -443,6 +465,10 @@ function texture9(n, kind, slot, how, helpers) {
 // The vertex shader: what to do before the end, where the position and the size
 // of a point are then, and an expression for what the next stage reads.
 function vertex9(shader, have, slot, helpers) {
+  if (shader.given) {
+    const find = (usage, index) => ({ 0: "oPos", 4: "oSize", 5: `oT${index}`, 10: `saturate(oD${index})`, 11: "oFog" }[usage]);
+    return { text: shader.text, find };
+  }
   const writer = new Writer9(shader, slot, helpers), body = writer.body();
   const { major, inputs, outputs, relative } = shader;
   const start = [];
@@ -476,6 +502,10 @@ function vertex9(shader, have, slot, helpers) {
 // The pixel shader up to where its results are in oC0 and so on, with what it
 // reads of the vertex stage.
 function pixel9(shader, slot, helpers) {
+  if (shader.given) {
+    for (const [n, kind, how] of shader.samples) texture9(n, kind, slot(n), how, helpers);
+    return { text: shader.text, needs: new Set(shader.needs), colors: new Set([0]), depth: shader.depth };
+  }
   const writer = new Writer9(shader, slot, helpers), body = writer.body();
   const { major, inputs, relative } = shader;
   const needs = new Set(), start = [];

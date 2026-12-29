@@ -702,6 +702,19 @@ pub fn module_base(i: usize) -> u32 {
     modules()[i].base
 }
 
+/// The program and its DLLs that are open: their names, places and sizes.
+pub fn module_list() -> Vec<(String, u32, u32)> {
+    let base = core().image_base;
+    let program = module_file(base).unwrap_or_else(|| "game.exe".into());
+    let mut all = vec![(program, base, 0x1000)];
+    for (i, m) in modules().iter().enumerate() {
+        if m.base != base && core().opened[i].0 > 0 {
+            all.push((module_file(m.base).unwrap_or_default(), m.base, m.size));
+        }
+    }
+    all
+}
+
 /// The file name of the DLL that is at `handle`.
 pub fn module_file(handle: u32) -> Option<String> {
     let m = &modules()[module_at(handle)?];

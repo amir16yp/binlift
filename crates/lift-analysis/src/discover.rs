@@ -761,12 +761,30 @@ impl Walker<'_> {
             for block in (0..tries).map(|n| blocks + 20 * n) {
                 let (Some(catches), Some(list)) = (word(block + 12), word(block + 16)) else { break };
                 if catches <= MOST {
-                    found.extend((0..catches).map_while(|n| word(list + 16 * n + 12)));
+                    for catch in (0..catches).map_while(|n| word(list + 16 * n + 12)) {
+                        found.insert(catch);
+                        found.extend(self.resumes(catch));
+                    }
                 }
             }
         }
         found.retain(|&a| self.image.is_executable(a));
         found
+    }
+
+    /// Where a function goes on after a `catch` block of 32-bit Visual C++,
+    /// which returns the address: `mov eax, address` and `ret`. Nothing else
+    /// may lead there.
+    fn resumes(&self, catch: u64) -> Vec<u64> {
+        // More than such a block has, before the padding after it.
+        const MOST: u64 = 0x1000;
+        let byte = |a: u64| self.image.read(a, Ty::I8);
+        (catch..catch + MOST)
+            .take_while(|&a| !(byte(a) == Some(0xcc) && byte(a + 1) == Some(0xcc)))
+            .filter(|&a| byte(a) == Some(0xb8) && byte(a + 5) == Some(0xc3))
+            .filter_map(|a| self.image.read(a + 1, Ty::I32))
+            .filter(|&to| self.image.is_executable(to))
+            .collect()
     }
 
     /// Functions of a Windows program that too few pointers in a row lead to for

@@ -41,17 +41,13 @@
 ;= ptr SetUnhandledExceptionFilter(ptr) => 0
 ;= i32 UnhandledExceptionFilter(ptr) => 1
 ;= ptr AddVectoredExceptionHandler(i32, ptr) => 0
-;= void RaiseException(i32) = process.raise
 ;= i8 RtlAddFunctionTable|RtlDeleteFunctionTable(ptr) => 1
-;= ptr RtlVirtualUnwind(i32) => 0
 ;= i32 vDbgPrintExWithPrefix(ptr) => 0
 ;= i32 WSAStartup#115(i16, ptr) => 0
 ;= i32 WSACleanup#116() => 0
 ;= i32 WSAGetLastError#111() = process.last_error
 ;= i32 GetHostNameW(ptr, i32) = process.host_name
 ;= i32 MulDiv(i32, i32, i32) = process.scale
-;= void RtlCaptureContext(ptr) = process.nothing
-;= ptr RtlLookupFunctionEntry(i64, ptr, ptr) => 0
 ;= ptr EncodePointer|DecodePointer(ptr) = process.same
 ;= i32 GetVersion() => 1710489610
 ;= i32 GetVersionExA|GetVersionExW|RtlGetVersion(ptr) = process.version
@@ -71,7 +67,6 @@
 @process.library = global i64 0
 declare i64 @bl.find_library(ptr)
 declare i64 @bl.find_export(i64, ptr)
-@raised = private constant [58 x i8] c"binlift: exception %#x, which nothing can handle, raised\0A\00"
 
 declare ptr @strrchr(ptr, i32)
 declare void @bl.error(i32)
@@ -195,18 +190,6 @@ define i32 @process.last_error() {
   %p = getelementptr i8, ptr %teb, i64 104
   %e = load i32, ptr %p
   ret i32 %e
-}
-
-define void @process.raise(i32 %code) {
-  ; The exception that names a thread for debuggers is no error.
-  %name = icmp eq i32 %code, 1080890248
-  br i1 %name, label %fine, label %die
-fine:
-  ret void
-die:
-  %p = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr @raised, i32 %code)
-  call void @bl.die()
-  unreachable
 }
 
 ; The arguments as one line, quoted the way that Windows programs take apart:

@@ -131,7 +131,7 @@ ${HELPERS9}`;
 
 // The states that a pipeline is made for.
 const PIPELINE_STATES = [7, 9, 14, 15, 19, 20, 22, 23, 25, 27, 28, 29, 35, 52, 53, 54, 55, 56, 58, 59, 137, 140, 141, 143, 145, 146, 147, 148, 152,
-  156, 168, 171, 175, 185, 186, 187, 188, 189, 190, 191, 192, 194, 206, 207, 208, 209, 300, 301, 302];
+  156, 168, 171, 175, 185, 186, 187, 188, 189, 190, 191, 192, 194, 206, 207, 208, 209, 300, 301, 302, 303, 304, 305];
 const DIMENSIONS = ["2d", "cube", "3d"];
 
 class Nine extends Gpu {
@@ -909,7 +909,7 @@ class Nine extends Gpu {
     for (const [n, kind] of vertex?.samplers ?? []) use(16 + n, kind);
     const coordinates = this.stages.slice(0, 8).map((s) => [s.get(11) ?? 0, s.get(24) ?? 0]);
     const points = primitive === 1 && (state(156) !== 0 || state(157) !== 0 || asFloat(state(154)) > 1
-      || elements.some((e) => e.usage === 4) || (vertex && (vertex.written.has("4.2") || vertex.outputs.some((o) => o.usage === 4))));
+      || elements.some((e) => e.usage === 4) || (vertex?.given && state(305)) || (vertex && (vertex.written.has("4.2") || vertex.outputs.some((o) => o.usage === 4))));
     const key = JSON.stringify([vertex ? vertexId : 0, pixel ? pixelId : 0, declaration || `f${fvf}`, primitive, primitive === 5 || primitive === 3 ? wide : 0, points,
       streams.map((s) => s && [s.stride, s.step]), this.formats, this.hasDepth, PIPELINE_STATES.map(state), vertex ? 0 : coordinates,
       stages.map((s) => [s.color, s.alpha, s.result, s.texture, s.transform]), [...slots]]);
@@ -941,15 +941,19 @@ class Nine extends Gpu {
     const end = pixel ? pixel9(pixel, slot, helpers) : this.pixels9(stages, state, slot, helpers);
     const { needs } = end;
     const fogged = state(28) && !(pixel?.major >= 3), table = fogged && state(35);
-    if (fogged && !table) needs.add(semantic(11, 0));
+    // OpenGL's fog may go by something else than depth, which is there then.
+    if (fogged && (!table || state(303))) needs.add(semantic(11, 0));
+    // The other side of its polygons may have colors of its own.
+    if (state(304)) for (const n of [0, 1, 2, 3]) needs.add(semantic(10, n));
+    if (pixel?.sum && state(29)) needs.add(semantic(10, 1));
     const names = [...needs];
 
     const planes = [0, 1, 2, 3, 4, 5].filter((i) => state(152) >> i & 1);
     let before, find, clipped;
     if (vertex) {
       const stage = vertex9(vertex, have, slot, helpers);
-      before = `${stage.text}\nvar place = ${stage.find(0, 0) ?? "vec4f(0.0)"}; let size = ${stage.find(4, 0) ?? "u.point"}.x;`;
-      find = stage.find, clipped = "place";
+      before = `${stage.text}\nvar place = ${stage.find(0, 0) ?? "vec4f(0.0)"}; let size = ${(vertex.given && !state(305) ? null : stage.find(4, 0)) ?? "u.point"}.x;`;
+      find = stage.find, clipped = vertex.invariant ? "oEye" : "place";
     } else {
       const given = {};
       for (const [name, usage, index] of [["position", 0, 0], ["normal", 3, 0], ["diffuse", 10, 0], ["specular", 10, 1],
@@ -965,7 +969,7 @@ class Nine extends Gpu {
         var place = out.position; var size = ${have(4, 0) ?? "u.point"}.x;
         ${transformed ? "" : `if (u.point.w != 0.0) { let far = length(eye); size *= u.screen.w / sqrt(max(u.scale.x + u.scale.y * far + u.scale.z * far * far, 1e-6)); }`}`;
       find = (usage, index) => usage === 10 && index < 2 ? ["out.diffuse", "out.specular"][index] : usage === 5 && index < 8 ? `out.uv${index}`
-        : usage === 11 ? "vec4f(out.fog)" : undefined;
+        : usage === 11 ? state(300) ? `vec4f(${state(303) === 1 ? "length(eye)" : "abs(eye.z)"}, 0.0, 0.0, 1.0)` : "vec4f(out.fog)" : undefined;
       clipped = transformed ? null : "world";
     }
     const lines = names.map((name) => {
@@ -987,6 +991,7 @@ class Nine extends Gpu {
     for (let i = 0; i < cuts.length; i += 4) varying.push(`@location(${names.length + i / 4}) cut${i / 4}: vec4f`);
 
     const finish = [];
+    if (pixel?.sum && state(29)) finish.push(`oC0 = vec4f(saturate(oC0.rgb + in.${semantic(10, 1)}.rgb), oC0.a);`);
     if (state(302)) finish.push("if (textureLoad(tx14, vec2u(in.position.xy) % vec2u(32u), 0).r < 0.5) { discard; }");
     if (state(15)) {
       const compare = { 1: "false", 2: "<", 3: "==", 4: "<=", 5: ">", 6: "!=", 7: ">=" }[state(25)];
@@ -994,9 +999,9 @@ class Nine extends Gpu {
       else if (compare) finish.push(`if (!(floor(saturate(oC0.a) * 255.0 + 0.5) ${compare} floor(u.misc.x * 255.0 + 0.5))) { discard; }`);
     }
     if (table) {
-      const far = "far", mode = state(35);
+      const far = "far", mode = state(35), given = state(303) ? `in.${semantic(11, 0)}.x` : null;
       const amount = mode === 3 ? `(u.fog.y - ${far}) / max(u.fog.y - u.fog.x, 1e-6)` : mode === 1 ? `exp(-${far} * u.fog.z)` : `exp(-pow(${far} * u.fog.z, 2.0))`;
-      finish.push(`let far = select(in.position.z, 1.0 / in.position.w, u.fog.w > 0.0); let fog = saturate(${amount});`);
+      finish.push(`let far = ${given ?? "select(in.position.z, 1.0 / in.position.w, u.fog.w > 0.0)"}; let fog = saturate(${amount});`);
     } else if (fogged) finish.push(`let fog = in.${semantic(11, 0)}.x;`);
     if (fogged) finish.push("oC0 = vec4f(mix(u.fogColor.rgb, saturate(oC0.rgb), fog), oC0.a);");
 
@@ -1013,7 +1018,7 @@ class Nine extends Gpu {
       ${[...slots].map(([n, { kind }]) => `@group(1) @binding(${2 * n}) var sm${n}: sampler; @group(1) @binding(${2 * n + 1}) var tx${n}: texture_${DIMENSIONS[kind]}<f32>;`).join("\n")}
       ${[...helpers.values()].join("\n")}
       struct Fixed { position: vec4f, diffuse: vec4f, specular: vec4f, ${Array.from({ length: 8 }, (_, i) => `uv${i}: vec4f`).join(", ")}, fog: f32 }
-      struct Vary { @builtin(position) position: vec4f, ${varying.join(", ")} }
+      struct Vary { @builtin(position) ${state(300) ? "@invariant " : ""}position: vec4f, ${varying.join(", ")} }
       ${inputs.length ? `struct In { ${inputs.join(", ")} }` : ""}
       struct Result { ${results.join(", ")} }
       @vertex fn vs(${inputs.length ? "in: In, " : ""}@builtin(vertex_index) corner: u32) -> Vary {
@@ -1022,7 +1027,8 @@ class Nine extends Gpu {
         ${lines.join("\n")}
         return vary;
       }
-      @fragment fn fs(in: Vary, @builtin(front_facing) front: bool) -> Result {
+      @fragment fn fs(${state(304) ? "seen" : "in"}: Vary, @builtin(front_facing) front: bool) -> Result {
+        ${state(304) ? `var in = seen; if (${state(304) === 1 ? "front" : "!front"}) { in.s10_0 = in.s10_2; in.s10_1 = in.s10_3; }` : ""}
         ${cuts.map((_, i) => `if (in.cut${i >> 2}[${i & 3}] < 0.0) { discard; }`).join(" ")}
         ${end.text}
         ${finish.join("\n")}

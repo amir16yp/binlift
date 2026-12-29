@@ -131,6 +131,8 @@ onmessage = ({ data: { module, memory, control, files, left, began, thread } }) 
       for (let done; (done = Atomics.load(words, DONE)) < sent - 1;) Atomics.wait(words, DONE, done, 100);
     },
     blw_audio: (at, count) => postMessage({ type: "audio", at: at >>> 0, count: count >>> 0 }),
+    blw_volume: (left, right) => postMessage({ type: "volume", left, right }),
+    blw_gamma: (at) => postMessage({ type: "gamma", ramp: new Uint16Array(memory.buffer, at >>> 0, 768).slice() }),
   };
 
   try {

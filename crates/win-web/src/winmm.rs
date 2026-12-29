@@ -1,29 +1,24 @@
-//! winmm: its timers, whose thread also plays the notes of `midi.rs`. There are
-//! no waves, mixers or joysticks, so that programs play by DirectSound. The time
-//! is in `kernel.rs`, and files in chunks in `mmio.rs`.
+//! winmm: its timers, whose thread also plays the notes of `midi.rs` and the
+//! waves of `waveout.rs`. There is nothing that records and no CD, and Windows
+//! says so of a computer without them. The time is in `kernel.rs`, and files in
+//! chunks in `mmio.rs`.
 
 use crate::core::{global, *};
 use crate::host;
-use crate::{kernel, midi};
+use crate::{kernel, midi, waveout};
 use std::collections::BTreeMap;
 
-// `MMSYSERR_BADDEVICEID` is 2, and what a mixer has none of is 1024.
-//= i32 waveOutGetNumDevs|waveInGetNumDevs|midiInGetNumDevs|mixerGetNumDevs|auxGetNumDevs|joyGetNumDevs() => 0
-//= i32 waveOutGetDevCapsA|waveInGetDevCapsA|midiInGetDevCapsA|auxGetDevCapsA|joyGetDevCapsA(i32, ptr, i32) => 2
-//= i32 waveOutOpen|waveInOpen(ptr, i32, ptr, i32, i32, i32) => 2
+// `MMSYSERR_BADDEVICEID` is 2, and `MMSYSERR_INVALHANDLE` 5.
+//= i32 waveInGetNumDevs|midiInGetNumDevs|auxGetNumDevs() => 0
+//= i32 waveInGetDevCapsA|midiInGetDevCapsA|auxGetDevCapsA(i32, ptr, i32) => 2
+//= i32 waveInOpen(ptr, i32, ptr, i32, i32, i32) => 2
 //= i32 midiInOpen(ptr, i32, i32, i32, i32) => 2
-//= i32 mixerOpen(ptr, i32, i32, i32, i32) => 2
-//= i32 waveOutClose|waveOutReset|waveOutPause|waveOutRestart|waveInClose|waveInReset|waveInStart|waveInStop(i32) => 5
-//= i32 waveOutPrepareHeader|waveOutUnprepareHeader|waveOutWrite(i32, ptr, i32) => 5
+//= i32 waveInClose|waveInReset|waveInStart|waveInStop(i32) => 5
 //= i32 waveInPrepareHeader|waveInUnprepareHeader|waveInAddBuffer(i32, ptr, i32) => 5
-//= i32 waveOutGetID|waveInGetID(i32, ptr) => 5
-//= i32 waveOutGetPosition(i32, ptr, i32) => 5
-//= i32 waveOutSetVolume|auxSetVolume(i32, i32) => 2
-//= i32 waveOutGetVolume|auxGetVolume(i32, ptr) => 2
+//= i32 waveInGetID(i32, ptr) => 5
+//= i32 auxSetVolume(i32, i32) => 2
+//= i32 auxGetVolume(i32, ptr) => 2
 //= i32 midiInClose|midiInStart|midiInStop|midiInReset(i32) => 5
-//= i32 mixerClose(i32) => 5
-//= i32 mixerGetLineInfoA|mixerGetLineControlsA|mixerGetControlDetailsA|mixerSetControlDetails(i32, ptr, i32) => 1024
-//= i32 joyGetPosEx|joyGetPos(i32, ptr) => 167
 //= i32 mciSendCommandA(i32, i32, i32, i32) => 266
 //= i32 mciSendStringA(ptr, ptr, i32, i32) => 266
 
@@ -72,7 +67,7 @@ pub fn work() {
 #[no_mangle]
 pub extern "C" fn x_binlift_media(_: u32) -> i32 {
     loop {
-        let next = go_off().min(midi::play());
+        let next = go_off().min(midi::play()).min(waveout::play());
         wait(if next.is_finite() { next.max(0.5) } else { -1.0 });
     }
 }

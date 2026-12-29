@@ -46,6 +46,10 @@ extern "C" {
     pub fn blw_present();
     /// The words that describe the sound voices, which the audio thread reads.
     pub fn blw_audio(voices: *const u32, count: usize);
+    /// How loud all the sound is on each side, at most 1.
+    pub fn blw_volume(left: f32, right: f32);
+    /// The ramp of the screen: 256 words for red, for green and for blue.
+    pub fn blw_gamma(ramp: *const u16);
 }
 
 pub fn log(text: &str) {
