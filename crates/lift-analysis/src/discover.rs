@@ -63,6 +63,9 @@ struct Walk {
     callees: BTreeSet<CodeAddr>,
     /// Possible code in banks that may or may not be mapped at the time.
     maybe: BTreeSet<CodeAddr>,
+    /// Addresses of data that instructions take, such as tables of virtual
+    /// functions that a constructor stores.
+    named: BTreeSet<u64>,
     tables: Vec<JumpTable>,
     hit_undefined: bool,
     unlikely: bool,
@@ -115,7 +118,7 @@ impl Walker<'_> {
                     w.prev.insert(at, f);
                 }
                 if self.arch.is_undefined(&i) {
-                    w.hit_undefined |= !doubt;
+                    w.hit_undefined |= !doubt && !self.stops_on_purpose(at);
                     w.insns.insert(at, i);
                     break;
                 }
@@ -123,6 +126,8 @@ impl Walker<'_> {
                 if let Some(a) = self.arch.address_taken(self.image, at) {
                     if self.image.is_executable(a) {
                         w.maybe.insert(CodeAddr::new(a, at.mode));
+                    } else if self.image.segment(a).is_some() {
+                        w.named.insert(a);
                     }
                 }
                 for a in self.arch.table_targets(self.image, at) {
@@ -165,6 +170,35 @@ impl Walker<'_> {
             }
         }
         w
+    }
+
+    /// Whether an instruction that has no meaning is there on purpose: GCC and
+    /// Clang put UD2, or UD1 with a reason, where a program must not get to.
+    fn stops_on_purpose(&self, at: CodeAddr) -> bool {
+        let byte = |n: u64| self.image.read(at.addr + n, Ty::I8);
+        // UD1 has a prefix that says it is one of these.
+        let from = u64::from(byte(0) == Some(0x67));
+        matches!(self.arch.isa(), Isa::X86 | Isa::X86_64)
+            && byte(from) == Some(0x0f)
+            && byte(from + 1) == Some(if from == 0 { 0x0b } else { 0xb9 })
+    }
+
+    /// Whether what is at an address only jumps on: to another function, or
+    /// through a pointer, as to what a library has.
+    fn jumps_on(&self, at: u64) -> bool {
+        let byte = |n: u64| self.image.read(at + n, Ty::I8);
+        let to = |n: u64| self.image.read(at + n, Ty::I32).map(|v| v as i32 as i64);
+        // A prefix that changes nothing.
+        let from = u64::from(byte(0) == Some(0x48) && self.width() == 8);
+        let after = at + from + 6;
+        match (byte(from), byte(from + 1)) {
+            (Some(0xe9), _) if from == 0 => to(1).is_some_and(|by| self.image.is_executable((at + 5).wrapping_add_signed(by))),
+            (Some(0xff), Some(0x25)) => to(from + 2).is_some_and(|a| {
+                let slot = if self.width() == 8 { after.wrapping_add_signed(a) } else { a as u32 as u64 };
+                self.image.segment(slot).is_some_and(|s| !s.executable)
+            }),
+            _ => false,
+        }
     }
 
     /// With a single window a program can only switch banks under its own feet,
@@ -451,7 +485,7 @@ impl Walker<'_> {
             && !w.unlikely
             && w.insns.keys().chain(&w.callees).all(|a| within(near, a.addr) || functions.contains(a))
             && !w.insns.keys().any(|a| within(covered, a.addr))
-            && w.insns.len() > 1
+            && (w.insns.len() > 1 || w.insns.values().any(|i| matches!(i.flow, Flow::Jump(t) if functions.contains(&t))))
             && w.insns.values().any(|i| !i.falls_through())
             && w.insns.values().all(|i| {
                 let target = match i.flow {
@@ -487,7 +521,13 @@ impl Walker<'_> {
             let mut misses = 0;
             while at < limit && misses < MAX_MISSES {
                 // Skip what fills the space between functions.
-                let padding = |a: &u64| matches!(s.bytes[(*a - s.addr) as usize], 0 | 0xff);
+                let x86 = matches!(self.arch.isa(), Isa::X86 | Isa::X86_64);
+                let padding = |a: &u64| match s.bytes[(*a - s.addr) as usize] {
+                    0 => true,
+                    // INT3 and NOP. There, FF begins jumps through pointers.
+                    0xcc | 0x90 => x86,
+                    b => b == 0xff && !x86,
+                };
                 let Some(next) = (at..limit).find(|a| !padding(a)) else { break };
                 at = (next - next % align).max(at);
                 let c = CodeAddr::new(at, end.mode);
@@ -585,25 +625,40 @@ impl Walker<'_> {
         let words = self.words().filter(|&(a, _)| self.image.is_executable(a));
         for (at, word) in words.chain([(u64::MAX, 0)]) {
             if at != run.end || !self.image.is_executable(word) {
-                if run.end - run.start >= 4 * ENOUGH {
+                if run.end - run.start >= self.width() * ENOUGH {
                     runs.push(run.clone());
                 }
                 run = at..at;
             }
             if self.image.is_executable(word) {
-                run.end = at + 4;
+                run.end = at + self.width();
             }
         }
         runs
     }
 
-    /// The aligned words of the image and where they are.
+    /// The size of an address in memory.
+    fn width(&self) -> u64 {
+        if self.image.isa == Isa::X86_64 {
+            8
+        } else {
+            4
+        }
+    }
+
+    /// The address in memory at `at`.
+    fn pointer(&self, at: u64) -> Option<u64> {
+        self.image.read(at, if self.width() == 8 { Ty::I64 } else { Ty::I32 })
+    }
+
+    /// The aligned words of the image that can be addresses, and where they are.
     fn words(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.image.segments.iter().flat_map(|s| {
-            s.bytes.chunks_exact(4).enumerate().map(|(i, w)| {
-                let w = w.try_into().unwrap();
-                let w = if self.image.big_endian() { u32::from_be_bytes(w) } else { u32::from_le_bytes(w) };
-                (s.addr + 4 * i as u64, w as u64)
+        let big = self.image.big_endian();
+        let join = |a, &x: &u8| a << 8 | x as u64;
+        self.image.segments.iter().flat_map(move |s| {
+            s.bytes.chunks_exact(self.width() as usize).enumerate().map(move |(i, w)| {
+                let w = if big { w.iter().fold(0, join) } else { w.iter().rev().fold(0, join) };
+                (s.addr + self.width() * i as u64, w)
             })
         })
     }
@@ -624,6 +679,184 @@ impl Walker<'_> {
         found.into_iter().collect()
     }
 
+    /// Whether what comes before is a return, with or without bytes to take off
+    /// the stack.
+    fn returns_before(&self, at: u64) -> bool {
+        let Some(s) = self.image.segment(at) else { return false };
+        let n = (at - s.addr) as usize;
+        let byte = |back: usize| n.checked_sub(back).and_then(|i| s.bytes.get(i)).copied();
+        byte(1) == Some(0xc3) || byte(3) == Some(0xc2) && byte(1) == Some(0)
+    }
+
+    /// Whether an address is on a boundary that instructions of several bytes
+    /// without effect lead up to. GCC and Clang fill up with them, and Visual
+    /// C++ 7 has a few of its own.
+    fn filled_before(&self, at: u64) -> bool {
+        const FILLERS: [&[u8]; 17] = [
+            // MOV EDI, EDI and LEA of a register to itself.
+            &[0x8b, 0xff],
+            &[0x8d, 0x49, 0],
+            &[0x8d, 0x76, 0],
+            &[0x8d, 0x7f, 0],
+            &[0x8d, 0x74, 0x26, 0],
+            &[0x8d, 0x9b, 0, 0, 0, 0],
+            &[0x8d, 0xb6, 0, 0, 0, 0],
+            &[0x8d, 0xbf, 0, 0, 0, 0],
+            &[0x8d, 0xa4, 0x24, 0, 0, 0, 0],
+            &[0x8d, 0xb4, 0x26, 0, 0, 0, 0],
+            &[0x8d, 0xbc, 0x27, 0, 0, 0, 0],
+            // NOP with an operand.
+            &[0x0f, 0x1f, 0],
+            &[0x0f, 0x1f, 0x40, 0],
+            &[0x0f, 0x1f, 0x44, 0, 0],
+            &[0x0f, 0x1f, 0x80, 0, 0, 0, 0],
+            &[0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0],
+            &[0x66, 0x90],
+        ];
+        let Some(s) = self.image.segment(at) else { return false };
+        let before = &s.bytes[..(at - s.addr) as usize];
+        at % 16 == 0 && FILLERS.iter().any(|f| before.ends_with(f))
+    }
+
+    /// Whether what comes before is a jump out of the function before, or a
+    /// call, which may be to what never returns. Compilers put nothing between
+    /// that and the next function if it ends on a boundary.
+    fn leaves_before(&self, at: u64) -> bool {
+        let Some(s) = self.image.segment(at) else { return false };
+        let n = (at - s.addr) as usize;
+        let byte = |back: usize| n.checked_sub(back).and_then(|i| s.bytes.get(i)).copied();
+        // JMP or CALL to an address.
+        let relative = matches!(byte(5), Some(0xe8 | 0xe9)) && {
+            let by = i32::from_le_bytes(s.bytes[n - 4..n].try_into().unwrap());
+            let to = at.wrapping_add_signed(by as i64);
+            self.image.is_executable(if self.width() == 4 { to & 0xffff_ffff } else { to })
+        };
+        // JMP through a register, through what it points at, and through an
+        // address, such as that of an import.
+        let through = |back: usize, modes: &[u8]| {
+            byte(back) == Some(0xff) && byte(back - 1).is_some_and(|m| m >> 3 & 7 == 4 && m & 7 != 4 && modes.contains(&(m >> 6)))
+        };
+        let import = byte(6) == Some(0xff) && byte(5) == Some(0x25);
+        relative || through(2, &[0, 3]) || through(3, &[1]) || through(6, &[2]) || import
+    }
+
+    /// The code that the tables of Visual C++ for exceptions lead to: what
+    /// destroys objects on the way out of a function, and `catch` blocks. A
+    /// number that tells the version of the compiler begins each table.
+    fn exception_code(&self) -> BTreeSet<u64> {
+        // Of versions up to 6, of 7, and of 8 and later.
+        const VERSIONS: std::ops::RangeInclusive<u64> = 0x1993_0520..=0x1993_0522;
+        // More than any function has.
+        const MOST: u64 = 0x4000;
+        let word = |a: u64| self.image.read(a, Ty::I32);
+        let mut found = BTreeSet::new();
+        for (at, _) in self.words().filter(|(_, w)| VERSIONS.contains(w)) {
+            let field = |n: u64| word(at + 4 * n).unwrap_or(0);
+            let (states, unwind, tries, blocks) = (field(1), field(2), field(3), field(4));
+            if states > MOST || tries > MOST {
+                continue;
+            }
+            // The state to go to next, and what to run.
+            found.extend((0..states).map_while(|n| word(unwind + 8 * n + 4)));
+            for block in (0..tries).map(|n| blocks + 20 * n) {
+                let (Some(catches), Some(list)) = (word(block + 12), word(block + 16)) else { break };
+                if catches <= MOST {
+                    found.extend((0..catches).map_while(|n| word(list + 16 * n + 12)));
+                }
+            }
+        }
+        found.retain(|&a| self.image.is_executable(a));
+        found
+    }
+
+    /// Functions of a Windows program that too few pointers in a row lead to for
+    /// `table_candidates`, but where something else speaks for each pointer:
+    ///
+    /// * A class with one or two virtual functions, as those of exceptions,
+    ///   where code takes the address of the table. Those are in `named`. The
+    ///   functions come right after a return or padding.
+    /// * The methods in the class tables of Delphi.
+    /// * The filters and handlers of `__try`, also after a return. Each entry of
+    ///   their tables is the number of the block around it, the filter, which
+    ///   `__finally` has none of, and the handler.
+    /// * What the tables of C++ exceptions lead to.
+    fn set_apart(&self, named: &BTreeSet<u64>) -> BTreeSet<CodeAddr> {
+        const MOST_STATES: u32 = 0x1000;
+        if self.image.format != "PE" {
+            return BTreeSet::new();
+        }
+        let begins = |w: u64| self.image.is_executable(w) && (self.returns_before(w) || self.filled_before(w));
+        let width = self.width();
+        let slots = |table: u64| (0..).map_while(move |i| self.pointer(table + width * i)).take_while(|&w| self.image.is_executable(w));
+        let mut found: BTreeSet<u64> =
+            named.iter().filter(|&&a| a % width == 0).flat_map(|&a| slots(a).take(2).filter(|&w| begins(w))).collect();
+        let code = |found: BTreeSet<u64>| found.into_iter().map(|a| self.arch.code_pointer(a)).collect();
+        // The loader has read the tables for exceptions of 64-bit programs.
+        if width == 8 {
+            return code(found);
+        }
+        found.extend(self.exception_code());
+        found.extend(self.virtual_methods());
+        // The C library has the cases of each function of the x87, among them
+        // those for infinity, right after the function's name and unaligned.
+        for table in named.iter().flat_map(|&a| a..a + 32).filter(|a| a % 4 != 0) {
+            const ENOUGH: usize = 3;
+            let cases: Vec<u64> = slots(table).take(64).collect();
+            if cases.len() >= ENOUGH && cases.iter().any(|&w| begins(w)) {
+                found.extend(cases);
+            }
+        }
+        // Outside them all is -1, and -2 from Visual C++ 2005 on.
+        let state = |w: u64| (w as u32).wrapping_add(2) <= MOST_STATES;
+        let (mut last, mut before) = (None, None);
+        for (at, w) in self.words() {
+            if self.image.is_executable(at) {
+                (last, before) = (None, None);
+                continue;
+            }
+            let filter = |f: u64| f == 0 || self.image.is_executable(f);
+            let listed = last.is_some_and(state) || last.is_some_and(filter) && before.is_some_and(state);
+            if listed && begins(w) {
+                found.insert(w);
+            }
+            (last, before) = (Some(w), last);
+        }
+        code(found)
+    }
+
+    /// The methods in the class tables of Delphi, which are among the code and
+    /// start with a pointer to the end of their fixed part. That has the name
+    /// of the class and methods that every class has, and the virtual methods
+    /// of the class follow it.
+    fn virtual_methods(&self) -> Vec<u64> {
+        // The size of the fixed part, and where in it the class name is: of
+        // Delphi 3, of 4 to 2007, and of 2009 and later.
+        const VERSIONS: [(u64, u64); 3] = [(64, 28), (76, 32), (88, 32)];
+        // More virtual methods than any class has.
+        const MOST: u64 = 0x1000;
+        // A length, and then letters.
+        let is_name = |a: u64| {
+            let Some(b) = self.image.segment(a).and_then(|s| s.bytes.get((a - s.addr) as usize..)) else { return false };
+            let name = b.first().and_then(|&n| b.get(1..1 + n as usize)).unwrap_or_default();
+            name.first().is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_') && name.iter().all(|c| (0x20..0x7f).contains(c))
+        };
+        let mut found = Vec::new();
+        for (at, word) in self.words() {
+            let Some(&(_, name)) = VERSIONS.iter().find(|v| at + v.0 == word) else { continue };
+            let field = |n: u64| self.pointer(at + n).unwrap_or(0);
+            if !is_name(field(name)) {
+                continue;
+            }
+            // The class's other tables come after its methods.
+            let end = (4..=name).step_by(4).map(field).filter(|&a| a >= word).min().unwrap_or(word);
+            let end = end.min(word + 4 * MOST);
+            // The name, the size of an object and the parent class come first.
+            let methods = (at + name + 12..end).step_by(4).filter_map(|a| self.pointer(a));
+            found.extend(methods.filter(|&m| self.image.is_executable(m)));
+        }
+        found
+    }
+
     /// Targets of tables of code pointers in a Windows program, such as those
     /// of virtual functions and of what runs before `main`. Several in a row
     /// are no chance, so a function there need not begin like most do: it is
@@ -637,6 +870,10 @@ impl Walker<'_> {
         if self.image.format != "PE" {
             return vec![];
         }
+        let width = self.width();
+        // The tables of switches in 64-bit code count from the image, whose
+        // headers are its first segment.
+        let table_base = self.image.segments.first().filter(|_| width == 8).map_or(0, |s| s.addr);
         let unpacked = |a: u64| self.image.segment(a).is_some_and(|s| s.executable && !s.read_only);
         // Whether what is before ends a function: a return, a jump or padding.
         let ends_before = |at: u64| {
@@ -648,18 +885,11 @@ impl Walker<'_> {
                 || byte(2) == Some(0xeb)
                 || byte(5) == Some(0xe9)
         };
-        // A return just before, with or without bytes to take off the stack.
-        let returns_before = |at: u64| {
-            let Some(s) = self.image.segment(at) else { return false };
-            let n = (at - s.addr) as usize;
-            let byte = |back: usize| n.checked_sub(back).and_then(|i| s.bytes.get(i)).copied();
-            byte(1) == Some(0xc3) || byte(3) == Some(0xc2) && byte(1) == Some(0)
-        };
         let begins = |at: u64| {
             if unpacked(at) {
                 return ends_before(at);
             }
-            if self.image.is_executable(at) && returns_before(at) {
+            if self.image.is_executable(at) && self.returns_before(at) {
                 return true;
             }
             let before = at.checked_sub(1).and_then(|a| {
@@ -672,10 +902,25 @@ impl Walker<'_> {
                 let s = self.image.segment(at.checked_sub(back)?)?;
                 let n = (at - back - s.addr) as usize;
                 let word = u32::from_le_bytes(s.bytes.get(n..n + 4)?.try_into().ok()?);
-                Some(self.image.is_executable(word as u64))
+                Some(self.image.is_executable(table_base + word as u64))
             };
+            // Compilers told to make small code align nothing, and fill at most
+            // with INT3.
+            let first = self.image.segment(at).is_some_and(|s| s.executable && s.addr == at);
+            if first || self.image.is_executable(at) && (before == Some(&0xcc) || self.leaves_before(at)) {
+                return true;
+            }
             let after_table = code_word(4) == Some(true) && code_word(8) == Some(true);
-            at % 16 == 0 && self.image.is_executable(at) && (matches!(before, Some(0x90 | 0xc3 | 0xcc)) || after_table)
+            // Or the small numbers that index such a table, right behind it.
+            let after_picks = || {
+                let s = self.image.segment(at)?;
+                let small = |back: u64| at.checked_sub(back + s.addr).is_some_and(|n| s.bytes[n as usize] < 0x20);
+                (1..=256).take_while(|&n| small(n)).find(|&n| code_word(n + 4) == Some(true) && code_word(n + 8) == Some(true))
+            };
+            self.image.is_executable(at) && after_table
+                || at % 16 == 0
+                && self.image.is_executable(at)
+                && (matches!(before, Some(0x90 | 0xc3 | 0xcc)) || after_picks().is_some() || self.leaves_before(at) || self.filled_before(at))
                 || self.arch.is_prologue(self.image, self.arch.code_pointer(at))
         };
         // Aligned, with padding before it that follows a return, a jump, or what a
@@ -694,9 +939,9 @@ impl Walker<'_> {
             // Or the table of addresses of one.
             let table = [4, 8].iter().all(|&back| {
                 let word = n.checked_sub(back).and_then(|from| s.bytes.get(from..from + 4));
-                word.is_some_and(|w| self.image.is_executable(u32::from_le_bytes(w.try_into().unwrap()) as u64))
+                word.is_some_and(|w| self.image.is_executable(table_base + u32::from_le_bytes(w.try_into().unwrap()) as u64))
             });
-            picks || table || ends_before(s.addr + n as u64)
+            picks || table || ends_before(s.addr + n as u64) || self.leaves_before(s.addr + n as u64)
         };
         let mut found = Vec::new();
         let mut run: Vec<u64> = Vec::new();
@@ -706,7 +951,7 @@ impl Walker<'_> {
         let words = self.words().filter(|&(a, _)| !self.image.is_executable(a) || unpacked(a) && !in_code(a));
         for (at, word) in words.chain([(0, 0)]) {
             empty = if word == 0 { empty + 1 } else { 0 };
-            if at != last + 4 || !self.image.is_executable(word) && !(1..=4).contains(&empty) {
+            if at != last + width || !self.image.is_executable(word) && !(1..=4).contains(&empty) {
                 if run.len() >= ENOUGH {
                     found.extend(run.iter().filter(|&&t| begins(t)).map(|&t| self.arch.code_pointer(t)));
                 }
@@ -718,7 +963,9 @@ impl Walker<'_> {
             // Unpacked programs keep single pointers among other values.
             // Elsewhere a single pointer is believed if what it points at is
             // set off as compilers set functions off, whatever it begins with.
-            if self.image.is_executable(word) && (unpacked(at) && ends_before(word) || after_padding(word)) {
+            // So it is if that does nothing but jump on.
+            let set_off = |a| after_padding(a) || ends_before(a) && self.jumps_on(a);
+            if self.image.is_executable(word) && (unpacked(at) && ends_before(word) || set_off(word)) {
                 alone.push(self.arch.code_pointer(word));
             }
             last = at;
@@ -726,12 +973,12 @@ impl Walker<'_> {
         found.extend(alone);
         // Nor are their tables aligned.
         for s in self.image.segments.iter().filter(|s| unpacked(s.addr)) {
-            for shift in 1..4 {
+            for shift in 1..width as usize {
                 let mut run: Vec<u64> = Vec::new();
-                let words = s.bytes.get(shift..).unwrap_or_default().chunks_exact(4);
-                for (i, w) in words.chain([&[0; 4][..]]).enumerate() {
-                    let word = u32::from_le_bytes(w.try_into().unwrap()) as u64;
-                    let at = s.addr + (shift + 4 * i) as u64;
+                let words = s.bytes.get(shift..).unwrap_or_default().chunks_exact(width as usize);
+                for (i, w) in words.chain([&[0; 8][..width as usize]]).enumerate() {
+                    let word = w.iter().rev().fold(0, |a, &x| a << 8 | x as u64);
+                    let at = s.addr + shift as u64 + width * i as u64;
                     if !in_code(at) && self.image.is_executable(word) {
                         run.push(word);
                         continue;
@@ -892,6 +1139,7 @@ fn discover_from(arch: &dyn Architecture, image: &Image, opts: &Options) -> Prog
     };
     // Constants that instructions read from among the code.
     let mut pools = Vec::new();
+    let mut named = BTreeSet::new();
     // The functions there were before any guessing.
     let mut sure = None;
     let mut near = Vec::new();
@@ -914,6 +1162,7 @@ fn discover_from(arch: &dyn Architecture, image: &Image, opts: &Options) -> Prog
             ends.extend(w.insns.values().filter(|i| !i.falls_through()).map(|i| i.next()));
             pools.extend(w.insns.values().flat_map(|i| constants_read(image, i)));
             work.extend(w.callees);
+            named.extend(w.named);
             for c in w.maybe {
                 if functions.contains(&c) || rejected.contains(&c) {
                     continue;
@@ -931,7 +1180,8 @@ fn discover_from(arch: &dyn Architecture, image: &Image, opts: &Options) -> Prog
             let n = covered.partition_point(|r| r.end <= a);
             covered.get(n).is_some_and(|r| r.contains(&a))
         };
-        for &c in &opts.pointers {
+        let apart = if opts.scan_pointers { walker.set_apart(&named) } else { BTreeSet::new() };
+        for &c in opts.pointers.iter().chain(&apart) {
             if !in_code(c.addr) && !functions.contains(&c) {
                 let t = walker.walk(c, &functions);
                 if !t.hit_undefined && !t.unlikely {

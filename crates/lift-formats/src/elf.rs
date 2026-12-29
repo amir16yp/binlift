@@ -1,3 +1,4 @@
+use crate::unwind::{self, Memory};
 use crate::{u16le, u32le, u64le};
 use lift_core::{BinaryFormat, CodeAddr, Detection, Image, Isa, PlatformId, Segment, Symbol};
 
@@ -6,6 +7,8 @@ use lift_core::{BinaryFormat, CodeAddr, Detection, Image, Isa, PlatformId, Segme
 pub struct Elf;
 
 const PT_LOAD: u32 = 1;
+/// Where `.eh_frame` is, for the runtime library.
+const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 const SHT_SYMTAB: u32 = 2;
@@ -83,6 +86,7 @@ fn load(b: &[u8], wide: bool) -> Option<Image> {
     let (shsize, shnum) = (u16le(b, fields + 4)? as usize, u16le(b, fields + 6)? as usize);
 
     let mut segments = Vec::new();
+    let mut frames = None;
     for i in 0..phnum {
         let p = (phoff as usize).checked_add(i * phsize)?;
         let (offset, vaddr, paddr, filesz, memsz, flags) = if wide {
@@ -92,6 +96,9 @@ fn load(b: &[u8], wide: bool) -> Option<Image> {
         };
         // A process has its uninitialized data; a ROM only what is in the file.
         let size = if x86 { memsz.max(filesz) } else { filesz };
+        if word(p)? == PT_GNU_EH_FRAME && x86 {
+            frames = Some(vaddr);
+        }
         if word(p)? != PT_LOAD || size == 0 {
             continue;
         }
@@ -183,6 +190,14 @@ fn load(b: &[u8], wide: bool) -> Option<Image> {
             _ => {}
         }
     }
+    // What a stripped file still says of every function.
+    let view = View { segments: &segments, wide };
+    let described = frames.and_then(|at| {
+        let start = unwind::eh_frame_at(&view, at)?;
+        let end = segments.iter().find(|s| s.range().contains(&start))?.range().end;
+        unwind::eh_frame(&view, start, end)
+    });
+    pointers.extend(described.unwrap_or_default());
     pointers.sort_unstable();
     pointers.dedup();
     for p in pointers.into_iter().filter(|&p| executable(p)) {
@@ -203,4 +218,23 @@ fn load(b: &[u8], wide: bool) -> Option<Image> {
         entry: code(entry),
         functions,
     })
+}
+
+/// The loaded program.
+struct View<'a> {
+    segments: &'a [Segment],
+    wide: bool,
+}
+
+impl Memory for View<'_> {
+    fn at(&self, addr: u64) -> Option<&[u8]> {
+        let s = self.segments.iter().find(|s| s.range().contains(&addr))?;
+        s.bytes.get((addr - s.addr) as usize..)
+    }
+    fn is_code(&self, addr: u64) -> bool {
+        self.segments.iter().any(|s| s.executable && s.range().contains(&addr))
+    }
+    fn wide(&self) -> bool {
+        self.wide
+    }
 }

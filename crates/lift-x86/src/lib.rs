@@ -222,6 +222,44 @@ impl X86 {
     }
 }
 
+impl X86 {
+    /// What runs after an exception in a program of Delphi or C++Builder. It
+    /// installs a handler with `PUSH handler; PUSH FS:[reg]`. There, a `JMP`
+    /// into the library is followed either by code, which the library finds by
+    /// its return address or so, or by a table: how many classes of exceptions
+    /// there are, and for each the class, or 0 for all, and what handles it.
+    fn delphi_handler(&self, code: &dyn CodeSource, at: CodeAddr) -> Option<Vec<u64>> {
+        const JMP: u8 = 0xe9;
+        // More than any block handles.
+        const MOST: u32 = 0x200;
+        let byte = |a: u64| code.fetch8(a);
+        let installs = byte(at.addr)? == 0x68
+            && byte(at.addr + 5)? == 0x64
+            && byte(at.addr + 6)? == 0xff
+            && matches!(byte(at.addr + 7)?, 0x30..=0x33 | 0x36 | 0x37);
+        if at.mode != MODE_32 || !installs {
+            return None;
+        }
+        let handler = code.fetch32(at.addr + 1)? as u64;
+        if byte(handler)? != JMP {
+            return None;
+        }
+        let after = handler + 5;
+        let classes = || {
+            let count = code.fetch32(after).filter(|n| (1..=MOST).contains(n))?;
+            let entry = |n: u32| {
+                let at = after + 4 + 8 * n as u64;
+                let (class, to) = (code.fetch32(at)?, code.fetch32(at + 4)? as u64);
+                // The class may be in data, which is not read here.
+                let real = byte(to).is_some() && (class == 0 || class >= 0x1_0000);
+                real.then_some(to)
+            };
+            (0..count).map(entry).collect::<Option<Vec<_>>>()
+        };
+        Some(classes().unwrap_or_else(|| vec![after]))
+    }
+}
+
 /// The number of the stack pointer among the registers.
 const RSP: u8 = 4;
 /// Instructions from such a call to its return, at most.
@@ -308,6 +346,9 @@ impl Architecture for X86 {
         });
         address.filter(|&a| a != 0)
     }
+    fn table_targets(&self, code: &dyn CodeSource, at: CodeAddr) -> Vec<u64> {
+        self.delphi_handler(code, at).unwrap_or_default()
+    }
     fn code_pointer(&self, value: u64) -> CodeAddr {
         CodeAddr::new(value, self.mode)
     }
@@ -325,6 +366,10 @@ impl Architecture for X86 {
             return true;
         }
         let bytes = [long[0], long[1], long[2], long[3]];
+        // ENDBR32 and ENDBR64 are where computed calls and jumps may arrive.
+        if bytes == [0xf3, 0x0f, 0x1e, if at.mode == MODE_64 { 0xfa } else { 0xfb }] && at.mode != MODE_REAL {
+            return true;
+        }
         // PUSH rBP; MOV rBP, rSP, in either encoding.
         // Windows has `MOV EDI, EDI` before, for functions that can be patched.
         matches!(bytes, [0x55, 0x89, 0xe5, _] | [0x55, 0x8b, 0xec, _])

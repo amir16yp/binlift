@@ -32,11 +32,25 @@ fn run(name: &str, ir: &str, harness: &str, input: &[u8]) -> Vec<u8> {
     let dir = std::env::temp_dir().join(format!("binlift-inline-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("helpers.ll"), ir).unwrap();
-    std::fs::write(dir.join("harness.c"), harness).unwrap();
+    // Windows would end the input at the first byte 0x1A, and change others.
+    let binary = r#"
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <stdio.h>
+__attribute__((constructor)) static void binary(void) {
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+}
+#endif
+"#;
+    std::fs::write(dir.join("harness.c"), format!("{binary}{harness}")).unwrap();
     let clang = std::env::var("CLANG").unwrap_or_else(|_| "clang".into());
     let program = dir.join("harness.exe");
     let built = Command::new(clang)
         .args(["-O2", "-Wno-override-module"])
+        // Without it rounding calls `roundeven`, which only the runtime has.
+        .args(if cfg!(target_arch = "x86_64") { vec!["-msse4.1"] } else { vec![] })
         .arg(dir.join("helpers.ll"))
         .arg(dir.join("harness.c"))
         .arg("-o")

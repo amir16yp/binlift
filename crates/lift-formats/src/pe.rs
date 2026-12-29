@@ -1,5 +1,6 @@
 //! Windows PE, 32 and 64 bit, for x86.
 
+use crate::unwind::{self, Memory};
 use crate::{u16le, u32le, u64le};
 use lift_core::{BinaryFormat, CodeAddr, Detection, Image, Isa, PlatformId, Segment, Symbol};
 
@@ -242,24 +243,93 @@ impl Pe {
             .collect()
     }
 
-    /// The functions that Control Flow Guard lets computed calls go to (PE32+).
-    /// Short ones that call nothing have no unwind information.
-    pub fn guarded_functions(&self, b: &[u8]) -> Vec<u32> {
-        let parse = || {
-            let (at, _) = self.directory(directory::LOAD_CONFIG).filter(|_| self.machine == MACHINE_AMD64)?;
-            // Older linkers write a shorter structure.
-            if self.word(b, at)? < 148 {
-                return None;
+    /// The code that the tables for exceptions lead to: filters, `catch` blocks,
+    /// and what destroys objects on the way out of a function. In 64-bit files
+    /// the unwind information has them. 32-bit ones of GCC and Clang say all in
+    /// `.eh_frame`, functions included.
+    pub fn exception_code(&self, b: &[u8]) -> Vec<u32> {
+        /// Flags of functions with something to run after an exception.
+        const HANDLERS: u8 = 1 | 2;
+        let view = View { pe: self, b };
+        let mut found = Vec::new();
+        for s in self.sections.iter().filter(|s| !self.holds_code(s)) {
+            let start = self.image_base + s.rva as u64;
+            found.extend(unwind::eh_frame(&view, start, start + s.raw_size.min(s.virtual_size) as u64).unwrap_or_default());
+        }
+        let (at, size) = self.directory(directory::EXCEPTION).filter(|_| self.machine == MACHINE_AMD64).unwrap_or_default();
+        for entry in (0..size / 12).map(|i| at + 12 * i) {
+            let handler = || {
+                let (begin, info) = (self.word(b, entry)?, self.word(b, entry + 8)?);
+                let header = b.get(self.offset(info)?..)?.get(..4)?;
+                if header[0] >> 3 & HANDLERS == 0 {
+                    return None;
+                }
+                // After the codes, which fill up whole words.
+                let at = info + 4 + 2 * (header[2] as u32).next_multiple_of(2);
+                let handler = self.word(b, at).filter(|&r| self.is_code(r))?;
+                Some((begin, handler, at + 4))
+            };
+            if let Some((begin, handler, data)) = handler() {
+                found.push(self.image_base + handler as u64);
+                let [function, data] = [begin, data].map(|r| self.image_base + r as u64);
+                found.extend(unwind::handlers(&view, self.image_base, function, data));
             }
-            let table = u32::try_from(self.pointer(b, at + 128)?.checked_sub(self.image_base)?).ok()?;
-            let count = self.pointer(b, at + 136)?.min(self.size_of_image as u64 / 4) as u32;
-            // Each address has so many bytes of flags after it.
-            let step = 4 + (self.word(b, at + 144)? >> 28);
-            Some((0..count).map_while(|i| self.word(b, table + step * i)).collect())
+        }
+        found.sort_unstable();
+        found.dedup();
+        found.iter().filter_map(|a| u32::try_from(a.checked_sub(self.image_base)?).ok()).collect()
+    }
+
+    /// The functions that the load configuration lists: those that Control Flow
+    /// Guard lets computed calls go to, where `longjmp` and exceptions may
+    /// arrive, and the handlers that `/SAFESEH` allows (32-bit only). Short
+    /// functions that call nothing have no unwind information.
+    pub fn guarded_functions(&self, b: &[u8]) -> Vec<u32> {
+        let mut found = Vec::new();
+        let Some((at, _)) = self.directory(directory::LOAD_CONFIG) else { return found };
+        // Older linkers write a shorter structure.
+        let size = self.word(b, at).unwrap_or(0);
+        let step = if self.wide { 8 } else { 4 };
+        // Each address may have so many bytes of flags after it.
+        let flags = Some(if self.wide { 144 } else { 88 }).filter(|f| f + 4 <= size).and_then(|f| self.word(b, at + f));
+        let stride = 4 + (flags.unwrap_or(0) >> 28);
+        let tables = if self.wide {
+            [(128, stride), (176, stride), (264, stride), (0, 0)]
+        } else {
+            [(80, stride), (112, stride), (164, stride), (64, 4)]
+        };
+        for (field, stride) in tables.into_iter().filter(|t| t.1 != 0 && t.0 + 2 * step <= size) {
+            let table = self.pointer(b, at + field).and_then(|t| u32::try_from(t.checked_sub(self.image_base)?).ok());
+            let (Some(table), Some(count)) = (table, self.pointer(b, at + field + step)) else { continue };
+            let count = count.min(self.size_of_image as u64 / 4) as u32;
+            found.extend((0..count).map_while(|i| self.word(b, table.checked_add(stride * i)?)));
+        }
+        found
+    }
+
+    /// The functions of the symbol table that GNU linkers leave in a program
+    /// unless they are told not to.
+    fn symbols(&self, b: &[u8]) -> Vec<(u32, String)> {
+        const RECORD: usize = 18;
+        const FUNCTION: u16 = 0x20;
+        let parse = || {
+            let (at, count) = (u32le(b, self.header + 8)? as usize, u32le(b, self.header + 12)? as usize);
+            let table = b.get(at..at.checked_add(count.checked_mul(RECORD)?)?).filter(|_| at != 0)?;
+            let strings = &b[at + table.len()..];
+            let text = |t: &[u8]| t.split(|&c| c == 0).next().map(|t| String::from_utf8_lossy(t).into_owned());
+            let mut found = Vec::new();
+            let mut n = 0;
+            while let Some(s) = table.get(n * RECORD..(n + 1) * RECORD) {
+                n += 1 + s[17] as usize;
+                let section = (u16le(s, 12)? as usize).checked_sub(1).and_then(|i| self.sections.get(i));
+                let Some(section) = section.filter(|_| u16le(s, 14) == Some(FUNCTION)) else { continue };
+                let name = if u32le(s, 0)? == 0 { strings.get(u32le(s, 4)? as usize..).and_then(text) } else { text(&s[..8]) };
+                found.extend(name.map(|name| (section.rva.wrapping_add(u32le(s, 8).unwrap_or(0)), name)));
+            }
+            Some(found)
         };
         parse().unwrap_or_default()
     }
-
     /// Relative addresses of the absolute pointers the loader would adjust.
     pub fn relocations(&self, b: &[u8]) -> Vec<u32> {
         let mut out = Vec::new();
@@ -371,6 +441,7 @@ impl Pe {
         }
         let mut rest: Vec<u32> = self.unwind_entries(b);
         rest.extend(self.guarded_functions(b));
+        rest.extend(self.exception_code(b));
         // Pointers into code that the image holds are callbacks, virtual
         // functions and jump tables.
         for at in self.relocations(b) {
@@ -384,6 +455,8 @@ impl Pe {
         rest.sort_unstable();
         rest.dedup();
         out.extend(rest.into_iter().filter(|&r| self.is_code(r)).map(|r| symbol(r, format!("sub_{r:x}"))));
+        // The last name that an address has counts.
+        out.extend(self.symbols(b).into_iter().filter(|s| self.is_code(s.0)).map(|(rva, name)| symbol(rva, name)));
         out
     }
 
@@ -443,6 +516,27 @@ impl Pe {
             entry: CodeAddr::new(self.image_base + self.entry as u64, mode),
             functions: self.functions(b, mode),
         })
+    }
+}
+
+/// A file as the program sees it in memory, without the headers.
+struct View<'a> {
+    pe: &'a Pe,
+    b: &'a [u8],
+}
+
+impl Memory for View<'_> {
+    fn at(&self, addr: u64) -> Option<&[u8]> {
+        let rva = u32::try_from(addr.checked_sub(self.pe.image_base)?).ok()?;
+        let s = self.pe.section(rva)?;
+        let raw = self.b.get(s.raw_offset as usize..)?;
+        raw.get(..(s.raw_size as usize).min(raw.len()))?.get((rva - s.rva) as usize..).filter(|b| !b.is_empty())
+    }
+    fn is_code(&self, addr: u64) -> bool {
+        addr.checked_sub(self.pe.image_base).and_then(|r| u32::try_from(r).ok()).is_some_and(|r| self.pe.is_code(r))
+    }
+    fn wide(&self) -> bool {
+        self.pe.wide
     }
 }
 

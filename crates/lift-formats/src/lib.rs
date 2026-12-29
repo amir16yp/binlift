@@ -5,6 +5,7 @@
 
 mod elf;
 pub mod pe;
+mod unwind;
 
 pub use elf::Elf;
 pub use pe::PeFile;
