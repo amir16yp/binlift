@@ -222,6 +222,10 @@ pub fn collect(file: &Path, bytes: &[u8], include: &[String], dir: &Path) -> Res
         if let Some(why) = named(relative, &strings, &patterns) {
             chosen.insert(relative.clone(), path.clone());
             report += &format!("{relative}\tthe program has {why:?}\n");
+        } else if relative.contains('/') && matches!(extension.as_str(), "asi" | "m3d" | "flt") {
+            // Plugins are lifted with the program, which searches for them.
+            chosen.insert(relative.clone(), path.clone());
+            report += &format!("{relative}\ta plugin\n");
         }
     }
     for wanted in include {
