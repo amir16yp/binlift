@@ -41,6 +41,7 @@ pub static MACOS32: System = System {
         "win32-shell", "win32/shell.m", "COM and the rest of the shell for 32-bit programs", "-framework Cocoa", "";
         "win32-winmm", "win32/winmm.m" + "win32/audio.m", "winmm and msacm32 for 32-bit programs", "-framework AudioToolbox -framework AVFoundation -framework CoreMIDI -framework CoreAudio -framework GameController", "";
         "win32-dsound", "win32/dsound.m", "DirectSound 8 for 32-bit programs", "-framework AudioToolbox", "";
+        "win32-quartz", "win32/quartz.m", "DirectShow videos, over at once, for 32-bit programs", "", "";
         "win32-ddraw", "win32/ddraw.m", "DirectDraw for 32-bit programs", "", "";
         "win32-opengl", "win32/opengl.m" shares "opengl.m", "OpenGL and WGL for 32-bit programs", "", "";
         "win32-more", "win32/more.c", "what is shared with 64-bit programs", "", "";
@@ -116,6 +117,7 @@ pub static MACOS: System = System {
         "win32-winmm", "win32/winmm.m" + "win32/audio.m", "winmm and msacm32 to AudioToolbox, AVFoundation and CoreMIDI", "-framework AudioToolbox -framework AVFoundation -framework CoreMIDI -framework CoreAudio -framework GameController", "windows";
         "win32-dsound", "win32/dsound.m", "DirectSound 8 to AudioToolbox", "-framework AudioToolbox", "windows";
         "win32-dinput", "win32/dinput.m", "DirectInput 8: the keyboard and the mouse", "", "windows";
+        "win32-quartz", "win32/quartz.m", "DirectShow videos, over at once", "", "windows";
         "win32-ddraw", "win32/ddraw.m", "DirectDraw, drawn by the processor into the window", "", "windows";
     },
     // macOS keeps 0x10_0000_0000 to 0x70_0000_0000 for graphics, and puts

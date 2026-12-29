@@ -282,6 +282,11 @@ impl Walker<'_> {
     /// Compilers put the address of a jump table into one before a loop, and a
     /// call in the loop ends the path that the table is looked for on.
     fn constants_set(&self, w: &Walk) -> BTreeSet<(RegId, u64)> {
+        // Tables are in the image.
+        self.constants(w, |v| self.image.segment(v).is_some())
+    }
+
+    fn constants(&self, w: &Walk, wanted: impl Fn(u64) -> bool) -> BTreeSet<(RegId, u64)> {
         let pointer = |r: RegId| self.arch.registers()[r.0 as usize].ty.bytes() >= 4;
         let sets = |i: &&Lifted| i.pre.iter().chain(&i.body).any(|s| matches!(s, Stmt::SetReg(r, _) if pointer(*r)));
         let mut found = BTreeSet::new();
@@ -290,12 +295,19 @@ impl Walker<'_> {
             alone.run(&Step { insn: i, taken: true });
             for s in i.pre.iter().chain(&i.body) {
                 let Stmt::SetReg(r, _) = s else { continue };
-                // Tables are in the image.
-                let v = alone.reg_constant(*r).filter(|&v| pointer(*r) && self.image.segment(v).is_some());
+                let v = alone.reg_constant(*r).filter(|&v| pointer(*r) && wanted(v));
                 found.extend(v.map(|v| (*r, v)));
             }
         }
         found
+    }
+
+    /// Resolve a jump whose limit is in a register, by each small number that
+    /// a register is set to.
+    fn resolve_limited(&self, w: &Walk, i: &Lifted) -> Vec<Resolved> {
+        let small = self.constants(w, |v| v > 0 && v < 0x100);
+        let resolve = |&(r, v): &(RegId, u64)| self.path_assuming(w, i.at, HashMap::from([(r, v)]), NEAR_PATH).resolve(i);
+        small.iter().filter_map(resolve).filter(|n| n.bounded && !n.constant).collect()
     }
 
     /// Resolve a jump that depends on such a register, if just one of the
@@ -408,6 +420,9 @@ impl Walker<'_> {
                 let near = [NEAR_PATH, 6, 3, 2].into_iter().find_map(|steps| {
                     self.path_assuming(w, i.at, HashMap::new(), steps).resolve(i).filter(admits_more)
                 });
+                // The limit it is checked against may be in a register that
+                // was loaded before those steps.
+                let near = near.or_else(|| self.resolve_limited(w, i).into_iter().filter(admits_more).max_by_key(|n| n.targets.len()));
                 Some(near.unwrap_or(r))
             }
             r => r.or_else(|| self.resolve_assuming(w, i)),
@@ -662,7 +677,8 @@ impl Walker<'_> {
             at % 16 == 0 && self.image.is_executable(at) && (matches!(before, Some(0x90 | 0xc3 | 0xcc)) || after_table)
                 || self.arch.is_prologue(self.image, self.arch.code_pointer(at))
         };
-        // Aligned, with padding before it that follows a return or a jump.
+        // Aligned, with padding before it that follows a return, a jump, or what a
+        // switch picks with: its table, or the small numbers that index it.
         let after_padding = |at: u64| {
             let Some(s) = self.image.segment(at) else { return false };
             let mut n = (at - s.addr) as usize;
@@ -673,7 +689,13 @@ impl Walker<'_> {
             while padding(n) {
                 n -= 1;
             }
-            ends_before(s.addr + n as u64)
+            let picks = n.checked_sub(4).and_then(|from| s.bytes.get(from..n)).is_some_and(|b| b.iter().all(|&b| b < 0x20));
+            // Or the table of addresses of one.
+            let table = [4, 8].iter().all(|&back| {
+                let word = n.checked_sub(back).and_then(|from| s.bytes.get(from..from + 4));
+                word.is_some_and(|w| self.image.is_executable(u32::from_le_bytes(w.try_into().unwrap()) as u64))
+            });
+            picks || table || ends_before(s.addr + n as u64)
         };
         let mut found = Vec::new();
         let mut run: Vec<u64> = Vec::new();
@@ -829,6 +851,18 @@ fn discover_from(arch: &dyn Architecture, image: &Image, opts: &Options) -> Prog
     // that word is taken to be table.
     // Nor is the last word: a function after a table may read as one more.
     let in_table = |w: &Walk| w.insns.keys().any(|a| [a.addr - 4, a.addr, a.addr + 4].iter().all(|&a| within(&runs, a)));
+    // A function that code or data points at can have instructions that read as
+    // a table, as ones that move vectors to and from the stack do. It is still
+    // one if it starts outside every table, right after a return or on a
+    // boundary that padding leads up to.
+    let set_off = |c: CodeAddr| {
+        let Some(s) = image.segment(c.addr) else { return false };
+        let n = (c.addr - s.addr) as usize;
+        let byte = |back: usize| n.checked_sub(back).and_then(|i| s.bytes.get(i)).copied();
+        let returned = byte(1) == Some(0xc3) || byte(3) == Some(0xc2) && byte(1) == Some(0);
+        let padded = c.addr % 16 == 0 && matches!(byte(1), Some(0x90 | 0xcc));
+        matches!(arch.isa(), Isa::X86 | Isa::X86_64) && (returned || padded) && !within(&runs, c.addr)
+    };
     // Constants that instructions read from among the code.
     let mut pools = Vec::new();
     // The functions there were before any guessing.
@@ -858,7 +892,7 @@ fn discover_from(arch: &dyn Architecture, image: &Image, opts: &Options) -> Prog
                     continue;
                 }
                 let t = walker.walk(c, &functions);
-                if t.hit_undefined || t.unlikely || in_table(&t) {
+                if t.hit_undefined || t.unlikely || in_table(&t) && !set_off(c) {
                     rejected.insert(c);
                 } else {
                     work.push(c);
@@ -885,7 +919,7 @@ fn discover_from(arch: &dyn Architecture, image: &Image, opts: &Options) -> Prog
                     let w = walker.walk(c, &functions);
                     // Code can read like a table by chance, so one that opens as
                     // functions do is believed.
-                    if !w.hit_undefined && (!in_table(&w) || arch.is_prologue(image, c)) {
+                    if !w.hit_undefined && (!in_table(&w) || arch.is_prologue(image, c) || set_off(c)) {
                         work.push(c);
                     }
                 }

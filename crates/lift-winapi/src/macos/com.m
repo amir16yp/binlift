@@ -17,10 +17,11 @@
 #import <Foundation/Foundation.h>
 
 #ifndef BL32
-// DirectDraw and DirectSound make these themselves, in place of those here, when
-// the program uses them.
+// DirectDraw, DirectSound and DirectShow make these themselves, in place of
+// those here, when the program uses them.
 __attribute__((weak)) int bl_ddraw_instance(const uint32_t *class, const uint32_t *interface, uint64_t *to) { return (int)0x80040154; }
 __attribute__((weak)) int bl_dsound_instance(uint32_t class, uint64_t *to) { return (int)0x80040154; }
+__attribute__((weak)) int bl_quartz_instance(uint32_t class, const void *interface, uint64_t *to) { return (int)0x80040154; }
 #endif
 int w_CoCreateInstance(const void *class, void *outer, int context, const void *interface, stored *to) {
     if (to) *to = 0;
@@ -28,6 +29,8 @@ int w_CoCreateInstance(const void *class, void *outer, int context, const void *
     // DirectDraw, DirectDraw7 and the clipper.
     uint32_t first = class ? *(const uint32_t *)class : 0;
     if (to && (first == 0xd7b70ee0 || first == 0x3c305196 || first == 0x593817a0)) return bl_ddraw_instance(class, interface, to);
+    // DirectShow's graph of filters.
+    if (to && (first == 0xe436ebb3 || first == 0xe436ebb8)) return bl_quartz_instance(first, interface, to);
     // DirectSound's.
     if (to) return bl_dsound_instance(first, to);
 #endif

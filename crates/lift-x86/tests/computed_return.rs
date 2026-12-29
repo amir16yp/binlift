@@ -26,6 +26,9 @@ fn past_the_call() {
     ]);
     let x86 = X86::new(Level::Skylake, lift_x86::MODE_32);
     assert_eq!(x86.address_taken(&stub, CodeAddr::new(0, lift_x86::MODE_32)), Some(5 + 0x18));
+    // Jumped to instead: CALL $+5; NOP; ADD DWORD [ESP], 0x10; SAR ECX, 0; JMP
+    let jumped = Bytes(&[0xe8, 0, 0, 0, 0, 0x90, 0x81, 0x04, 0x24, 0x10, 0, 0, 0, 0xc1, 0xf9, 0x00, 0xe9, 0, 1, 0, 0]);
+    assert_eq!(x86.address_taken(&jumped, CodeAddr::new(0, lift_x86::MODE_32)), Some(5 + 0x10));
     // A call that only reads where it is takes no address.
     let here = Bytes(&[0xe8, 0, 0, 0, 0, 0x58, 0xc3]);
     assert_eq!(x86.address_taken(&here, CodeAddr::new(0, lift_x86::MODE_32)), None);

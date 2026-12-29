@@ -644,7 +644,12 @@ int w_GetClipCursor(rect *to) {
 }
 int w_SetCursorPos(int x, int y) {
     if (getenv("BINLIFT_HIDDEN")) return 1;
-    bool steer = shown < 0 && NSApp.isActive;
+    // Once is only a placing, as games do when their menu opens: the cursor is
+    // left free, and messages say where it is. Again straight after is steering.
+    static double last;
+    double at = now();
+    bool steer = shown < 0 && NSApp.isActive && (steered || at - last < 0.25);
+    last = at;
     if (!steer || !steered) warp(x, y);
     put = (point){x, y}, put_at[0] = motion[0], put_at[1] = motion[1];
     if (steer && !steered) {
@@ -1134,6 +1139,17 @@ static bool exclusive;
 static void hold_mouse(bool held_) {
     static bool is;
     if (is == held_ || getenv("BINLIFT_HIDDEN")) return;
+    NSWindow *front = NSApp.keyWindow;
+    if (held_ && front) {
+        NSPoint at = NSEvent.mouseLocation;
+        NSRect inside = [front contentRectForFrameRect:front.frame];
+        // On the title bar the mouse is left alone, to move or close the
+        // window with: it is taken on a click in the picture.
+        if (NSPointInRect(at, front.frame) && !NSPointInRect(at, inside)) return;
+        // Elsewhere it is brought over the window, or a click would leave it.
+        if (!NSPointInRect(at, inside))
+            CGWarpMouseCursorPosition(CGPointMake(NSMidX(inside), NSScreen.screens.firstObject.frame.size.height - NSMidY(inside)));
+    }
     is = held_;
     CGAssociateMouseAndMouseCursorPosition(!held_);
     if (held_) [NSCursor hide];
@@ -1227,11 +1243,11 @@ static struct window *child_at(struct window *w, int x, int y) {
 - (void)mouseDragged:(NSEvent *)e { moved_by(e); [self mouse:e message:WM_MOUSEMOVE extra:0]; }
 - (void)rightMouseDragged:(NSEvent *)e { moved_by(e); [self mouse:e message:WM_MOUSEMOVE extra:0]; }
 - (void)otherMouseDragged:(NSEvent *)e { moved_by(e); [self mouse:e message:WM_MOUSEMOVE extra:0]; }
-- (void)mouseDown:(NSEvent *)e { [self mouse:e message:0x201 extra:0]; }
+- (void)mouseDown:(NSEvent *)e { hold_mouse(exclusive || steered); [self mouse:e message:0x201 extra:0]; }
 - (void)mouseUp:(NSEvent *)e { [self mouse:e message:0x202 extra:0]; }
-- (void)rightMouseDown:(NSEvent *)e { [self mouse:e message:0x204 extra:0]; }
+- (void)rightMouseDown:(NSEvent *)e { hold_mouse(exclusive || steered); [self mouse:e message:0x204 extra:0]; }
 - (void)rightMouseUp:(NSEvent *)e { [self mouse:e message:0x205 extra:0]; }
-- (void)otherMouseDown:(NSEvent *)e { [self mouse:e message:0x207 extra:0]; }
+- (void)otherMouseDown:(NSEvent *)e { hold_mouse(exclusive || steered); [self mouse:e message:0x207 extra:0]; }
 - (void)otherMouseUp:(NSEvent *)e { [self mouse:e message:0x208 extra:0]; }
 - (void)mouseExited:(NSEvent *)e {
     if (tracked) w_PostMessageW(tracked, WM_MOUSELEAVE, 0, 0);
@@ -1805,6 +1821,27 @@ int64_t w_SetWindowLongPtrW(uint64_t h, int n, int64_t v) {
     return old;
 }
 int w_GetWindowLongW(uint64_t h, int n) { return (int)w_GetWindowLongPtrW(h, n); }
+// For a program that takes the whole screen with a picture of this size. One
+// that is smaller than the screen is put in a window of its own, in the middle,
+// which can be moved, closed and put away. The size is that of what is drawn on,
+// to which the frame is added: programs refuse to draw on less than they asked
+// for.
+void w_fill_screen(uint64_t h, int width, int height) {
+    struct window *w = get(h);
+    if (!w) return;
+    int across = w_GetSystemMetrics(0), down_ = w_GetSystemMetrics(1);
+    bool smaller = width < across || height < down_, framed = (w->style & 0xc00000) == 0xc00000;
+    if (smaller && !framed) w_SetWindowLongPtrW(h, -16, w->style | 0x00ca0000);   // a title, its menu and minimizing
+    rect outer, inner;
+    w_GetWindowRect(h, &outer);
+    w_GetClientRect(h, &inner);
+    int wide = width + (outer.right - outer.left) - inner.right;
+    int tall = height + (outer.bottom - outer.top) - inner.bottom;
+    // It is placed when it gets its frame; after that it stays where it was moved.
+    w_SetWindowPos(h, 0, smaller ? MAX(0, (across - wide) / 2) : 0, smaller ? MAX(0, (down_ - tall) / 2) : 0, wide, tall,
+                   smaller && framed ? 0x16 : 0x14);
+    w_ShowWindow(h, 5);
+}
 int w_SetWindowLongW(uint64_t h, int n, int v) {
     struct window *w = get(h);
     if (w && n >= 0 && n + 4 <= w->class->extra) {

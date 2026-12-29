@@ -1,16 +1,35 @@
 //! The semantics against the CPU this runs on: each instruction of
 //! `cpu/instructions.asm` is executed natively and interpreted from its IR,
 //! from the same random state, and the results compared.
-#![cfg(all(windows, target_arch = "x86_64"))]
+//!
+//! On an Apple Silicon Mac, Rosetta is that CPU:
+//! `cargo test -p lift-x86 --test cpu --target x86_64-apple-darwin`
+#![cfg(all(any(windows, target_os = "macos"), target_arch = "x86_64"))]
 
 use lift_core::eval::{Evaluator, Host, Next};
 use lift_core::{Architecture, CodeAddr, CodeSource, RegId, Ty};
 use lift_x86::{State, LONG_MODE, MODE_64};
 use std::process::Command;
 
-#[link(name = "kernel32")]
-extern "system" {
-    fn VirtualAlloc(address: *mut u8, size: usize, kind: u32, protect: u32) -> *mut u8;
+/// Fresh pages that can be written and run.
+#[cfg(windows)]
+fn executable(size: usize) -> *mut u8 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn VirtualAlloc(address: *mut u8, size: usize, kind: u32, protect: u32) -> *mut u8;
+    }
+    // SAFETY: a new allocation; reserved, committed, all access.
+    unsafe { VirtualAlloc(std::ptr::null_mut(), size, 0x3000, 0x40) }
+}
+
+#[cfg(target_os = "macos")]
+fn executable(size: usize) -> *mut u8 {
+    extern "C" {
+        fn mmap(address: *mut u8, size: usize, protect: i32, flags: i32, file: i32, offset: i64) -> *mut u8;
+    }
+    // SAFETY: a new private anonymous mapping, all access.
+    let memory = unsafe { mmap(std::ptr::null_mut(), size, 7, 0x1002, -1, 0) };
+    if memory as isize == -1 { std::ptr::null_mut() } else { memory }
 }
 
 const CODE_SIZE: usize = 0x1_0000;
@@ -21,6 +40,7 @@ const CONTEXT_SIZE: usize = 768 + 16 * 32;
 /// Arithmetic flags and DF.
 const FLAGS: u64 = 0xcd5;
 const ROUNDS: usize = 600;
+const ROSETTA_LACKS: &[&str] = &["adcx", "adox"];
 
 struct Rng(u64);
 
@@ -444,6 +464,11 @@ fn compare(line: &str, before: &Machine, real: &Machine, ours: &Machine) -> Vec<
         ["f2xm1", "fyl2x", "fptan", "fpatan", "fsin", "fcos"].iter().any(|p| line.starts_with(p));
     for i in 0..8 {
         let same = real.st[i] == ours.st[i] || approximate && close(real.st[i], ours.st[i]);
+        // Rosetta has one NaN of its own, and forgets what an emptied
+        // register held.
+        let nan = |v: (u64, u16)| v.1 & 0x7fff == 0x7fff && v.0 << 1 != 0;
+        let empty = real.tags & ours.tags & 1 << ((real.status >> 11) as usize + i) % 8 == 0;
+        let same = same || cfg!(target_os = "macos") && (empty || nan(real.st[i]) && nan(ours.st[i]));
         // Empty registers hold nothing anyone can see, but MMX does.
         if !same {
             out.push(format!("st{i} {:x?} != {:x?} (was {:x?})", ours.st[i], real.st[i], before.st[i]));
@@ -477,8 +502,7 @@ fn instructions_match_the_cpu() {
         return;
     };
     assert!(bytes.len() <= CODE_SIZE);
-    // SAFETY: a fresh allocation of committed, writable and executable pages.
-    let memory = unsafe { VirtualAlloc(std::ptr::null_mut(), BUFFER + BUFFER_SIZE, 0x3000, 0x40) };
+    let memory = executable(BUFFER + BUFFER_SIZE);
     assert!(!memory.is_null());
     // SAFETY: the allocation is larger than the code.
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), memory, bytes.len()) };
@@ -488,6 +512,12 @@ fn instructions_match_the_cpu() {
     let mut failures = Vec::new();
     for (n, line) in lines.iter().enumerate() {
         if only.as_ref().is_some_and(|o| !line.starts_with(o.as_str())) {
+            continue;
+        }
+        // What Rosetta does not have traps there.
+        // Nor does it keep MMX registers where the x87 ones are saved.
+        let mmx = *line == "emms" || line.split([' ', ',', '[']).any(|w| w.len() == 3 && w.starts_with("mm"));
+        if cfg!(target_os = "macos") && (mmx || ROSETTA_LACKS.contains(&line.split(' ').next().unwrap())) {
             continue;
         }
         if std::env::var_os("LIFT_X86_TRACE").is_some() {

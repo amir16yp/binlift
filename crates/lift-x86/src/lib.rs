@@ -135,8 +135,9 @@ pub static I8086: X86 = X86::new(Level::I8086, MODE_REAL);
 impl X86 {
     /// Where a routine comes back to that is entered by calling the next
     /// instruction, moves the return address that this pushed further on, and
-    /// returns to somewhere else: `CALL $+5; ...; ADD [rSP+4], n; RET`.
-    /// Protections hide calls to the system like this, so that the address after
+    /// returns to somewhere else: `CALL $+5; ...; ADD [rSP+4], n; RET`. Or the
+    /// address is left on top, for a function that is jumped to to return to:
+    /// `CALL $+5; ...; ADD [rSP], n; JMP f`. Protections hide calls to the system like this, so that the address after
     /// them appears nowhere.
     fn computed_return(&self, code: &dyn CodeSource, call: &insn::Insn) -> Option<u64> {
         let next = call.addr + call.len as u64;
@@ -144,16 +145,20 @@ impl X86 {
         if !calls_next || !matches!(self.mode, MODE_32 | MODE_64) {
             return None;
         }
+        // How far on, and whether what was moved is on top of the stack.
         let (mut at, mut skip) = (next, None);
         for _ in 0..MAX_STUB {
             let i = decode(self.level, code, at, call.mode)?;
             match i.op {
-                Op::Ret => return skip.map(|n| next.wrapping_add(n)),
+                Op::Ret => return skip.map(|(n, _)| next.wrapping_add(n)),
+                Op::Jmp if matches!(i.args().next(), Some(Arg::Rel(_))) => {
+                    return skip.filter(|&(_, top)| top).map(|(n, _)| next.wrapping_add(n));
+                }
                 Op::Call | Op::Jmp | Op::Jcc => return None,
                 Op::Add if i.has_arg(1) => {
                     if let (Arg::Mem(m), Arg::Imm(n, _)) = (i.arg(0), i.arg(1)) {
                         if m.base == Some(RSP) && m.index.is_none() {
-                            skip = Some(n);
+                            skip = Some((n, m.disp == 0));
                         }
                     }
                 }

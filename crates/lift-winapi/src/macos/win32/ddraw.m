@@ -28,6 +28,7 @@ extern int w_GetClientRect(uint64_t, rect *);
 extern int w_ClientToScreen(uint64_t, point *);
 extern int w_SetWindowPos(uint64_t, uint64_t, int, int, int, int, uint32_t);
 extern int w_ShowWindow(uint64_t, int);
+extern void w_fill_screen(uint64_t, int, int);
 
 #define OK 0
 #define E_NOINTERFACE_ 0x80004002
@@ -1735,8 +1736,7 @@ int x_draw_RestoreDisplayMode(struct face *f) {
 }
 static void fit(const struct draw *d) {
     if (!d->window || !(d->level & 0x10) || !mode.set) return;
-    w_SetWindowPos(d->window, 0, 0, 0, mode.width, mode.height, 0x14);
-    w_ShowWindow(d->window, 5);
+    w_fill_screen(d->window, mode.width, mode.height);
 }
 //= i32 IDirectDraw_SetCooperativeLevel|IDirectDraw2_SetCooperativeLevel|IDirectDraw4_SetCooperativeLevel|IDirectDraw7_SetCooperativeLevel(ptr, i64, i32) = x_draw_SetCooperativeLevel
 int x_draw_SetCooperativeLevel(struct face *f, guest window, uint32_t level) {

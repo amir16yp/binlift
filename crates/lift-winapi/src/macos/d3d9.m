@@ -1652,20 +1652,8 @@ static void defaults(struct device *d) {
 // There is no changing the screen's mode: a program that asks for the whole
 // screen gets a window of the size that it asked for.
 static void fit(const struct device *d, const struct present *p) {
-    extern int w_SetWindowPos(uint64_t, uint64_t, int, int, int, int, uint32_t);
-    extern int w_ShowWindow(uint64_t, int);
-    extern int w_GetWindowRect(uint64_t, rect *);
-    extern int w_GetClientRect(uint64_t, rect *);
-    if (p->windowed || !d->window || !p->width || !p->height) return;
-    // The size is that of what is drawn on, to which its frame is added:
-    // programs refuse to draw on less than they asked for.
-    rect outer, inner;
-    w_GetWindowRect(d->window, &outer);
-    w_GetClientRect(d->window, &inner);
-    int width = p->width + (outer.right - outer.left) - inner.right;
-    int height = p->height + (outer.bottom - outer.top) - inner.bottom;
-    w_SetWindowPos(d->window, 0, 0, 0, width, height, 0x16);   // only its size
-    w_ShowWindow(d->window, 5);
+    extern void w_fill_screen(uint64_t, int, int);
+    if (!p->windowed && d->window && p->width && p->height) w_fill_screen(d->window, p->width, p->height);
 }
 int w_IDirect3D9_CreateDevice(struct object *f, uint32_t adapter, uint32_t type, handle focus, uint32_t flags, struct present *p, struct device **to) {
     struct device *d = object_new(sizeof *d, DEVICE, device_table());

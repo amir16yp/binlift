@@ -439,8 +439,24 @@ extern const uint64_t module_count __asm("_bl.module_count");
 extern const struct { const char *name; uint32_t module, ordinal, at; } module_exports[] __asm("_bl.module_exports");
 extern const uint64_t module_export_count __asm("_bl.module_export_count");
 static struct { int users; bool used; } module_state[64];
+uint32_t bl_module_open(const char *name) __asm("_bl32.module_open");
+int bl_module_close(uint32_t handle) __asm("_bl32.module_close");
 
 static guest import_value(const void *value);
+static int module_of(uint32_t address);
+// Start or free each module that module i imports from, as Windows does with a
+// DLL's own DLLs: they are ready before it is.
+static void needed(int i, bool open) {
+    bool done[64] = {false};
+    for (uint64_t k = 0; k < import_count; k++) {
+        if ((uint32_t)imports[k].slot - modules[i].base >= modules[i].size || (uintptr_t)imports[k].value >> 32) continue;
+        int j = module_of((uintptr_t)imports[k].value);
+        if (j < 0 || j == i || done[j]) continue;
+        done[j] = true;
+        if (open) bl_module_open(modules[j].name);
+        else bl_module_close(modules[j].base);
+    }
+}
 static int module_of(uint32_t address) {
     for (uint64_t i = 0; i < module_count && i < 64; i++)
         if (address - modules[i].base < modules[i].size) return i;
@@ -479,6 +495,7 @@ uint32_t bl_module_open(const char *name) {
     if (!module_state[i].users++) {
         if (module_state[i].used) restore(i);
         module_state[i].used = true;
+        needed(i, true);
         if (modules[i].entry && !(uint32_t)bl_callback(bl_cpu, modules[i].entry, modules[i].base, 1, 0, 0)) {
             module_state[i].users = 0;
             return 0;
@@ -490,8 +507,10 @@ int bl_module_close(uint32_t handle) __asm("_bl32.module_close");
 int bl_module_close(uint32_t handle) {
     int i = module_of(handle);
     if (i < 0) return 0;
-    if (module_state[i].users && !--module_state[i].users && modules[i].entry)
-        bl_callback(bl_cpu, modules[i].entry, modules[i].base, 0, 0, 0);
+    if (module_state[i].users && !--module_state[i].users) {
+        if (modules[i].entry) bl_callback(bl_cpu, modules[i].entry, modules[i].base, 0, 0, 0);
+        needed(i, false);
+    }
     return 1;
 }
 // The export of a name, or of the number if the name is below 0x10000.
