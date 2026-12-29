@@ -3356,7 +3356,10 @@ fn draw(primitive: u32, mut vertices: Vec<Vertex>, indices: Vec<u32>) {
     let units = given.as_ref().map_or(units, |p| p.code.coordinates().map(|unit| (unit, usize::MAX)).collect());
 
     // The format: a position, a normal, a color and coordinates.
-    let (mut format, mut words) = (2 | 0x40, 4);
+    // Points that are infinitely far, as those of skies and of shadows, keep
+    // their fourth part: the place of the matrix must not move them.
+    let far = vertices.iter().any(|v| v.w == 0.0);
+    let (mut format, mut words) = if far { (0x4002 | 0x40, 5) } else { (2 | 0x40, 4) };
     if lit {
         (format, words) = (format | 0x10, words + 3);
     }
@@ -3407,6 +3410,10 @@ fn draw(primitive: u32, mut vertices: Vec<Vertex>, indices: Vec<u32>) {
     let mut w = head(primitive, indices.len(), list.len(), total, words);
     for v in each {
         w.extend(v.position.map(f32::to_bits));
+        if far {
+            // The others were divided by it already.
+            w.push(if v.w == 0.0 { 0 } else { 1f32.to_bits() });
+        }
         if lit {
             w.extend(v.normal.map(f32::to_bits));
         }

@@ -246,13 +246,24 @@ async function start() {
     send(1, 27, 27, 1);
     setTimeout(() => send(2, 27, 27, 1), 80);
   });
-  canvas.addEventListener("pointermove", (e) => {
-    if (document.pointerLockElement === canvas) send(8, e.movementX, e.movementY, buttons(e));
-    else send(3, ...at(e), buttons(e));
-  });
   // The program looks at the buttons once a picture, so a tap is held for long
   // enough to be seen.
   const pressed = [];
+  const press = (e) => {
+    pressed[e.button] = performance.now();
+    send(4, ...at(e), e.button);
+  };
+  const release = (e) => {
+    const where = at(e), button = e.button;
+    setTimeout(() => send(5, ...where, button), Math.max(0, pressed[button] + 80 - performance.now()));
+  };
+  canvas.addEventListener("pointermove", (e) => {
+    if (document.pointerLockElement === canvas) send(8, e.movementX, e.movementY, buttons(e));
+    else send(3, ...at(e), buttons(e));
+    // Only the first button that goes down and the last that comes up have
+    // events of their own: those between are said with a movement.
+    if (e.button >= 0) (e.buttons & [1, 4, 2, 8, 16][e.button] ? press : release)(e);
+  });
   canvas.addEventListener("pointerdown", (e) => {
     sound.resume();
     if (wanted && e.pointerType === "mouse" && document.pointerLockElement !== canvas) {
@@ -260,13 +271,9 @@ async function start() {
       Promise.resolve(canvas.requestPointerLock()).catch(() => {});
     }
     if (document.pointerLockElement !== canvas) canvas.setPointerCapture(e.pointerId);
-    pressed[e.button] = performance.now();
-    send(4, ...at(e), e.button);
+    press(e);
   });
-  canvas.addEventListener("pointerup", (e) => {
-    const where = at(e), button = e.button;
-    setTimeout(() => send(5, ...where, button), Math.max(0, pressed[button] + 80 - performance.now()));
-  });
+  canvas.addEventListener("pointerup", release);
   canvas.addEventListener("wheel", (e) => { send(6, (e.deltaY < 0 ? 120 : -120) & 0xffff, ...at(e)); e.preventDefault(); }, { passive: false });
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
   addEventListener("blur", () => send(7, 0));

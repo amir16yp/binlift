@@ -338,7 +338,16 @@ pub extern "C" fn x_GetModuleFileNameA(module: i64, to: u32, capacity: u32) -> i
     let file = rt::module_file(module as u32).unwrap_or_else(|| "game.exe".into());
     let name = format!("{FOLDER}\\{file}");
     put_str(to, capacity, name.as_bytes());
-    name.len() as i32
+    cut(name.len() as u32, capacity) as i32
+}
+
+/// What a call that copies a name answers when it did not fit.
+fn cut(length: u32, capacity: u32) -> u32 {
+    if length < capacity {
+        return length;
+    }
+    set_error(122);
+    capacity
 }
 
 // ---- Modules -----------------------------------------------------------------
@@ -613,8 +622,8 @@ pub extern "C" fn x_GetCurrentThreadId() -> i32 {
 }
 //= i64 CreateThread(ptr, i32, i32, i32, i32, ptr)
 #[no_mangle]
-pub extern "C" fn x_CreateThread(_sa: u32, _stack: u32, start: u32, parameter: u32, flags: u32, id_to: u32) -> i64 {
-    let id = spawn(start, parameter, flags & 4 != 0);
+pub extern "C" fn x_CreateThread(_sa: u32, stack: u32, start: u32, parameter: u32, flags: u32, id_to: u32) -> i64 {
+    let id = spawn(start, parameter, flags & 4 != 0, stack);
     put(id_to, id);
     add(Object::Thread(id))
 }
@@ -1317,7 +1326,8 @@ fn put_wide(to: u32, capacity: u32, text: &str) -> u32 {
 #[no_mangle]
 pub extern "C" fn x_GetModuleFileNameW(module: i64, to: u32, capacity: u32) -> i32 {
     let file = rt::module_file(module as u32).unwrap_or_else(|| "game.exe".into());
-    put_wide(to, capacity, &format!("{FOLDER}\\{file}")) as i32
+    let length = put_wide(to, capacity, &format!("{FOLDER}\\{file}"));
+    cut(length, capacity) as i32
 }
 
 //= ptr GetCommandLineW()

@@ -54,7 +54,7 @@ pub fn now() -> f64 {
 /// Have the thread look at what there is to do, which it begins if need be.
 pub fn work() {
     if timers().thread == 0 {
-        let id = spawn(named("binlift_media"), 0, false);
+        let id = spawn(named("binlift_media"), 0, false, 0);
         timers().thread = id;
         // The program does not wait for its end.
         core().threads.iter_mut().filter(|t| t.id == id).for_each(|t| t.own = false);

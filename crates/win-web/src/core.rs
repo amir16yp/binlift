@@ -109,6 +109,8 @@ pub struct Thread {
     pub suspended: i32,
     /// Whether the program made it, which ends with the last of these.
     pub own: bool,
+    /// How much stack the program asked for when it made it.
+    asked: u32,
     /// The stack of the runtime's own code in this thread.
     stack: Vec<u8>,
 }
@@ -550,9 +552,11 @@ fn start_thread(index: usize) -> *mut State {
     let cpu = lift_x86::helpers::x86_state_new(0);
     let base = core().image_base;
     // The first thread has as much as the program's header asks for: games keep
-    // whole files on their stacks. Others get less, as each takes it at once.
+    // whole files on their stacks. Others get less, as each takes it at once,
+    // unless the program asks for more.
     let asked = read::<u32>(base + read::<u32>(base + 0x3c) + 24 + 72);
-    let size = if index == 0 { asked.clamp(0x10_0000, 0x200_0000).next_multiple_of(0x1_0000) } else { 0x10_0000 };
+    let asked = if index == 0 { asked } else { current().asked };
+    let size = asked.clamp(0x10_0000, 0x200_0000).next_multiple_of(0x1_0000);
     let stack = memory().pages(0, size);
     let teb = memory().pages(0, 0x10000);
     if stack == 0 || teb == 0 {
@@ -613,13 +617,15 @@ fn new_thread(start: u32, parameter: u32, suspended: bool) -> Thread {
         code: 259,
         suspended: suspended as i32,
         own: true,
+        asked: 0,
         stack: Vec::new(),
     }
 }
 
 /// Start a thread of the program; returns its id.
-pub fn spawn(start: u32, parameter: u32, suspended: bool) -> u32 {
+pub fn spawn(start: u32, parameter: u32, suspended: bool, asked: u32) -> u32 {
     let mut t = new_thread(start, parameter, suspended);
+    t.asked = asked;
     t.stack = vec![0; 1 << 20];
     let top = (t.stack.as_mut_ptr() as usize + t.stack.len()) & !15;
     let id = t.id;

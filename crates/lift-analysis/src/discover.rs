@@ -816,8 +816,16 @@ impl Walker<'_> {
         found.extend(self.exception_code());
         found.extend(self.virtual_methods());
         // The C library has the cases of each function of the x87, among them
-        // those for infinity, right after the function's name and unaligned.
-        for table in named.iter().flat_map(|&a| a..a + 32).filter(|a| a % 4 != 0) {
+        // those for infinity, right after the function's name: often unaligned,
+        // and where not, 16 bytes past the length that begins the name.
+        let byte = |a: u64| self.image.read(a, Ty::I8).unwrap_or(0);
+        let math = |a: u64| {
+            let n = byte(a);
+            (2..=14).contains(&n) && (1..=n).all(|i| (byte(a + i) as u8).is_ascii_alphanumeric()) && byte(a + n + 1) == 0
+        };
+        let unaligned = named.iter().flat_map(|&a| a..a + 32).filter(|a| a % 4 != 0);
+        let aligned = named.iter().filter(|&&a| math(a)).map(|&a| a + 16).filter(|a| a % 4 == 0);
+        for table in unaligned.chain(aligned) {
             const ENOUGH: usize = 3;
             let cases: Vec<u64> = slots(table).take(64).collect();
             if cases.len() >= ENOUGH && cases.iter().any(|&w| begins(w)) {

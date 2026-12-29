@@ -35,6 +35,8 @@ struct User {
     queue: VecDeque<Message>,
     /// By virtual key: whether it is down, and whether it was since asked.
     keys: Vec<(bool, bool)>,
+    /// Which have been pressed an odd number of times.
+    toggled: Vec<bool>,
     /// By scan code, those of the second set 128 further: whether it is down.
     scans: Vec<bool>,
     cursor: (i32, i32),
@@ -55,7 +57,7 @@ struct User {
 }
 
 fn user() -> &'static mut User {
-    global!(USER: User = User { keys: vec![(false, false); 256], scans: vec![false; 256], next: 0x2_0000, registry: folders(), ..Default::default() })
+    global!(USER: User = User { keys: vec![(false, false); 256], scans: vec![false; 256], toggled: vec![false; 256], next: 0x2_0000, registry: folders(), ..Default::default() })
 }
 
 fn ticks() -> u32 {
@@ -133,6 +135,15 @@ fn place(x: u32, y: u32) -> u32 {
     (u.cursor.1 as u32) << 16 | (u.cursor.0 as u32 & 0xffff)
 }
 
+/// What a message of the mouse says is held: its buttons, shift and control.
+fn mouse_keys() -> u32 {
+    let keys = &user().keys;
+    [(1, 1), (2, 2), (0x10, 4), (0x11, 8), (4, 0x10), (5, 0x20), (6, 0x40)]
+        .into_iter()
+        .filter(|&(vk, _)| keys[vk].0)
+        .fold(0, |all, (_, flag)| all | flag)
+}
+
 /// Take what the page has seen of the keyboard and the mouse.
 pub fn pump() {
     if user().held && !warping(user()) {
@@ -151,6 +162,9 @@ pub fn pump() {
                 let key = &mut user().keys[vk];
                 let was = key.0;
                 *key = (down, key.1 || down);
+                if down && !was {
+                    user().toggled[vk] ^= true;
+                }
                 let (scan, second) = (e[3] & 0x7f, e[3] >> 8 & 1);
                 if scan != 0 {
                     let code = (scan | second << 7) as u8;
@@ -173,7 +187,7 @@ pub fn pump() {
             }
             3 => {
                 let at = place(e[1], e[2]);
-                post(window, 0x200, e[3], at);
+                post(window, 0x200, e[3] | mouse_keys() & 0xc, at);
             }
             // How far it moved, while the page holds it.
             8 => {
@@ -185,24 +199,28 @@ pub fn pump() {
                 u.seen = None;
                 u.cursor = ((u.cursor.0 + x).clamp(0, w - 1), (u.cursor.1 + y).clamp(0, h - 1));
                 let at = place(u32::MAX, u32::MAX);
-                post(window, 0x200, e[3], at);
+                post(window, 0x200, e[3] | mouse_keys() & 0xc, at);
             }
             4 | 5 => {
                 let down = e[0] == 4;
                 let at = place(e[1], e[2]);
-                let (message, vk) = match e[3] {
-                    1 => (0x207, 4),
-                    2 => (0x204, 2),
-                    _ => (0x201, 1),
+                // The page counts the buttons as left, middle, right and the two
+                // at the side, which share a message and are told apart in it.
+                let (message, vk, side) = match e[3] {
+                    1 => (0x207, 4, 0),
+                    2 => (0x204, 2, 0),
+                    3 => (0x20b, 5, 1),
+                    4 => (0x20b, 6, 2),
+                    _ => (0x201, 1, 0),
                 };
                 let key = &mut user().keys[vk];
                 *key = (down, key.1 || down);
-                post(window, message + !down as u32, down as u32, at);
+                post(window, message + !down as u32, side << 16 | mouse_keys(), at);
             }
             6 => {
                 user().moved[2] += e[1] as u16 as i16 as i32;
                 let at = place(e[2], e[3]);
-                post(window, 0x20a, e[1] << 16, at);
+                post(window, 0x20a, e[1] << 16 | mouse_keys(), at);
             }
             7 => {
                 if e[1] == 0 {
@@ -594,13 +612,21 @@ pub extern "C" fn x_KillTimer(window: u32, id: u32) -> i32 {
 // ---- Input ---------------------------------------------------------------------
 
 //= i16 GetAsyncKeyState(i32) = x_GetAsyncKeyState
-//= i16 GetKeyState(i32) = x_GetAsyncKeyState
 #[no_mangle]
 pub extern "C" fn x_GetAsyncKeyState(key: i32) -> i32 {
     pump();
     let k = &mut user().keys[key as usize & 255];
     let was = std::mem::replace(&mut k.1, false);
     (if k.0 { -32768 } else { 0 }) | was as i32
+}
+//= i16 GetKeyState(i32)
+#[no_mangle]
+pub extern "C" fn x_GetKeyState(key: i32) -> i32 {
+    pump();
+    // Whether it is down, and whether it has been pressed an odd number of
+    // times, as the lock keys show. Nothing is taken from GetAsyncKeyState.
+    let vk = key as usize & 255;
+    (if user().keys[vk].0 { -32768 } else { 0 }) | user().toggled[vk] as i32
 }
 //= i32 GetCursorPos(ptr)
 #[no_mangle]

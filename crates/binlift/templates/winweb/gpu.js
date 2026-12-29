@@ -751,7 +751,9 @@ class Gpu {
         out.position = vec4f(x * w, y * w, p.z * w, w);
         let eye = vec3f(0.0);`);
     } else {
-      lines.push(`let world = u.world * vec4f(${have.position}.xyz, 1.0);
+      // A position with four parts, as OpenGL has them, is taken as it is.
+      const at = layout.position?.format === "float32x4" ? have.position : `vec4f(${have.position}.xyz, 1.0)`;
+      lines.push(`let world = u.world * ${at};
         let eye = (u.view * world).xyz;
         out.position = u.projection * (u.view * world);`);
     }
