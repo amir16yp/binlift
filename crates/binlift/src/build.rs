@@ -340,12 +340,14 @@ cp "$root"/page/* "$output"/"#
 }
 
 /// The page that runs a Windows program in a browser.
-const WINWEB_PAGE: [(&str, &str); 6] = [
+const WINWEB_PAGE: [(&str, &str); 8] = [
     ("index.html", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/templates/winweb/index.html"))),
     ("page.js", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/templates/winweb/page.js"))),
     ("worker.js", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/templates/winweb/worker.js"))),
     ("audio.js", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/templates/winweb/audio.js"))),
     ("gpu.js", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/templates/winweb/gpu.js"))),
+    ("shader9.js", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/templates/winweb/shader9.js"))),
+    ("d3d9.js", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/templates/winweb/d3d9.js"))),
     ("sw.js", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/templates/winweb/sw.js"))),
 ];
 const WINWEB_SH: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/templates/winweb/build-web.sh"));
@@ -369,8 +371,36 @@ pub fn install_web_port(dir: &Path, program: &str, custom: Option<&Path>) -> Res
     for (file, text) in WINWEB_PAGE {
         fs::write(dir.join("page").join(file), text.replace("@NAME@", program))?;
     }
-    write_shell(&dir.join("build-web.sh"), WINWEB_SH)
+    write_shell(&dir.join("build-web.sh"), WINWEB_SH)?;
+    let target = format!("--target={TARGET}");
+    Script {
+        program,
+        output: "web",
+        runtime: &format!("web-{FILE}"),
+        fixed: &[&target, "-mtail-call", "-matomics", "-mbulk-memory"],
+        data: r#", "$root\data.c""#,
+        link: WINWEB_LINK,
+        backend: Backend::default(),
+    }
+    .write_windows(dir, "build-web")
 }
+
+/// The end of `build-web.ps1`, the same as that of `build-web.sh`.
+const WINWEB_LINK: &str = r#"$output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($output)
+New-Item -ItemType Directory -Force $output | Out-Null
+$linker = if ($env:WASM_LD) { $env:WASM_LD } else { "wasm-ld" }
+# The program's memory is below 512 MB; the runtime's data, stack and heap
+# begin there (GUEST_END in win-web).
+& $linker "@$list" -o "$output\game.wasm" --no-entry --export=main --export=bl_thread_main `
+    --export=__stack_pointer --import-memory --shared-memory --no-check-features --initial-memory=603979776 `
+    --max-memory=1073741824 --no-stack-first --global-base=536870912 -z stack-size=8388608 --fatal-warnings
+if ($LASTEXITCODE -eq 0) {
+    Copy-Item -Path "$root\page\*" -Destination $output -Force
+    if (Test-Path -LiteralPath "$output\files") { Remove-Item -LiteralPath "$output\files" -Recurse -Force }
+    Copy-Item -LiteralPath "$root\files" -Destination "$output\files" -Recurse
+    Copy-Item -LiteralPath "$root\files.json", "$root\left.json" -Destination $output -Force
+    if (Test-Path -LiteralPath "$root\favicon.ico") { Copy-Item -LiteralPath "$root\favicon.ico" -Destination $output -Force }
+}"#;
 
 /// Add the runtime library `name` and the build scripts for every system.
 /// `program` names the executable to build; `custom` replaces the bundled runtime.

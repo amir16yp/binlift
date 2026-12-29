@@ -23,15 +23,21 @@ extern "C" {
     pub fn blw_spawn(id: u32, stack_top: *mut u8);
     /// The next input event, four words, if there is one.
     pub fn blw_event(to: *mut u32) -> u32;
+    /// Whether the program wants to know how the mouse moves, not where it is.
+    pub fn blw_mouse(held: u32);
     /// The size of a bundled or saved file, or -1. The name is in small letters.
     pub fn blw_file_size(name: *const u8, len: usize) -> i32;
-    pub fn blw_file_read(name: *const u8, len: usize, to: *mut u8);
+    /// Copy `count` bytes at `at` of a file, which has as many.
+    pub fn blw_file_read(name: *const u8, len: usize, at: f64, to: *mut u8, count: usize);
     /// Keep a file the program wrote, or forget it if `size` is -1.
     pub fn blw_file_save(name: *const u8, len: usize, data: *const u8, size: i32);
     /// All names, one a line. Returns the length, and copies if it fits.
     pub fn blw_file_list(to: *mut u8, capacity: usize) -> usize;
     /// Commands for the graphics card, in words; see `gpu.js`.
     pub fn blw_gpu(words: *const u32, count: usize);
+    /// Copy what was drawn to the memory at `to`, as pixels of `format`, and wait
+    /// for it. `part` is the level and, from the ninth bit, the face.
+    pub fn blw_gpu_read(id: u32, part: u32, width: u32, height: u32, format: u32, to: u32, pitch: u32);
     /// Show what was drawn, and wait until the page keeps up.
     pub fn blw_present();
     /// The words that describe the sound voices, which the audio thread reads.

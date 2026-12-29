@@ -30,8 +30,12 @@ pub static WEB32: System = System {
         "win32-user", "user.rs", "user32, gdi32, shell32 and advapi32 in a browser";
         "win32-com", "com.rs", "COM's reference counts";
         "win32-d3d8", "d3d8.rs", "Direct3D 8 to WebGPU";
+        "win32-d3d9", "d3d9.rs", "Direct3D 9 to WebGPU";
         "win32-dsound", "dsound.rs", "DirectSound 8 to Web Audio";
         "win32-dinput", "dinput.rs", "DirectInput 8 in a browser";
+        "win32-quartz", "quartz.rs", "COM's classes, and DirectShow that passes videos over";
+        "win32-ddraw", "ddraw.rs", "DirectDraw 7 without pictures";
+        "win32-net", "net.rs", "Sockets that reach nobody";
     },
     support: &[],
     // A guest address is an address of the WebAssembly memory.

@@ -6,7 +6,35 @@ use std::collections::BTreeMap;
 
 /// The interfaces and their methods after `QueryInterface`, `AddRef` and
 /// `Release`.
-pub const INTERFACES: [(&str, &str); 11] = [
+pub const INTERFACES: [(&str, &str); 33] = [
+    ("IDirectDraw7", "Compact CreateClipper CreatePalette CreateSurface DuplicateSurface EnumDisplayModes EnumSurfaces \
+        FlipToGDISurface GetCaps GetDisplayMode GetFourCCCodes GetGDISurface GetMonitorFrequency GetScanLine \
+        GetVerticalBlankStatus Initialize RestoreDisplayMode SetCooperativeLevel SetDisplayMode WaitForVerticalBlank \
+        GetAvailableVidMem GetSurfaceFromDC RestoreAllSurfaces TestCooperativeLevel GetDeviceIdentifier StartModeTest \
+        EvaluateMode"),
+    ("IGraphBuilder", "AddFilter RemoveFilter EnumFilters FindFilterByName ConnectDirect Reconnect Disconnect \
+        SetDefaultSyncSource Connect Render RenderFile AddSourceFilter SetLogFile Abort \
+        ShouldOperationContinue"),
+    ("IMediaControl", "GetTypeInfoCount GetTypeInfo GetIDsOfNames Invoke Run Pause Stop GetState RenderFile AddSourceFilter \
+        get_FilterCollection get_RegFilterCollection StopWhenReady"),
+    ("IMediaEventEx", "GetTypeInfoCount GetTypeInfo GetIDsOfNames Invoke GetEventHandle GetEvent WaitForCompletion \
+        CancelDefaultHandling RestoreDefaultHandling FreeEventParams SetNotifyWindow SetNotifyFlags \
+        GetNotifyFlags"),
+    ("IVideoWindow", "GetTypeInfoCount GetTypeInfo GetIDsOfNames Invoke put_Caption get_Caption put_WindowStyle \
+        get_WindowStyle put_WindowStyleEx get_WindowStyleEx put_AutoShow get_AutoShow put_WindowState \
+        get_WindowState put_BackgroundPalette get_BackgroundPalette put_Visible get_Visible put_Left \
+        get_Left put_Width get_Width put_Top get_Top put_Height get_Height put_Owner get_Owner \
+        put_MessageDrain get_MessageDrain get_BorderColor put_BorderColor get_FullScreenMode \
+        put_FullScreenMode SetWindowForeground NotifyOwnerMessage SetWindowPosition GetWindowPosition \
+        GetMinIdealImageSize GetMaxIdealImageSize GetRestorePosition HideCursor IsCursorHidden"),
+    ("IMediaSeeking", "GetCapabilities CheckCapabilities IsFormatSupported QueryPreferredFormat GetTimeFormat \
+        IsUsingTimeFormat SetTimeFormat GetDuration GetStopPosition GetCurrentPosition ConvertTimeFormat \
+        SetPositions GetPositions GetAvailable SetRate GetRate GetPreroll"),
+    ("IDirectInputDevice8", "GetCapabilities EnumObjects GetProperty SetProperty Acquire Unacquire GetDeviceState GetDeviceData \
+        SetDataFormat SetEventNotification SetCooperativeLevel GetObjectInfo GetDeviceInfo RunControlPanel \
+        Initialize CreateEffect EnumEffects GetEffectInfo GetForceFeedbackState SendForceFeedbackCommand \
+        EnumCreatedEffectObjects Escape Poll SendDeviceData EnumEffectsInFile WriteEffectToFile \
+        BuildActionMap SetActionMap GetImageInfo"),
     ("IDirect3D8", "RegisterSoftwareDevice GetAdapterCount GetAdapterIdentifier GetAdapterModeCount EnumAdapterModes \
         GetAdapterDisplayMode CheckDeviceType CheckDeviceFormat CheckDeviceMultiSampleType CheckDepthStencilMatch \
         GetDeviceCaps GetAdapterMonitor CreateDevice"),
@@ -43,16 +71,61 @@ pub const INTERFACES: [(&str, &str); 11] = [
         CommitDeferredSettings"),
     ("IDirectInput8", "CreateDevice EnumDevices GetDeviceStatus RunControlPanel Initialize FindDevice EnumDevicesBySemantics \
         ConfigureDevices"),
+    ("IDirect3D9", "RegisterSoftwareDevice GetAdapterCount GetAdapterIdentifier GetAdapterModeCount EnumAdapterModes \
+        GetAdapterDisplayMode CheckDeviceType CheckDeviceFormat CheckDeviceMultiSampleType CheckDepthStencilMatch \
+        CheckDeviceFormatConversion GetDeviceCaps GetAdapterMonitor CreateDevice"),
+    ("IDirect3DDevice9", "TestCooperativeLevel GetAvailableTextureMem EvictManagedResources GetDirect3D GetDeviceCaps \
+        GetDisplayMode GetCreationParameters SetCursorProperties SetCursorPosition ShowCursor CreateAdditionalSwapChain \
+        GetSwapChain GetNumberOfSwapChains Reset Present GetBackBuffer GetRasterStatus SetDialogBoxMode SetGammaRamp \
+        GetGammaRamp CreateTexture CreateVolumeTexture CreateCubeTexture CreateVertexBuffer CreateIndexBuffer \
+        CreateRenderTarget CreateDepthStencilSurface UpdateSurface UpdateTexture GetRenderTargetData GetFrontBufferData \
+        StretchRect ColorFill CreateOffscreenPlainSurface SetRenderTarget GetRenderTarget SetDepthStencilSurface \
+        GetDepthStencilSurface BeginScene EndScene Clear SetTransform GetTransform MultiplyTransform SetViewport \
+        GetViewport SetMaterial GetMaterial SetLight GetLight LightEnable GetLightEnable SetClipPlane GetClipPlane \
+        SetRenderState GetRenderState CreateStateBlock BeginStateBlock EndStateBlock SetClipStatus GetClipStatus \
+        GetTexture SetTexture GetTextureStageState SetTextureStageState GetSamplerState SetSamplerState ValidateDevice \
+        SetPaletteEntries GetPaletteEntries SetCurrentTexturePalette GetCurrentTexturePalette SetScissorRect \
+        GetScissorRect SetSoftwareVertexProcessing GetSoftwareVertexProcessing SetNPatchMode GetNPatchMode DrawPrimitive \
+        DrawIndexedPrimitive DrawPrimitiveUP DrawIndexedPrimitiveUP ProcessVertices CreateVertexDeclaration \
+        SetVertexDeclaration GetVertexDeclaration SetFVF GetFVF CreateVertexShader SetVertexShader GetVertexShader \
+        SetVertexShaderConstantF GetVertexShaderConstantF SetVertexShaderConstantI GetVertexShaderConstantI \
+        SetVertexShaderConstantB GetVertexShaderConstantB SetStreamSource GetStreamSource SetStreamSourceFreq \
+        GetStreamSourceFreq SetIndices GetIndices CreatePixelShader SetPixelShader GetPixelShader SetPixelShaderConstantF \
+        GetPixelShaderConstantF SetPixelShaderConstantI GetPixelShaderConstantI SetPixelShaderConstantB \
+        GetPixelShaderConstantB DrawRectPatch DrawTriPatch DeletePatch CreateQuery"),
+    ("IDirect3DSurface9", "GetDevice SetPrivateData GetPrivateData FreePrivateData SetPriority GetPriority PreLoad GetType \
+        GetContainer GetDesc LockRect UnlockRect GetDC ReleaseDC"),
+    ("IDirect3DTexture9", "GetDevice SetPrivateData GetPrivateData FreePrivateData SetPriority GetPriority PreLoad GetType \
+        SetLOD GetLOD GetLevelCount SetAutoGenFilterType GetAutoGenFilterType GenerateMipSubLevels GetLevelDesc \
+        GetSurfaceLevel LockRect UnlockRect AddDirtyRect"),
+    ("IDirect3DCubeTexture9", "GetDevice SetPrivateData GetPrivateData FreePrivateData SetPriority GetPriority PreLoad GetType \
+        SetLOD GetLOD GetLevelCount SetAutoGenFilterType GetAutoGenFilterType GenerateMipSubLevels GetLevelDesc \
+        GetCubeMapSurface LockRect UnlockRect AddDirtyRect"),
+    ("IDirect3DVolumeTexture9", "GetDevice SetPrivateData GetPrivateData FreePrivateData SetPriority GetPriority PreLoad \
+        GetType SetLOD GetLOD GetLevelCount SetAutoGenFilterType GetAutoGenFilterType GenerateMipSubLevels GetLevelDesc \
+        GetVolumeLevel LockBox UnlockBox AddDirtyBox"),
+    ("IDirect3DVolume9", "GetDevice SetPrivateData GetPrivateData FreePrivateData GetContainer GetDesc LockBox UnlockBox"),
+    ("IDirect3DVertexBuffer9", "GetDevice SetPrivateData GetPrivateData FreePrivateData SetPriority GetPriority PreLoad GetType \
+        Lock Unlock GetDesc"),
+    ("IDirect3DIndexBuffer9", "GetDevice SetPrivateData GetPrivateData FreePrivateData SetPriority GetPriority PreLoad GetType \
+        Lock Unlock GetDesc"),
+    ("IDirect3DVertexDeclaration9", "GetDevice GetDeclaration"),
+    ("IDirect3DVertexShader9", "GetDevice GetFunction"),
+    ("IDirect3DPixelShader9", "GetDevice GetFunction"),
+    ("IDirect3DStateBlock9", "GetDevice Capture Apply"),
+    ("IDirect3DQuery9", "GetDevice GetType GetDataSize Issue GetData"),
+    ("IDirect3DSwapChain9", "Present GetFrontBufferData GetBackBuffer GetRasterStatus GetDisplayMode GetDevice \
+        GetPresentParameters"),
 ];
 
 #[derive(Default)]
 struct Com {
-    tables: [u32; INTERFACES.len()],
+    tables: Vec<u32>,
     refs: BTreeMap<u32, u32>,
 }
 
 fn com() -> &'static mut Com {
-    global!(COM: Com = Com::default())
+    global!(COM: Com = Com { tables: vec![0; INTERFACES.len()], ..Default::default() })
 }
 
 fn methods(interface: usize) -> impl Iterator<Item = &'static str> {
@@ -95,8 +168,24 @@ pub fn create(interface: &str) -> u32 {
     object
 }
 
+/// The interface of an object, by its table.
+fn interface(object: u32) -> &'static str {
+    let table: u32 = read(object);
+    com().tables.iter().position(|t| *t == table).map_or("", |i| INTERFACES[i].0)
+}
+
+/// How many references the program has.
+pub fn references(object: u32) -> u32 {
+    com().refs.get(&counted(object)).copied().unwrap_or(0)
+}
+
+/// Some objects are parts of others, which have the count.
+fn counted(object: u32) -> u32 {
+    crate::d3d9::counted(crate::dsound::counted(crate::quartz::counted(object)))
+}
+
 pub fn add_ref(object: u32) -> u32 {
-    let n = com().refs.entry(crate::dsound::counted(object)).or_insert(0);
+    let n = com().refs.entry(counted(object)).or_insert(0);
     *n += 1;
     *n
 }
@@ -108,7 +197,8 @@ pub fn give(to: u32, object: u32) {
 }
 
 // Objects are kept, since programs of the time used what they had released, but
-// what is scarce, the voices of sound buffers, is given back.
+// what is scarce is given back: the voices of sound buffers, and what the
+// resources of Direct3D 9 hold.
 //= i32 IUnknown_AddRef(ptr)
 #[no_mangle]
 pub extern "C" fn x_IUnknown_AddRef(object: u32) -> i32 {
@@ -117,12 +207,13 @@ pub extern "C" fn x_IUnknown_AddRef(object: u32) -> i32 {
 //= i32 IUnknown_Release(ptr)
 #[no_mangle]
 pub extern "C" fn x_IUnknown_Release(object: u32) -> i32 {
-    let object = crate::dsound::counted(object);
+    let object = counted(object);
     let n = com().refs.entry(object).or_insert(0);
-    *n = n.saturating_sub(1);
+    let had = std::mem::replace(n, n.saturating_sub(1));
     let left = *n;
-    if left == 0 {
+    if had == 1 {
         crate::dsound::released(object);
+        crate::d3d9::released(object);
     }
     left as i32
 }
@@ -133,8 +224,10 @@ pub extern "C" fn x_IUnknown_QueryInterface(object: u32, iid: u32, to: u32) -> i
     let other = match read::<u32>(iid) {
         0x279a_fa86 => Some(crate::dsound::space(object)),
         0x279a_fa84 => Some(crate::dsound::listener()),
-        0x6825_a449 => Some(object),
-        _ => None,
+        // Itself: as `IUnknown`, or as DirectSound's and DirectInput's own.
+        0 | 0x6825_a449 | 0x279a_fa83 | 0x279a_fa85 | 0xc50a_7e93 | 0xbf79_8030 | 0x54d4_1080 | 0x15e6_5ec0 => Some(object),
+        id if crate::quartz::part(object, id).is_some() => crate::quartz::part(object, id),
+        id => crate::d3d9::answers(interface(object), id).then_some(object),
     };
     match other {
         Some(o) => {

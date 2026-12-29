@@ -33,7 +33,13 @@ struct User {
     queue: VecDeque<Message>,
     /// By virtual key: whether it is down, and whether it was since asked.
     keys: Vec<(bool, bool)>,
+    /// By scan code, those of the second set 128 further: whether it is down.
+    scans: Vec<bool>,
     cursor: (i32, i32),
+    /// Where the page last saw the mouse, and how far it and its wheel went.
+    seen: Option<(i32, i32)>,
+    moved: [i32; 3],
+    shown: i32,
     quit: Option<u32>,
     next: u32,
     main: u32,
@@ -43,7 +49,7 @@ struct User {
 }
 
 fn user() -> &'static mut User {
-    global!(USER: User = User { keys: vec![(false, false); 256], next: 0x2_0000, ..Default::default() })
+    global!(USER: User = User { keys: vec![(false, false); 256], scans: vec![false; 256], next: 0x2_0000, registry: folders(), ..Default::default() })
 }
 
 fn ticks() -> u32 {
@@ -64,12 +70,64 @@ fn post(window: u32, message: u32, w: u32, l: u32) {
     changed();
 }
 
+/// The virtual keys of the scan codes, those of the second set 128 further.
+const KEYS: [(u8, &[u8]); 13] = [
+    (0x01, b"\x1b1234567890\xbd\xbb\x08\x09QWERTYUIOP\xdb\xdd\x0d\xa2ASDFGHJKL\xba\xde\xc0\xa0\xdcZXCVBNM\xbc\xbe\xbf\xa1\x6a\xa4\x20\x14"),
+    (0x3b, &[0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x90, 0x91]),
+    (0x47, &[0x67, 0x68, 0x69, 0x6d, 0x64, 0x65, 0x66, 0x6b, 0x61, 0x62, 0x63, 0x60, 0x6e]),
+    (0x56, &[0xe2, 0x7a, 0x7b]),
+    (0x9c, &[0x0d, 0xa3]),
+    (0xb5, &[0x6f]),
+    (0xb8, &[0xa5]),
+    (0xc5, &[0x90]),
+    (0xc7, &[0x24, 0x26, 0x21]),
+    (0xcb, &[0x25]),
+    (0xcd, &[0x27]),
+    (0xcf, &[0x23, 0x28, 0x22, 0x2d, 0x2e]),
+    (0xdb, &[0x5b, 0x5c, 0x5d]),
+];
+
+/// The virtual key of a scan code, or 0.
+pub fn key_of(scan: u8) -> u8 {
+    KEYS.iter().find_map(|(first, keys)| keys.get(scan.checked_sub(*first)? as usize).copied()).unwrap_or(0)
+}
+
+/// Whether the key with this scan code is down.
+pub fn scan_down(scan: u8) -> bool {
+    user().scans[scan as usize]
+}
+
+/// Whether the key or button of this number is down.
+pub fn key_down(key: u8) -> bool {
+    user().keys[key as usize].0
+}
+
+/// How far the mouse and its wheel have gone since the start.
+pub fn moved() -> [i32; 3] {
+    pump();
+    user().moved
+}
+
+/// The mouse is at (`x`, `y`), or if that is not known, where it was.
+fn place(x: u32, y: u32) -> u32 {
+    let u = user();
+    let to = (x as i32, y as i32);
+    if to != (-1, -1) {
+        let from = u.seen.replace(to).unwrap_or(to);
+        u.moved[0] += to.0 - from.0;
+        u.moved[1] += to.1 - from.1;
+        u.cursor = to;
+    }
+    (u.cursor.1 as u32) << 16 | (u.cursor.0 as u32 & 0xffff)
+}
+
 /// Take what the page has seen of the keyboard and the mouse.
-fn pump() {
+pub fn pump() {
     let mut e = [0u32; 4];
+    let mut any = false;
     while unsafe { host::blw_event(e.as_mut_ptr()) } != 0 {
+        any = true;
         let window = user().main;
-        let position = |x: u32, y: u32| (y << 16) | (x & 0xffff);
         match e[0] {
             1 | 2 => {
                 let down = e[0] == 1;
@@ -77,19 +135,45 @@ fn pump() {
                 let key = &mut user().keys[vk];
                 let was = key.0;
                 *key = (down, key.1 || down);
+                let (scan, second) = (e[3] & 0x7f, e[3] >> 8 & 1);
+                if scan != 0 {
+                    let code = (scan | second << 7) as u8;
+                    user().scans[code as usize] = down;
+                    // Shift, control and alt are keys of their own on each side too.
+                    let side = key_of(code) as usize;
+                    if (0xa0..=0xa5).contains(&side) {
+                        let key = &mut user().keys[side];
+                        *key = (down, key.1 || down);
+                    }
+                }
+                // Alt and F10 are the system's keys.
+                let system = matches!(vk, 0x12 | 0x79) || user().keys[0x12].0;
                 let repeat = if down { (was as u32) << 30 | 1 } else { 0xc000_0001 };
-                post(window, if down { 0x100 } else { 0x101 }, vk as u32, repeat | (e[3] & 0xff) << 16);
+                let more = repeat | scan << 16 | second << 24 | (user().keys[0x12].0 as u32) << 29;
+                post(window, if down { 0x100 } else { 0x101 } + 4 * system as u32, vk as u32, more);
                 if down && e[2] != 0 {
                     post(window, 0x102, e[2], 1);
                 }
             }
             3 => {
-                user().cursor = (e[1] as i32, e[2] as i32);
-                post(window, 0x200, e[3], position(e[1], e[2]));
+                let at = place(e[1], e[2]);
+                post(window, 0x200, e[3], at);
+            }
+            // How far it moved, while the page holds it.
+            8 => {
+                let (x, y) = (e[1] as i32, e[2] as i32);
+                let u = user();
+                let (w, h) = u.windows.get(&window).map_or(SCREEN, |w| (w.width, w.height));
+                u.moved[0] += x;
+                u.moved[1] += y;
+                u.seen = None;
+                u.cursor = ((u.cursor.0 + x).clamp(0, w - 1), (u.cursor.1 + y).clamp(0, h - 1));
+                let at = place(u32::MAX, u32::MAX);
+                post(window, 0x200, e[3], at);
             }
             4 | 5 => {
                 let down = e[0] == 4;
-                user().cursor = (e[1] as i32, e[2] as i32);
+                let at = place(e[1], e[2]);
                 let (message, vk) = match e[3] {
                     1 => (0x207, 4),
                     2 => (0x204, 2),
@@ -97,18 +181,26 @@ fn pump() {
                 };
                 let key = &mut user().keys[vk];
                 *key = (down, key.1 || down);
-                post(window, message + !down as u32, down as u32, position(e[1], e[2]));
+                post(window, message + !down as u32, down as u32, at);
             }
-            6 => post(window, 0x20a, e[1] << 16, position(e[2], e[3])),
+            6 => {
+                user().moved[2] += e[1] as u16 as i16 as i32;
+                let at = place(e[2], e[3]);
+                post(window, 0x20a, e[1] << 16, at);
+            }
             7 => {
                 if e[1] == 0 {
                     user().keys.fill((false, false));
+                    user().scans.fill(false);
                 }
                 post(window, 0x1c, e[1], 0);
                 post(window, 6, e[1], 0);
             }
             _ => {}
         }
+    }
+    if any {
+        crate::dinput::happened();
     }
     let now = unsafe { host::blw_now() };
     let due: Vec<_> = user().timers.iter().filter(|t| t.1 .0 <= now).map(|(k, v)| (*k, v.2)).collect();
@@ -490,6 +582,87 @@ pub extern "C" fn x_GetCursorPos(to: u32) -> i32 {
     1
 }
 
+//= i32 SetCursorPos(i32, i32)
+#[no_mangle]
+pub extern "C" fn x_SetCursorPos(x: i32, y: i32) -> i32 {
+    user().cursor = (x, y);
+    1
+}
+//= i32 ShowCursor(i32)
+#[no_mangle]
+pub extern "C" fn x_ShowCursor(show: i32) -> i32 {
+    let u = user();
+    u.shown += if show != 0 { 1 } else { -1 };
+    u.shown
+}
+//= i32 ClipCursor(ptr) => 1
+//= i32 SetCapture(i32) => 0
+//= i32 ReleaseCapture() => 1
+//= i32 GetKeyboardLayout(i32) => 67699721
+//= i32 MapVirtualKeyA(i32, i32)
+#[no_mangle]
+pub extern "C" fn x_MapVirtualKeyA(code: u32, how: u32) -> i32 {
+    match how {
+        // The scan code of a key.
+        0 => {
+            let wanted = match code {
+                0x10 => 0xa0,
+                0x11 => 0xa2,
+                0x12 => 0xa4,
+                c => c,
+            };
+            (1..=255u8).find(|&s| key_of(s) as u32 == wanted).map_or(0, |s| (s & 0x7f) as i32)
+        }
+        // The key of a scan code, and with 3 which side it is on.
+        1 | 3 => match key_of(code as u8 & 0x7f) as i32 {
+            k @ 0xa0..=0xa5 if how == 1 => 0x10 + (k - 0xa0) / 2,
+            k => k,
+        },
+        // Its character.
+        2 => match code {
+            0x30..=0x39 | 0x41..=0x5a | 0x20 | 0x0d | 0x08 | 0x09 | 0x1b => code as i32,
+            _ => b";=,-./`".iter().zip(0xba..=0xc0).chain(b"[\\]'".iter().zip(0xdb..=0xde)).find(|k| k.1 == code).map_or(0, |k| *k.0 as i32),
+        },
+        _ => 0,
+    }
+}
+
+// ---- More of the window ---------------------------------------------------------
+
+//= i32 IsIconic(i32) => 0
+//= i32 GetMenu(i32) => 0
+//= i32 DeleteObject(i32) => 1
+//= i32 AdjustWindowRectEx(ptr, i32, i32, i32) => 1
+//= i32 ClientToScreen(i32, ptr) => 1
+//= i32 SetForegroundWindow(i32) => 1
+//= i32 GetDesktopWindow() => 65552
+// No other program has a window.
+//= i32 FindWindowA(ptr, ptr) => 0
+//= i32 SetFocus(i32)
+#[no_mangle]
+pub extern "C" fn x_SetFocus(_window: u32) -> i32 {
+    user().main as i32
+}
+//= i32 GetWindowPlacement(i32, ptr)
+#[no_mangle]
+pub extern "C" fn x_GetWindowPlacement(window: u32, to: u32) -> i32 {
+    bytes(to + 4, 40).fill(0);
+    write(to + 8, 1u32);
+    x_GetClientRect(window, to + 28);
+    1
+}
+//= i32 SystemParametersInfoA(i32, i32, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_SystemParametersInfoA(what: u32, _w: u32, to: u32, _flags: u32) -> i32 {
+    match what {
+        // The part of the screen that is free, and how long others stay in front.
+        0x30 => rect(to, [0, 0, SCREEN.0, SCREEN.1]),
+        0x2000 => put(to, 0u32),
+        _ => {}
+    }
+    1
+}
+
 // ---- Dialogs -------------------------------------------------------------------
 
 fn message_box(text: String, caption: String) -> i32 {
@@ -527,6 +700,27 @@ pub extern "C" fn x_GetDlgItem(_dialog: u32, _id: i32) -> i32 {
 
 // ---- The registry --------------------------------------------------------------
 
+/// Where Windows keeps the user's folders, which programs also look up here.
+fn folders() -> BTreeMap<String, (u32, Vec<u8>)> {
+    let list = [
+        ("personal", "Documents"),
+        ("desktop", "Desktop"),
+        ("appdata", "AppData\\Roaming"),
+        ("local appdata", "AppData\\Local"),
+        ("my pictures", "Pictures"),
+        ("my music", "Music"),
+        ("my video", "Videos"),
+    ];
+    let mut all = BTreeMap::new();
+    for key in ["shell folders", "user shell folders"] {
+        for (name, folder) in list {
+            let name = format!("80000001\\software\\microsoft\\windows\\currentversion\\explorer\\{key}\\{name}");
+            all.insert(name, (1, format!("C:\\Users\\Player\\{folder}\0").into_bytes()));
+        }
+    }
+    all
+}
+
 fn key_name(key: u32, sub: u32) -> String {
     let base = user().opened.get(&key).cloned().unwrap_or_else(|| format!("{key:x}"));
     format!("{base}\\{}", String::from_utf8_lossy(cstr(sub)).to_ascii_lowercase())
@@ -559,6 +753,28 @@ pub extern "C" fn x_RegCreateKeyExA(
 ) -> i32 {
     put(disposition, 1u32);
     open(key_name(key, sub), to)
+}
+// One that nothing was put into is not there.
+//= i32 RegOpenKeyExA(i32, ptr, i32, i32, ptr)
+#[no_mangle]
+pub extern "C" fn x_RegOpenKeyExA(key: u32, sub: u32, _options: u32, _access: u32, to: u32) -> i32 {
+    let name = key_name(key, sub);
+    let u = user();
+    if !u.registry.keys().chain(u.opened.values()).any(|k| k.starts_with(&name)) {
+        put(to, 0u32);
+        return 2;
+    }
+    open(name, to)
+}
+//= i32 RegCreateKeyA(i32, ptr, ptr) = x_RegOpenKeyA
+//= i32 RegEnumKeyExA(i32, i32, ptr, ptr, ptr, ptr, ptr, ptr) => 259
+//= i32 RegDeleteKeyA(i32, ptr) => 2
+//= i32 RegSetValueA(i32, ptr, i32, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_RegSetValueA(key: u32, sub: u32, kind: u32, data: u32, _size: u32) -> i32 {
+    let name = format!("{}\\", key_name(key, sub));
+    user().registry.insert(name, (kind, [cstr(data), &[0]].concat()));
+    0
 }
 //= i32 RegCloseKey(i32)
 #[no_mangle]

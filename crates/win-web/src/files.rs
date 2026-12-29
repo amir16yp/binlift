@@ -10,11 +10,51 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const FOLDER: &str = "C:\\Game";
 
+#[derive(Clone)]
 pub struct File {
     name: String,
-    data: Vec<u8>,
+    /// Its contents once they are the program's own. Until then they stay with
+    /// the page, of which only what is read is fetched.
+    data: Option<Vec<u8>>,
+    length: u64,
     at: u64,
     written: bool,
+}
+
+impl File {
+    pub fn length(&self) -> u64 {
+        self.data.as_ref().map_or(self.length, |d| d.len() as u64)
+    }
+
+    /// Copy what is at `at` into `to`; returns how much there was.
+    pub fn read_at(&self, at: u64, to: &mut [u8]) -> usize {
+        let n = (to.len() as u64).min(self.length().saturating_sub(at)) as usize;
+        if n == 0 {
+            return 0;
+        }
+        match &self.data {
+            Some(data) => to[..n].copy_from_slice(&data[at as usize..at as usize + n]),
+            None => unsafe {
+                host::blw_file_read(self.name.as_ptr(), self.name.len(), at as f64, to.as_mut_ptr(), n);
+            },
+        }
+        n
+    }
+
+    /// The contents, to be changed.
+    fn own(&mut self) -> &mut Vec<u8> {
+        if self.data.is_none() {
+            let mut all = vec![0; self.length as usize];
+            self.read_at(0, &mut all);
+            self.data = Some(all);
+        }
+        self.data.get_or_insert_with(Vec::new)
+    }
+}
+
+/// What a handle stands for, for whoever outlives the handle.
+pub fn of(handle: i64) -> Option<File> {
+    files().open.get(&handle).cloned()
 }
 
 #[derive(Default)]
@@ -34,6 +74,11 @@ pub fn files() -> &'static mut Files {
     global!(FILES: Files = Files { next: 0x100, ..Default::default() })
 }
 
+/// Windows takes no notice of spaces and dots at the end of a name.
+fn ending(name: &str) -> &str {
+    name.trim_end_matches([' ', '.'])
+}
+
 /// The name of a path in the bundle: relative to the program's folder, or the
 /// whole path for what is elsewhere.
 pub fn key(path: &[u8]) -> String {
@@ -47,7 +92,7 @@ pub fn key(path: &[u8]) -> String {
             ".." => {
                 parts.pop();
             }
-            p => parts.push(p),
+            p => parts.push(ending(p)),
         }
     }
     let joined = parts.join("/");
@@ -68,13 +113,11 @@ pub fn size(name: &str) -> Option<u32> {
     u32::try_from(n).ok()
 }
 
-fn load(name: &str) -> Option<Vec<u8>> {
-    if let Some(data) = files().saved.get(name) {
-        return Some(data.clone());
-    }
-    let mut data = vec![0; size(name)? as usize];
-    unsafe { host::blw_file_read(name.as_ptr(), name.len(), data.as_mut_ptr()) };
-    Some(data)
+/// A file as it is now, at its beginning.
+fn load(name: &str) -> Option<File> {
+    let length = size(name)? as u64;
+    let data = files().saved.get(name).cloned();
+    Some(File { name: name.to_string(), data, length, at: 0, written: false })
 }
 
 /// Every file's name.
@@ -98,8 +141,9 @@ fn is_folder(name: &str) -> bool {
 }
 
 fn save(f: &File) {
-    files_saved(&f.name, &f.data);
-    unsafe { host::blw_file_save(f.name.as_ptr(), f.name.len(), f.data.as_ptr(), f.data.len() as i32) }
+    let Some(data) = &f.data else { return };
+    files_saved(&f.name, data);
+    unsafe { host::blw_file_save(f.name.as_ptr(), f.name.len(), data.as_ptr(), data.len() as i32) }
 }
 
 fn files_saved(name: &str, data: &[u8]) {
@@ -112,14 +156,14 @@ fn open(path: &[u8], access: u32, disposition: u32) -> i64 {
     let name = key(path);
     let found = load(&name);
     let exists = found.is_some();
-    let data = match (disposition, found) {
+    let empty = || File { name: name.clone(), data: Some(Vec::new()), length: 0, at: 0, written: false };
+    let mut file = match (disposition, found) {
         (1, Some(_)) => {
             set_error(80);
             return INVALID;
         }
-        (1 | 2 | 4, None) => Vec::new(),
-        (2 | 5, Some(_)) => Vec::new(),
-        (_, Some(data)) => data,
+        (1 | 2 | 4, None) | (2 | 5, Some(_)) => empty(),
+        (_, Some(file)) => file,
         (_, None) => {
             // For whoever chose what to bundle.
             if files().missed.insert(name.clone()) {
@@ -132,8 +176,8 @@ fn open(path: &[u8], access: u32, disposition: u32) -> i64 {
     let f = files();
     f.deleted.remove(&name);
     f.next += 4;
-    let written = access & 0x4000_0000 != 0 && (!exists || matches!(disposition, 2 | 5));
-    f.open.insert(f.next, File { name, data, at: 0, written });
+    file.written = access & 0x4000_0000 != 0 && (!exists || matches!(disposition, 2 | 5));
+    f.open.insert(f.next, file);
     set_error(if exists && matches!(disposition, 2 | 4) { 183 } else { 0 });
     f.next
 }
@@ -188,23 +232,46 @@ pub extern "C" fn x_CreateFileW(
 
 //= i32 ReadFile(i64, ptr, i32, ptr, ptr)
 #[no_mangle]
-pub extern "C" fn x_ReadFile(handle: i64, to: u32, len: u32, done: u32, _overlapped: u32) -> i32 {
+pub extern "C" fn x_ReadFile(handle: i64, to: u32, len: u32, done: u32, overlapped: u32) -> i32 {
     let Some(f) = files().open.get_mut(&handle) else {
         put(done, 0u32);
         set_error(6);
         return 0;
     };
-    let at = (f.at as usize).min(f.data.len());
-    let n = (len as usize).min(f.data.len() - at);
-    bytes(to, n as u32).copy_from_slice(&f.data[at..at + n]);
+    // An overlapped read says itself where, and here it is over at once.
+    if overlapped != 0 {
+        f.at = read::<u32>(overlapped + 8) as u64 | (read::<u32>(overlapped + 12) as u64) << 32;
+    }
+    let n = f.read_at(f.at, bytes(to, len));
     f.at += n as u64;
     put(done, n as u32);
+    finished(overlapped, n as u32);
+    if overlapped != 0 && n == 0 && len != 0 {
+        set_error(38);
+        return 0;
+    }
+    1
+}
+
+/// Say in an `OVERLAPPED` that so much was moved, and set its event.
+fn finished(overlapped: u32, n: u32) {
+    if overlapped != 0 {
+        write(overlapped, 0u32);
+        write(overlapped + 4, n);
+        crate::kernel::set_event(read::<i32>(overlapped + 16) as i64, true);
+    }
+}
+
+//= i32 GetOverlappedResult(i64, ptr, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_GetOverlappedResult(_handle: i64, overlapped: u32, done: u32, _wait: i32) -> i32 {
+    put(done, read::<u32>(overlapped + 4));
     1
 }
 
 //= i32 WriteFile(i64, ptr, i32, ptr, ptr)
 #[no_mangle]
-pub extern "C" fn x_WriteFile(handle: i64, from: u32, len: u32, done: u32, _overlapped: u32) -> i32 {
+pub extern "C" fn x_WriteFile(handle: i64, from: u32, len: u32, done: u32, overlapped: u32) -> i32 {
     put(done, len);
     if handle == -11 || handle == -12 {
         let text = String::from_utf8_lossy(bytes(from, len));
@@ -215,11 +282,16 @@ pub extern "C" fn x_WriteFile(handle: i64, from: u32, len: u32, done: u32, _over
         set_error(6);
         return 0;
     };
+    if overlapped != 0 {
+        f.at = read::<u32>(overlapped + 8) as u64 | (read::<u32>(overlapped + 12) as u64) << 32;
+    }
     let at = f.at as usize;
-    f.data.resize(f.data.len().max(at + len as usize), 0);
-    f.data[at..at + len as usize].copy_from_slice(bytes(from, len));
+    let data = f.own();
+    data.resize(data.len().max(at + len as usize), 0);
+    data[at..at + len as usize].copy_from_slice(bytes(from, len));
     f.at += len as u64;
     f.written = true;
+    finished(overlapped, len);
     1
 }
 
@@ -234,7 +306,7 @@ pub extern "C" fn x_SetFilePointer(handle: i64, low: i32, high: u32, from: u32) 
     let base = match from {
         0 => 0,
         1 => f.at as i64,
-        _ => f.data.len() as i64,
+        _ => f.length() as i64,
     };
     if base + distance < 0 {
         set_error(131);
@@ -250,14 +322,15 @@ pub extern "C" fn x_SetFilePointer(handle: i64, low: i32, high: u32, from: u32) 
 #[no_mangle]
 pub extern "C" fn x_GetFileSize(handle: i64, high: u32) -> i32 {
     put(high, 0u32);
-    files().open.get(&handle).map_or(-1, |f| f.data.len() as i32)
+    files().open.get(&handle).map_or(-1, |f| f.length() as i32)
 }
 
 //= i32 SetEndOfFile(i64)
 #[no_mangle]
 pub extern "C" fn x_SetEndOfFile(handle: i64) -> i32 {
     let Some(f) = files().open.get_mut(&handle) else { return 0 };
-    f.data.resize(f.at as usize, 0);
+    let end = f.at as usize;
+    f.own().resize(end, 0);
     f.written = true;
     1
 }
@@ -265,9 +338,8 @@ pub extern "C" fn x_SetEndOfFile(handle: i64) -> i32 {
 //= i32 FlushFileBuffers(i64)
 #[no_mangle]
 pub extern "C" fn x_FlushFileBuffers(handle: i64) -> i32 {
-    let written = files().open.get(&handle).filter(|f| f.written).map(|f| (f.name.clone(), f.data.clone()));
-    if let Some((name, data)) = written {
-        save(&File { name, data, at: 0, written: true });
+    if let Some(f) = of(handle).filter(|f| f.written) {
+        save(&f);
     }
     1
 }
@@ -417,5 +489,98 @@ pub extern "C" fn x_SetCurrentDirectoryA(path: u32) -> i32 {
         name.push('/');
     }
     files().current = name;
+    1
+}
+
+//= i32 GetFullPathNameA(path, i32, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_GetFullPathNameA(path: u32, capacity: u32, to: u32, file: u32) -> i32 {
+    let given = String::from_utf8_lossy(cstr(path)).replace('/', "\\");
+    let whole = if given.as_bytes().get(1) == Some(&b':') {
+        given
+    } else if given.starts_with('\\') {
+        format!("C:{given}")
+    } else {
+        let current = files().current.trim_end_matches('/').replace('/', "\\");
+        match (current.as_bytes().get(1), current.is_empty()) {
+            (Some(b':'), _) => format!("{current}\\{given}"),
+            (_, true) => format!("{FOLDER}\\{given}"),
+            _ => format!("{FOLDER}\\{current}\\{given}"),
+        }
+    };
+    let (drive, rest) = whole.split_at(2);
+    let mut parts: Vec<&str> = Vec::new();
+    for part in rest.split('\\') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(ending(p)),
+        }
+    }
+    let mut out = format!("{drive}\\{}", parts.join("\\"));
+    if rest.ends_with('\\') && !parts.is_empty() {
+        out.push('\\');
+    }
+    if out.len() as u32 >= capacity {
+        return out.len() as i32 + 1;
+    }
+    put_str(to, capacity, out.as_bytes());
+    let name = out.rfind('\\').map_or(0, |i| i + 1);
+    put(file, if name < out.len() { to + name as u32 } else { 0 });
+    out.len() as i32
+}
+
+// There is one drive, C.
+//= i32 GetDriveTypeA(ptr)
+#[no_mangle]
+pub extern "C" fn x_GetDriveTypeA(root: u32) -> i32 {
+    match cstr(root).first() {
+        None | Some(b'c' | b'C' | b'\\') => 3,
+        _ => 1,
+    }
+}
+//= i32 GetLogicalDriveStringsA(i32, ptr)
+#[no_mangle]
+pub extern "C" fn x_GetLogicalDriveStringsA(capacity: u32, to: u32) -> i32 {
+    if capacity < 5 {
+        return 5;
+    }
+    bytes(to, 5).copy_from_slice(b"C:\\\0\0");
+    4
+}
+//= i32 GetVolumeInformationA(ptr, ptr, i32, ptr, ptr, ptr, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_GetVolumeInformationA(
+    root: u32,
+    name: u32,
+    room: u32,
+    serial: u32,
+    longest: u32,
+    flags: u32,
+    system: u32,
+    system_room: u32,
+) -> i32 {
+    if x_GetDriveTypeA(root) != 3 {
+        set_error(3);
+        return 0;
+    }
+    put_str(name, room, b"");
+    put(serial, 0x1234_5678u32);
+    put(longest, 255u32);
+    put(flags, 3u32);
+    put_str(system, system_room, b"NTFS");
+    1
+}
+// 8 GB are free. Sectors are of 2048 bytes, so that reads are of whole ones
+// whichever the program expects.
+//= i32 GetDiskFreeSpaceA(ptr, ptr, ptr, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_GetDiskFreeSpaceA(_root: u32, per_cluster: u32, per_sector: u32, free: u32, all: u32) -> i32 {
+    put(per_cluster, 2u32);
+    put(per_sector, 2048u32);
+    put(free, 1u32 << 21);
+    put(all, 1u32 << 22);
     1
 }

@@ -52,6 +52,10 @@ struct Buffer {
     least: f32,
     most: f32,
     space: u32,
+    /// 0 for a place in the world, 1 from the listener, 2 for nowhere.
+    mode: u32,
+    velocity: [f32; 3],
+    format: (u32, u32, u32),
 }
 
 struct Sound {
@@ -61,6 +65,7 @@ struct Sound {
     front: [f32; 3],
     top: [f32; 3],
     listener: u32,
+    mixing: bool,
 }
 
 fn sound() -> &'static mut Sound {
@@ -71,6 +76,7 @@ fn sound() -> &'static mut Sound {
         front: [0.0, 0.0, 1.0],
         top: [0.0, 1.0, 0.0],
         listener: 0,
+        mixing: false,
     })
 }
 
@@ -123,9 +129,9 @@ fn mix(b: &Buffer) {
     let Some(i) = b.voice else { return };
     let mut left = gain(b.volume) * gain(-b.pan.max(0));
     let mut right = gain(b.volume) * gain(b.pan.min(0));
-    if b.space != 0 {
+    if b.space != 0 && b.mode != 2 {
         let s = sound();
-        let to: Vec<f32> = (0..3).map(|i| b.position[i] - s.at[i]).collect();
+        let to: Vec<f32> = (0..3).map(|i| b.position[i] - if b.mode == 1 { 0.0 } else { s.at[i] }).collect();
         let distance = to.iter().map(|v| v * v).sum::<f32>().sqrt();
         let near = b.least.max(0.001) / distance.clamp(b.least.max(0.001), b.most.max(b.least.max(0.001)));
         let (f, t) = (s.front, s.top);
@@ -156,6 +162,9 @@ fn new_buffer(primary: bool) -> u32 {
         least: 1.0,
         most: 1e9,
         space: 0,
+        mode: 0,
+        velocity: [0.0; 3],
+        format: (2, 44100, 16),
     };
     sound().buffers.insert(object, b);
     object
@@ -164,8 +173,29 @@ fn new_buffer(primary: bool) -> u32 {
 //= i32 DirectSoundCreate8|DirectSoundCreate(ptr, ptr, ptr) = x_DirectSoundCreate8
 #[no_mangle]
 pub extern "C" fn x_DirectSoundCreate8(_device: u32, to: u32, _outer: u32) -> i32 {
-    unsafe { host::blw_audio(std::ptr::addr_of!(TABLE).cast(), VOICES) };
-    write(to, com::create("IDirectSound8"));
+    write(to, device());
+    0
+}
+/// A new device, with which the first time the page begins to mix.
+pub fn device() -> u32 {
+    if !std::mem::replace(&mut sound().mixing, true) {
+        unsafe { host::blw_audio(std::ptr::addr_of!(TABLE).cast(), VOICES) };
+    }
+    com::create("IDirectSound8")
+}
+//= i32 IDirectSound8_Compact(ptr) => 0
+//= i32 IDirectSound8_Initialize(ptr, ptr) => 0
+//= i32 IDirectSound8_GetSpeakerConfig(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_IDirectSound8_GetSpeakerConfig(_this: u32, to: u32) -> i32 {
+    // Stereo.
+    write(to, 4u32);
+    0
+}
+//= i32 IDirectSound8_VerifyCertification(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_IDirectSound8_VerifyCertification(_this: u32, to: u32) -> i32 {
+    write(to, 1u32);
     0
 }
 //= i32 IDirectSound8_SetCooperativeLevel(ptr, i32, i32)
@@ -213,6 +243,7 @@ pub extern "C" fn x_IDirectSound8_CreateSoundBuffer(_this: u32, description: u32
         let b = buffer(object);
         b.voice = Some(i);
         b.rate = v.rate;
+        b.format = (v.channels, v.rate, v.bits);
     }
     write(to, object);
     0
@@ -224,9 +255,9 @@ pub extern "C" fn x_IDirectSound8_DuplicateSoundBuffer(_this: u32, of: u32, to: 
     let Some(i) = unused() else { return 0x8878_000au32 as i32 };
     *voice(i) = Voice { playing: 0, position: 0, seek: voice(i).seek, ..*voice(from) };
     let object = new_buffer(false);
-    let (volume, pan, rate) = (buffer(of).volume, buffer(of).pan, buffer(of).rate);
+    let (volume, pan, rate, format) = (buffer(of).volume, buffer(of).pan, buffer(of).rate, buffer(of).format);
     let b = buffer(object);
-    (b.voice, b.volume, b.pan, b.rate) = (Some(i), volume, pan, rate);
+    (b.voice, b.volume, b.pan, b.rate, b.format) = (Some(i), volume, pan, rate, format);
     mix(b);
     write(to, object);
     0
@@ -234,9 +265,47 @@ pub extern "C" fn x_IDirectSound8_DuplicateSoundBuffer(_this: u32, of: u32, to: 
 
 //= i32 IDirectSoundBuffer8_SetFormat(ptr, ptr)
 #[no_mangle]
-pub extern "C" fn x_IDirectSoundBuffer8_SetFormat(_this: u32, _format: u32) -> i32 {
+pub extern "C" fn x_IDirectSoundBuffer8_SetFormat(this: u32, format: u32) -> i32 {
+    // Only the primary buffer's can be set, which has no samples: it is kept.
+    if !buffer(this).primary {
+        return 0x8878_0032u32 as i32;
+    }
+    buffer(this).format = (read::<u16>(format + 2) as u32, read(format + 4), read::<u16>(format + 14) as u32);
     0
 }
+//= i32 IDirectSoundBuffer8_GetFormat(ptr, ptr, i32, ptr)
+#[no_mangle]
+pub extern "C" fn x_IDirectSoundBuffer8_GetFormat(this: u32, to: u32, room: u32, size: u32) -> i32 {
+    let (channels, rate, bits) = buffer(this).format;
+    let align = channels * bits / 8;
+    let fields = [1 | channels << 16, rate, rate * align, align | bits << 16, 0];
+    let all: Vec<u8> = fields.iter().flat_map(|v| v.to_le_bytes()).take(18).collect();
+    if to != 0 {
+        let n = room.min(18);
+        bytes(to, n).copy_from_slice(&all[..n as usize]);
+    }
+    put(size, 18u32);
+    0
+}
+//= i32 IDirectSoundBuffer8_GetPan(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_IDirectSoundBuffer8_GetPan(this: u32, to: u32) -> i32 {
+    write(to, buffer(this).pan);
+    0
+}
+//= i32 IDirectSoundBuffer8_Initialize(ptr, ptr, ptr) => 0
+// There are no effects.
+//= i32 IDirectSoundBuffer8_SetFX(ptr, i32, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_IDirectSoundBuffer8_SetFX(_this: u32, count: u32, _effects: u32, _results: u32) -> i32 {
+    if count == 0 {
+        0
+    } else {
+        0x8000_4001u32 as i32
+    }
+}
+//= i32 IDirectSoundBuffer8_AcquireResources(ptr, i32, i32, ptr) => 0
+//= i32 IDirectSoundBuffer8_GetObjectInPath(ptr, ptr, i32, ptr, ptr) => -2147467262
 //= i32 IDirectSoundBuffer8_GetCaps(ptr, ptr)
 #[no_mangle]
 pub extern "C" fn x_IDirectSoundBuffer8_GetCaps(this: u32, to: u32) -> i32 {
@@ -362,8 +431,8 @@ pub extern "C" fn x_IDirectSoundBuffer8_SetPan(this: u32, to: i32) -> i32 {
 #[no_mangle]
 pub extern "C" fn x_IDirectSoundBuffer8_SetFrequency(this: u32, to: u32) -> i32 {
     let b = buffer(this);
-    if let Some(i) = b.voice {
-        b.rate = if to == 0 { voice(i).rate } else { to };
+    if b.voice.is_some() {
+        b.rate = if to == 0 { b.format.1 } else { to };
         mix(b);
     }
     0
@@ -419,13 +488,112 @@ pub extern "C" fn x_IDirectSound3DBuffer_SetMaxDistance(this: u32, to: f32, _whe
 }
 //= i32 IDirectSound3DBuffer_SetMode(ptr, i32, i32)
 #[no_mangle]
-pub extern "C" fn x_IDirectSound3DBuffer_SetMode(_this: u32, _mode: u32, _when: u32) -> i32 {
+pub extern "C" fn x_IDirectSound3DBuffer_SetMode(this: u32, mode: u32, _when: u32) -> i32 {
+    buffer(this).mode = mode;
+    mix(buffer(this));
     0
 }
 //= i32 IDirectSound3DBuffer_SetVelocity(ptr, float, float, float, i32)
-//= i32 IDirectSound3DListener_SetVelocity(ptr, float, float, float, i32) = x_IDirectSound3DBuffer_SetVelocity
 #[no_mangle]
-pub extern "C" fn x_IDirectSound3DBuffer_SetVelocity(_this: u32, _x: f32, _y: f32, _z: f32, _when: u32) -> i32 {
+pub extern "C" fn x_IDirectSound3DBuffer_SetVelocity(this: u32, x: f32, y: f32, z: f32, _when: u32) -> i32 {
+    buffer(this).velocity = [x, y, z];
+    0
+}
+//= i32 IDirectSound3DListener_SetVelocity(ptr, float, float, float, i32) => 0
+// Cones are not heard.
+//= i32 IDirectSound3DBuffer_SetConeAngles(ptr, i32, i32, i32) => 0
+//= i32 IDirectSound3DBuffer_SetConeOrientation(ptr, float, float, float, i32) => 0
+//= i32 IDirectSound3DBuffer_SetConeOutsideVolume(ptr, i32, i32) => 0
+fn vector(to: u32, v: [f32; 3]) {
+    (0..3).for_each(|i| write(to + 4 * i as u32, v[i]));
+}
+fn vector_at(at: u32) -> [f32; 3] {
+    [read(at), read(at + 4), read(at + 8)]
+}
+//= i32 IDirectSound3DBuffer_GetPosition(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_IDirectSound3DBuffer_GetPosition(this: u32, to: u32) -> i32 {
+    vector(to, buffer(this).position);
+    0
+}
+//= i32 IDirectSound3DBuffer_GetVelocity(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_IDirectSound3DBuffer_GetVelocity(this: u32, to: u32) -> i32 {
+    vector(to, buffer(this).velocity);
+    0
+}
+//= i32 IDirectSound3DBuffer_GetMinDistance(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_IDirectSound3DBuffer_GetMinDistance(this: u32, to: u32) -> i32 {
+    write(to, buffer(this).least);
+    0
+}
+//= i32 IDirectSound3DBuffer_GetMaxDistance(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_IDirectSound3DBuffer_GetMaxDistance(this: u32, to: u32) -> i32 {
+    write(to, buffer(this).most);
+    0
+}
+//= i32 IDirectSound3DBuffer_GetMode(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_IDirectSound3DBuffer_GetMode(this: u32, to: u32) -> i32 {
+    write(to, buffer(this).mode);
+    0
+}
+// `DS3DBUFFER`: its size, place, velocity, cone, distances and mode.
+//= i32 IDirectSound3DBuffer_GetAllParameters(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_IDirectSound3DBuffer_GetAllParameters(this: u32, to: u32) -> i32 {
+    let b = buffer(this);
+    vector(to + 4, b.position);
+    vector(to + 16, b.velocity);
+    write(to + 28, 360u32);
+    write(to + 32, 360u32);
+    vector(to + 36, [0.0, 0.0, 1.0]);
+    write(to + 48, 0u32);
+    write(to + 52, b.least);
+    write(to + 56, b.most);
+    write(to + 60, b.mode);
+    0
+}
+//= i32 IDirectSound3DBuffer_SetAllParameters(ptr, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_IDirectSound3DBuffer_SetAllParameters(this: u32, from: u32, _when: u32) -> i32 {
+    let b = buffer(this);
+    (b.position, b.velocity) = (vector_at(from + 4), vector_at(from + 16));
+    (b.least, b.most, b.mode) = (read(from + 52), read(from + 56), read(from + 60));
+    mix(b);
+    0
+}
+//= i32 IDirectSound3DListener_GetPosition(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_IDirectSound3DListener_GetPosition(_this: u32, to: u32) -> i32 {
+    vector(to, sound().at);
+    0
+}
+//= i32 IDirectSound3DListener_GetOrientation(ptr, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_IDirectSound3DListener_GetOrientation(_this: u32, front: u32, top: u32) -> i32 {
+    vector(front, sound().front);
+    vector(top, sound().top);
+    0
+}
+// `DS3DLISTENER`: its size, place, velocity, front, top and three factors.
+//= i32 IDirectSound3DListener_GetAllParameters(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_IDirectSound3DListener_GetAllParameters(_this: u32, to: u32) -> i32 {
+    let s = sound();
+    for (i, v) in [s.at, [0.0; 3], s.front, s.top, [1.0; 3]].into_iter().enumerate() {
+        vector(to + 4 + 12 * i as u32, v);
+    }
+    0
+}
+//= i32 IDirectSound3DListener_SetAllParameters(ptr, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_IDirectSound3DListener_SetAllParameters(_this: u32, from: u32, _when: u32) -> i32 {
+    let s = sound();
+    (s.at, s.front, s.top) = (vector_at(from + 4), vector_at(from + 28), vector_at(from + 40));
+    mix_all();
     0
 }
 //= i32 IDirectSound3DListener_SetPosition(ptr, float, float, float, i32)

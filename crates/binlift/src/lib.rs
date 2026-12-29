@@ -5,6 +5,7 @@ pub mod bundle;
 pub mod disc;
 mod facts;
 mod interpret;
+pub mod metadbs;
 mod nasm;
 mod observe;
 pub mod output;
@@ -229,8 +230,8 @@ pub fn rebase(bytes: Vec<u8>, system: &System) -> Result<Vec<u8>> {
 
 /// The DLLs and plugins that a 32-bit program at `file` brings with it, to be
 /// lifted into one image with it. Each stays at the address it was linked for
-/// if that is free, and is moved otherwise.
-pub fn together(file: &Path, bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
+/// if that is free and below `end`, and is moved otherwise.
+pub fn together(file: &Path, bytes: &[u8], end: u64) -> Result<Vec<(String, Vec<u8>)>> {
     use lift_formats::pe::{Pe, MACHINE_I386};
     let folder = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let list = |folder: &Path| -> Result<Vec<PathBuf>> {
@@ -258,12 +259,12 @@ pub fn together(file: &Path, bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
         let mut bytes = std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
         let Some(pe) = Pe::parse(&bytes).filter(|pe| pe.machine == MACHINE_I386) else { continue };
         let free = |r: &std::ops::Range<u64>, taken: &[std::ops::Range<u64>]| {
-            r.end <= 0x7000_0000 && taken.iter().all(|t| r.end <= t.start || t.end <= r.start)
+            r.end <= end && taken.iter().all(|t| r.end <= t.start || t.end <= r.start)
         };
         let mut at = span(&pe);
         if !free(&at, &taken) {
             let length = at.end - at.start;
-            let base = (0x1000_0000..0x7000_0000)
+            let base = (0x1000_0000..end)
                 .step_by(0x10_0000)
                 .find(|&b| free(&(b..b + length), &taken))
                 .with_context(|| format!("there is no room for {name}"))?;

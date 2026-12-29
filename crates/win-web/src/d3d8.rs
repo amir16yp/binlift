@@ -95,14 +95,19 @@ fn device() -> &'static mut Device {
 }
 
 /// Add a command. Those that change state are also what a state block records.
-fn command(op: u32, words: &[u32]) {
+pub fn command(op: u32, words: &[u32]) {
     let d = device();
     let out = d.recording.as_mut().unwrap_or(&mut d.commands);
     out.extend([op, words.len() as u32]);
     out.extend_from_slice(words);
 }
 
-fn flush() {
+/// How many words wait to be sent.
+pub fn waiting() -> usize {
+    device().commands.len()
+}
+
+pub fn flush() {
     let d = device();
     if !d.commands.is_empty() {
         unsafe { host::blw_gpu(d.commands.as_ptr(), d.commands.len()) };
@@ -115,7 +120,7 @@ fn words(a: u32, n: u32) -> Vec<u32> {
 }
 
 /// Append `length` bytes, padded to words.
-fn append(out: &mut Vec<u32>, data: u32, length: u32) {
+pub fn append(out: &mut Vec<u32>, data: u32, length: u32) {
     let from = bytes(data, length);
     out.extend(from.chunks(4).map(|c| {
         let mut w = [0; 4];

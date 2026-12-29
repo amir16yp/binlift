@@ -53,7 +53,33 @@ struct Import {
     value: *const u8,
 }
 
+/// A DLL that came with the program, in its image.
+#[repr(C)]
+struct Module {
+    name: *const u8,
+    base: u32,
+    size: u32,
+    entry: u32,
+    /// Whether the program itself imports from it.
+    at_start: u32,
+}
+#[repr(C)]
+struct Export {
+    name: *const u8,
+    module: u32,
+    ordinal: u32,
+    at: u32,
+}
+
 extern "C" {
+    #[link_name = "bl.modules"]
+    static MODULES: [Module; 0];
+    #[link_name = "bl.module_count"]
+    static MODULE_COUNT: u64;
+    #[link_name = "bl.module_exports"]
+    static EXPORTS: [Export; 0];
+    #[link_name = "bl.module_export_count"]
+    static EXPORT_COUNT: u64;
     #[link_name = "bl.apis"]
     static APIS_TABLE: [Api; 0];
     #[link_name = "bl.api_count"]
@@ -99,6 +125,8 @@ pub struct Core {
     current: usize,
     pub image_base: u32,
     pub image_size: u32,
+    /// How often each module is open, and whether it ever was.
+    opened: Vec<(u32, bool)>,
 }
 
 /// The state of the runtime, which only the thread with the lock touches. No
@@ -122,6 +150,7 @@ pub fn core() -> &'static mut Core {
         current: 0,
         image_base: 0,
         image_size: 0,
+        opened: Vec::new(),
     })
 }
 
@@ -231,6 +260,15 @@ impl Memory {
         let address = from as u32 * UNIT;
         bytes(address, n as u32 * UNIT).fill(0);
         address
+    }
+
+    /// Keep what is at `at` from being given out, though parts may be taken.
+    fn reserve(&mut self, at: u32, size: u32) {
+        for unit in at / UNIT..(at + size).div_ceil(UNIT) {
+            if self.units.get(unit as usize) == Some(&0) {
+                self.pages(unit * UNIT, UNIT);
+            }
+        }
     }
 
     pub fn release(&mut self, a: u32) -> bool {
@@ -586,8 +624,10 @@ pub extern "C" fn bl_thread_main(id: u32) {
         let index = core().current;
         let cpu = start_thread(index);
         tls_callbacks(cpu, 2);
+        tell_modules(2);
         let (start, parameter) = (current().start, current().parameter);
         let code = callback(cpu, start, &[parameter]);
+        tell_modules(3);
         tls_callbacks(cpu, 3);
         end_thread(code);
     }
@@ -599,6 +639,126 @@ pub fn end_thread(code: u32) {
     t.done = true;
     t.code = code;
     changed();
+}
+
+// ---- The program's DLLs --------------------------------------------------------
+
+fn modules() -> &'static [Module] {
+    unsafe { std::slice::from_raw_parts(std::ptr::addr_of!(MODULES).cast(), MODULE_COUNT as usize) }
+}
+
+fn imports() -> &'static [Import] {
+    unsafe { std::slice::from_raw_parts(std::ptr::addr_of!(IMPORTS).cast(), IMPORT_COUNT as usize) }
+}
+
+/// Put the data and the imports of the image that are in this range as they are
+/// at the start.
+fn fill(base: u32, size: u32) {
+    let data = unsafe { &*(*core().program).data };
+    for row in unsafe { std::slice::from_raw_parts(data.rows, data.count as usize) } {
+        if (row.to as u32).wrapping_sub(base) < size {
+            unsafe { std::ptr::copy(row.bytes, row.to as u32 as usize as *mut u8, row.length as usize) };
+        }
+    }
+    for i in imports().iter().filter(|i| (i.slot as u32).wrapping_sub(base) < size) {
+        write(i.slot as u32, guest_of(i.value as usize as u32));
+    }
+}
+
+fn module_at(address: u32) -> Option<usize> {
+    modules().iter().position(|m| address.wrapping_sub(m.base) < m.size)
+}
+
+/// The DLL of a name, which may have a path and need not have its extension.
+pub fn module_named(name: &str) -> Option<usize> {
+    let name = name.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
+    let name = name.trim_end_matches(".dll");
+    modules().iter().position(|m| {
+        let own = String::from_utf8_lossy(cstr(m.name as usize as u32)).to_ascii_lowercase();
+        own.trim_end_matches(".dll") == name
+    })
+}
+
+pub fn module_base(i: usize) -> u32 {
+    modules()[i].base
+}
+
+/// The file name of the DLL that is at `handle`.
+pub fn module_file(handle: u32) -> Option<String> {
+    let m = &modules()[module_at(handle)?];
+    Some(String::from_utf8_lossy(cstr(m.name as usize as u32)).into_owned())
+}
+
+/// The DLLs that one imports from.
+fn needed(i: usize) -> Vec<usize> {
+    let m = &modules()[i];
+    let mut all = Vec::new();
+    for import in imports().iter().filter(|x| (x.slot as u32).wrapping_sub(m.base) < m.size) {
+        if let Some(j) = module_at(import.value as usize as u32).filter(|j| *j != i && !all.contains(j)) {
+            all.push(j);
+        }
+    }
+    all
+}
+
+/// Open a DLL, and the first time start it after those that it needs. One that
+/// was closed before begins with its data as at first. Returns its handle, or 0
+/// if it did not want to start.
+pub fn open_module(i: usize) -> u32 {
+    let m = &modules()[i];
+    let (users, used) = core().opened[i];
+    core().opened[i] = (users + 1, true);
+    if users == 0 {
+        if used {
+            fill(m.base, m.size);
+        }
+        for j in needed(i) {
+            open_module(j);
+        }
+        if m.entry != 0 && call(m.entry, &[m.base, 1, 0]) == 0 {
+            log(&format!("binlift: {} did not start", module_file(m.base).unwrap_or_default()));
+            core().opened[i].0 = 0;
+            return 0;
+        }
+    }
+    m.base
+}
+
+pub fn close_module(handle: u32) {
+    let Some(i) = module_at(handle) else { return };
+    let users = core().opened[i].0;
+    core().opened[i].0 = users.saturating_sub(1);
+    if users == 1 {
+        let m = &modules()[i];
+        if m.entry != 0 {
+            call(m.entry, &[m.base, 0, 0]);
+        }
+        for j in needed(i) {
+            close_module(modules()[j].base);
+        }
+    }
+}
+
+/// Tell the DLLs that a thread starts (2) or ends (3).
+fn tell_modules(reason: u32) {
+    for (i, m) in modules().iter().enumerate() {
+        if m.entry != 0 && core().opened[i].0 != 0 {
+            call(m.entry, &[m.base, reason, 0]);
+        }
+    }
+}
+
+/// What a DLL exports under a name, or under a number if `name` is one.
+pub fn export(handle: u32, name: u32) -> u32 {
+    let all = unsafe { std::slice::from_raw_parts(std::ptr::addr_of!(EXPORTS).cast::<Export>(), EXPORT_COUNT as usize) };
+    let found = all.iter().filter(|e| e.module == handle).find(|e| {
+        if name < 0x10000 {
+            e.ordinal == name
+        } else {
+            !e.name.is_null() && cstr(e.name as usize as u32) == cstr(name)
+        }
+    });
+    found.map_or(0, |e| e.at)
 }
 
 // ---- Running -----------------------------------------------------------------
@@ -702,7 +862,7 @@ pub extern "C" fn x86_in(cpu: *mut State, port: i32, _bytes: i32) -> u64 {
 }
 
 #[no_mangle]
-pub extern "C" fn x86_out(cpu: *mut State, port: i32, _bytes: i32, _value: i32) {
+pub extern "C" fn x86_out(cpu: *mut State, port: i32, _bytes: i32, _value: i64) -> i64 {
     trapped(cpu, "port access", port)
 }
 
@@ -724,17 +884,22 @@ pub unsafe extern "C" fn blrt_main(program: *const Program, _argc: i32, _argv: u
     if c.image_base as u64 + c.image_size as u64 > GUEST_END as u64 || c.memory.pages(c.image_base, c.image_size) == 0 {
         die(&format!("binlift: the program cannot be at {:#x}", c.image_base));
     }
-    let data = &*(*program).data;
-    for row in std::slice::from_raw_parts(data.rows, data.count as usize) {
-        std::ptr::copy(row.bytes, row.to as u32 as usize as *mut u8, row.length as usize);
+    for m in modules() {
+        if m.base as u64 + m.size as u64 > GUEST_END as u64 {
+            die("binlift: the program's DLLs do not fit into its memory");
+        }
+        c.memory.reserve(m.base, m.size);
     }
-    let imports = std::slice::from_raw_parts(std::ptr::addr_of!(IMPORTS).cast::<Import>(), IMPORT_COUNT as usize);
-    for i in imports {
-        write(i.slot as u32, guest_of(i.value as usize as u32));
-    }
+    c.opened = vec![(0, false); modules().len()];
+    fill(0, u32::MAX);
     c.threads.push(new_thread(0, 0, false));
     let cpu = start_thread(0);
     tls_callbacks(cpu, 1);
+    for (i, m) in modules().iter().enumerate() {
+        if m.at_start != 0 {
+            open_module(i);
+        }
+    }
     let code = callback(cpu, (*program).entry as u32, &[]);
     host::blw_exit(code as i32);
     0

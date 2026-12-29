@@ -3,7 +3,7 @@
 "use strict";
 
 // The words of the shared control memory.
-const NEXT = 0, SERVING = 1, CHANGED = 2, DONE = 3, SENT = 4, HEAD = 5, TAIL = 6, RING = 16, EVENTS = 1024;
+const NEXT = 0, SERVING = 1, CHANGED = 2, DONE = 3, SENT = 4, HEAD = 5, TAIL = 6, READ = 7, RING = 16, EVENTS = 1024;
 
 onmessage = ({ data: { module, memory, control, files, left, began, thread } }) => {
   // Files of the program's folder that the build did not take.
@@ -28,6 +28,25 @@ onmessage = ({ data: { module, memory, control, files, left, began, thread } }) 
   function signal() {
     Atomics.add(words, CHANGED, 1);
     Atomics.notify(words, CHANGED);
+  }
+  // Of a large file only pieces are fetched, the newest of which are kept.
+  const PIECE = 1 << 20, KEPT = 64, pieces = new Map();
+  function piece(file, n) {
+    const url = file.url + "/" + String(n).padStart(5, "0");
+    let data = pieces.get(url);
+    if (data) {
+      pieces.delete(url);
+    } else {
+      const request = new XMLHttpRequest();
+      request.open("GET", url, false);
+      request.responseType = "arraybuffer";
+      request.send();
+      if (request.status !== 200) throw new Error(`cannot fetch ${url}`);
+      data = new Uint8Array(request.response);
+      if (pieces.size >= KEPT) pieces.delete(pieces.keys().next().value);
+    }
+    pieces.set(url, data);
+    return data;
   }
   const list = () => encoder.encode([...files.keys()].join("\n"));
 
@@ -67,10 +86,18 @@ onmessage = ({ data: { module, memory, control, files, left, began, thread } }) 
       if (behind.delete(name)) console.warn(`binlift: the program wants ${name}, which is in its folder but was not bundled: build again with --include ${name}`);
       return -1;
     },
-    blw_file_read: (at, length, to) => {
-      const file = files.get(text(at, length));
-      bytes(to, file.length).set(file);
+    blw_file_read: (at, length, from, to, count) => {
+      const file = files.get(text(at, length)), out = bytes(to, count);
+      if (!file.url) return out.set(file.subarray(from, from + out.length));
+      for (let done = 0; done < out.length;) {
+        const where = from + done, within = where % PIECE;
+        const part = piece(file, Math.floor(where / PIECE)).subarray(within, within + out.length - done);
+        if (!part.length) throw new Error(`${file.url} is shorter than it should be`);
+        out.set(part, done);
+        done += part.length;
+      }
     },
+    blw_mouse: (held) => postMessage({ type: "mouse", held: !!held }),
     blw_file_save: (at, length, data, size) => {
       const name = text(at, length);
       const now = size < 0 ? null : bytes(data, size).slice();
@@ -86,6 +113,12 @@ onmessage = ({ data: { module, memory, control, files, left, began, thread } }) 
     blw_gpu: (at, count) => {
       const copy = new Uint32Array(memory.buffer, at >>> 0, count >>> 0).slice();
       postMessage({ type: "gpu", words: copy.buffer }, [copy.buffer]);
+    },
+    // Only the thread that has the lock reads, so the answer is its own.
+    blw_gpu_read: (id, part, width, height, format, to, pitch) => {
+      const before = Atomics.load(words, READ);
+      postMessage({ type: "read", id: id >>> 0, part, width, height, format, to: to >>> 0, pitch });
+      while (Atomics.load(words, READ) === before) Atomics.wait(words, READ, before, 100);
     },
     blw_present: () => {
       postMessage({ type: "present" });

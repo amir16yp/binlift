@@ -18,11 +18,15 @@
 mod com;
 pub mod core;
 mod d3d8;
+mod d3d9;
+mod ddraw;
 mod dinput;
 mod dsound;
 mod files;
 mod host;
 mod kernel;
+mod net;
+mod quartz;
 mod text;
 mod user;
 

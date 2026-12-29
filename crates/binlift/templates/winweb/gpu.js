@@ -802,7 +802,7 @@ class Gpu {
       lines.push(`out.diffuse = ${have.diffuse ?? "vec4f(1.0)"}; out.specular = ${have.specular ?? "vec4f(0.0)"};`);
     }
     // Texture coordinates of each stage.
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 8; i++) {
       const s = stages.find((x) => x.index === i);
       if (!s) continue;
       const generated = s.coordinates >>> 16;

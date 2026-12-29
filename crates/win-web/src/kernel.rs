@@ -22,6 +22,8 @@ enum Object {
     Mutex { owner: u32, count: u32 },
     Semaphore { count: i32, most: i32 },
     Thread(u32),
+    /// A file as memory, or if there is no file, memory that all views share.
+    Mapping { file: Option<files::File>, memory: u32, size: u32 },
 }
 
 fn kernel() -> &'static mut Kernel {
@@ -206,8 +208,9 @@ pub extern "C" fn x_RtlUnwind(_frame: u32, _to: u32, _record: u32, _value: u32) 
 }
 //= i32 IsProcessorFeaturePresent(i32)
 #[no_mangle]
-pub extern "C" fn x_IsProcessorFeaturePresent(_feature: u32) -> i32 {
-    0
+pub extern "C" fn x_IsProcessorFeaturePresent(feature: u32) -> i32 {
+    // MMX, SSE, the time stamp and SSE2.
+    matches!(feature, 3 | 6 | 8 | 10) as i32
 }
 //= ptr GetCommandLineA()
 #[no_mangle]
@@ -294,8 +297,9 @@ pub extern "C" fn x_GetSystemDirectoryA(to: u32, capacity: u32) -> i32 {
 }
 //= i32 GetModuleFileNameA(i64, ptr, i32)
 #[no_mangle]
-pub extern "C" fn x_GetModuleFileNameA(_module: i64, to: u32, capacity: u32) -> i32 {
-    let name = format!("{FOLDER}\\game.exe");
+pub extern "C" fn x_GetModuleFileNameA(module: i64, to: u32, capacity: u32) -> i32 {
+    let file = rt::module_file(module as u32).unwrap_or_else(|| "game.exe".into());
+    let name = format!("{FOLDER}\\{file}");
     put_str(to, capacity, name.as_bytes());
     name.len() as i32
 }
@@ -304,7 +308,11 @@ pub extern "C" fn x_GetModuleFileNameA(_module: i64, to: u32, capacity: u32) -> 
 
 /// The libraries of Windows that a program may load: their handles are numbers
 /// that are never memory.
-const LIBRARIES: [&str; 8] = ["kernel32", "user32", "gdi32", "advapi32", "d3d8", "dsound", "dinput8", "winmm"];
+/// `dpnhpast` is DirectPlay's, by which programs know a complete DirectX.
+const LIBRARIES: [&str; 14] = [
+    "kernel32", "user32", "gdi32", "advapi32", "d3d8", "dsound", "dinput8", "winmm", "d3d9", "shell32", "ole32", "ws2_32",
+    "ddraw", "dpnhpast",
+];
 const LIBRARY: u32 = 0x7fff_0000;
 
 fn module(name: u32) -> u32 {
@@ -315,6 +323,7 @@ fn module(name: u32) -> u32 {
     let name = name.rsplit(['\\', '/']).next().unwrap_or("").trim_end_matches(".dll");
     match LIBRARIES.iter().position(|l| *l == name) {
         Some(n) => LIBRARY + n as u32 * 0x100,
+        None if rt::module_named(name).is_some() => rt::module_named(name).map_or(0, rt::module_base),
         None => {
             log(&format!("binlift: the program looked for {name}, which there is none of"));
             set_error(126);
@@ -330,17 +339,22 @@ pub extern "C" fn x_GetModuleHandleA(name: u32) -> i64 {
 //= i64 LoadLibraryA(ptr)
 #[no_mangle]
 pub extern "C" fn x_LoadLibraryA(name: u32) -> i64 {
+    if let Some(i) = rt::module_named(&String::from_utf8_lossy(cstr(name))) {
+        return rt::open_module(i) as i64;
+    }
     module(name) as i64
 }
 //= i32 FreeLibrary(i64)
 #[no_mangle]
-pub extern "C" fn x_FreeLibrary(_module: i64) -> i32 {
+pub extern "C" fn x_FreeLibrary(module: i64) -> i32 {
+    rt::close_module(module as u32);
     1
 }
 //= i32 GetProcAddress(i64, ptr)
 #[no_mangle]
-pub extern "C" fn x_GetProcAddress(_module: i64, name: u32) -> i32 {
-    let found = if name < 0x10000 { 0 } else { named(std::str::from_utf8(cstr(name)).unwrap_or("")) };
+pub extern "C" fn x_GetProcAddress(module: i64, name: u32) -> i32 {
+    let own = rt::export(module as u32, name);
+    let found = if own != 0 { own } else if name < 0x10000 { 0 } else { named(std::str::from_utf8(cstr(name)).unwrap_or("")) };
     if found == 0 {
         set_error(127);
     }
@@ -459,6 +473,39 @@ pub extern "C" fn x_GetLocaleInfoA(_locale: u32, what: u32, to: u32, capacity: u
     };
     put_str(to, capacity, value);
     value.len() as i32 + 1
+}
+//= i32 GetLocaleInfoW(i32, i32, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_GetLocaleInfoW(locale: u32, what: u32, to: u32, capacity: u32) -> i32 {
+    let narrow = alloc(80);
+    let n = x_GetLocaleInfoA(locale, what, narrow, 80);
+    if capacity != 0 {
+        for i in 0..(n as u32).min(capacity) {
+            write(to + 2 * i, read::<u8>(narrow + i) as u16);
+        }
+    }
+    free(narrow);
+    n
+}
+//= i32 GetUserDefaultLCID|GetSystemDefaultLCID() => 1033
+//= i32 IsValidLocale(i32, i32)
+#[no_mangle]
+pub extern "C" fn x_IsValidLocale(locale: u32, _flags: u32) -> i32 {
+    (locale == 1033) as i32
+}
+//= i32 IsValidCodePage(i32)
+#[no_mangle]
+pub extern "C" fn x_IsValidCodePage(page: u32) -> i32 {
+    matches!(page, 437 | 1252 | 65001) as i32
+}
+//= i32 EnumSystemLocalesA(i32, i32)
+#[no_mangle]
+pub extern "C" fn x_EnumSystemLocalesA(callback: u32, _flags: u32) -> i32 {
+    let name = alloc(16);
+    put_str(name, 16, b"00000409");
+    call(callback, &[name]);
+    free(name);
+    1
 }
 
 // ---- Thread-local storage ----------------------------------------------------
@@ -670,13 +717,14 @@ fn ready(handle: i64, take: bool) -> bool {
             let t = *t;
             rt::core().threads.iter().all(|x| x.id != t || x.done)
         }
-        None => true,
+        Some(Object::Mapping { .. }) | None => true,
     }
 }
 
 fn wait_for(handles: &[i64], all: bool, milliseconds: u32) -> i32 {
     let until = (milliseconds != u32::MAX).then(|| now() + milliseconds as f64);
     loop {
+        crate::dinput::watch();
         if all {
             if handles.iter().all(|&h| ready(h, false)) {
                 handles.iter().for_each(|&h| {
@@ -776,4 +824,215 @@ pub extern "C" fn x_InterlockedExchange(at: u32, to: i32) -> i32 {
     let old = read(at);
     write(at, to);
     old
+}
+
+// ---- More of the process ------------------------------------------------------
+
+//= i64 GetCurrentThread() => -2
+//= i32 GetThreadPriority(i64) => 0
+//= i32 SetErrorMode(i32) => 0
+//= i32 SetConsoleCtrlHandler(i32, i32) => 1
+//= i32 timeBeginPeriod|timeEndPeriod(i32) => 0
+//= i32 timeGetDevCaps(ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_timeGetDevCaps(to: u32, _size: u32) -> i32 {
+    write(to, 1u32);
+    write(to + 4, 1_000_000u32);
+    0
+}
+// Windows XP.
+//= i32 GetVersion() => 170393861
+//= i32 GetEnvironmentVariableA(ptr, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_GetEnvironmentVariableA(_name: u32, _to: u32, _capacity: u32) -> i32 {
+    set_error(203);
+    0
+}
+//= i32 WaitForSingleObjectEx(i64, i32, i32)
+#[no_mangle]
+pub extern "C" fn x_WaitForSingleObjectEx(handle: i64, milliseconds: u32, _alertable: i32) -> i32 {
+    x_WaitForSingleObject(handle, milliseconds)
+}
+//= void OutputDebugStringA(ptr)
+#[no_mangle]
+pub extern "C" fn x_OutputDebugStringA(text: u32) {
+    log(String::from_utf8_lossy(cstr(text)).trim_end());
+}
+//= void FatalAppExitA(i32, ptr)
+#[no_mangle]
+pub extern "C" fn x_FatalAppExitA(_action: u32, text: u32) {
+    die(&String::from_utf8_lossy(cstr(text)));
+}
+// The memory of these never moves, so that a handle is the address.
+//= ptr LocalAlloc|GlobalAlloc(i32, i32) = x_LocalAlloc
+#[no_mangle]
+pub extern "C" fn x_LocalAlloc(flags: u32, size: u32) -> u32 {
+    x_HeapAlloc(0, if flags & 0x40 != 0 { 8 } else { 0 }, size)
+}
+//= ptr LocalFree|GlobalFree(ptr) = x_LocalFree
+#[no_mangle]
+pub extern "C" fn x_LocalFree(p: u32) -> u32 {
+    memory().free(p);
+    0
+}
+
+// ---- Files as memory ----------------------------------------------------------
+
+//= i64 CreateFileMappingA(i64, ptr, i32, i32, i32, ptr)
+#[no_mangle]
+pub extern "C" fn x_CreateFileMappingA(file: i64, _sa: u32, _protection: u32, _high: u32, low: u32, _name: u32) -> i64 {
+    if file == -1 {
+        let memory = rt::memory().pages(0, low);
+        if memory == 0 {
+            set_error(8);
+            return 0;
+        }
+        return add(Object::Mapping { file: None, memory, size: low });
+    }
+    let Some(file) = files::of(file) else {
+        set_error(6);
+        return 0;
+    };
+    let size = if low == 0 { file.length() as u32 } else { low };
+    if size == 0 {
+        set_error(1006);
+        return 0;
+    }
+    add(Object::Mapping { file: Some(file), memory: 0, size })
+}
+// What is written to a view of a file is not written to the file.
+//= ptr MapViewOfFile(i64, i32, i32, i32, i32)
+#[no_mangle]
+pub extern "C" fn x_MapViewOfFile(handle: i64, access: u32, _high: u32, low: u32, length: u32) -> u32 {
+    let Some(Object::Mapping { file, memory, size }) = kernel().objects.get(&handle) else {
+        set_error(6);
+        return 0;
+    };
+    if low > *size {
+        set_error(87);
+        return 0;
+    }
+    let Some(file) = file else { return memory + low };
+    if access & 2 != 0 && access != 0xf_001f {
+        log("binlift: what the program writes to a file through memory is not kept");
+    }
+    let length = if length == 0 { size - low } else { length };
+    let at = rt::memory().pages(0, length);
+    if at == 0 {
+        set_error(8);
+        return 0;
+    }
+    file.read_at(low as u64, bytes(at, length));
+    at
+}
+//= i32 UnmapViewOfFile(ptr)
+#[no_mangle]
+pub extern "C" fn x_UnmapViewOfFile(at: u32) -> i32 {
+    let shared = kernel().objects.values().any(|o| match o {
+        Object::Mapping { memory, size, .. } => *memory != 0 && at.wrapping_sub(*memory) < *size,
+        _ => false,
+    });
+    if !shared {
+        memory().release(at);
+    }
+    1
+}
+
+// ---- Resources ----------------------------------------------------------------
+
+/// A resource's name: a number, or text in capitals.
+enum Name {
+    Number(u32),
+    Text(Vec<u16>),
+}
+
+fn name_of(at: u32, wide: bool) -> Name {
+    if at < 0x10000 {
+        return Name::Number(at);
+    }
+    let text: Vec<u16> = if wide {
+        (0..).map(|i| read::<u16>(at + 2 * i)).take_while(|c| *c != 0).collect()
+    } else {
+        cstr(at).iter().map(|c| *c as u16).collect()
+    };
+    let text = String::from_utf16_lossy(&text).to_ascii_uppercase();
+    match text.strip_prefix('#').and_then(|n| n.parse().ok()) {
+        Some(n) => Name::Number(n),
+        None => Name::Text(text.encode_utf16().collect()),
+    }
+}
+
+fn base_of(module: u32) -> u32 {
+    if module == 0 {
+        rt::core().image_base
+    } else {
+        module
+    }
+}
+
+/// The entry of a resource: where it is and its size.
+fn resource(module: u32, name: Name, kind: Name) -> Option<u32> {
+    let base = base_of(module);
+    let directory = read::<u32>(base + read::<u32>(base + 0x3c) + 24 + 96 + 16);
+    if directory == 0 {
+        return None;
+    }
+    let root = base + directory;
+    let inside = |at: u32, wanted: Option<&Name>| {
+        let count = read::<u16>(at + 12) as u32 + read::<u16>(at + 14) as u32;
+        (0..count).map(|i| at + 16 + 8 * i).find_map(|entry| {
+            let (id, to) = (read::<u32>(entry), read::<u32>(entry + 4));
+            let is = match wanted {
+                None => true,
+                Some(Name::Number(n)) => id == *n,
+                Some(Name::Text(text)) => {
+                    let own = root + (id & 0x7fff_ffff);
+                    id >> 31 != 0
+                        && read::<u16>(own) as usize == text.len()
+                        && text.iter().enumerate().all(|(i, c)| read::<u16>(own + 2 + 2 * i as u32) == *c)
+                }
+            };
+            is.then_some(root + (to & 0x7fff_ffff))
+        })
+    };
+    // Of its languages, the first.
+    inside(inside(inside(root, Some(&kind))?, Some(&name))?, None)
+}
+fn find_resource(module: u32, name: u32, kind: u32, wide: bool) -> u32 {
+    resource(module, name_of(name, wide), name_of(kind, wide)).unwrap_or_else(|| {
+        set_error(1814);
+        0
+    })
+}
+//= ptr FindResourceA(ptr, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_FindResourceA(module: u32, name: u32, kind: u32) -> u32 {
+    find_resource(module, name, kind, false)
+}
+//= ptr FindResourceW(ptr, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_FindResourceW(module: u32, name: u32, kind: u32) -> u32 {
+    find_resource(module, name, kind, true)
+}
+//= ptr LoadResource(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_LoadResource(module: u32, entry: u32) -> u32 {
+    if entry == 0 {
+        return 0;
+    }
+    base_of(module) + read::<u32>(entry)
+}
+//= ptr LockResource(ptr)
+#[no_mangle]
+pub extern "C" fn x_LockResource(at: u32) -> u32 {
+    at
+}
+//= i32 SizeofResource(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_SizeofResource(_module: u32, entry: u32) -> i32 {
+    if entry == 0 {
+        0
+    } else {
+        read(entry + 4)
+    }
 }

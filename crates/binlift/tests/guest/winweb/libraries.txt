@@ -1,0 +1,11 @@
+kernel32 CloseHandle@4 CreateEventA@16 CreateFileA@28 CreateFileMappingA@24 CreateThread@24 ExitProcess@4 FindResourceA@12 FreeLibrary@4
+kernel32 GetExitCodeThread@8 GetFileAttributesA@4 GetFileSize@8 GetFullPathNameA@16 GetLastError@0 GetModuleFileNameA@12 GetModuleHandleA@4
+kernel32 GetOverlappedResult@16 GetProcAddress@8 IsValidCodePage@4 LoadLibraryA@4 LoadResource@8 LockResource@4 MapViewOfFile@20
+kernel32 ReadFile@20 SetEvent@4 SetFilePointer@16 SizeofResource@8 Sleep@4 UnmapViewOfFile@4 WaitForSingleObject@8 WaitForSingleObjectEx@12
+kernel32 WriteFile@20 lstrcatA@8 lstrcmpiA@8 lstrcpyA@8 lstrlenA@4
+user32 CreateWindowExA@48 DefWindowProcA@16 DispatchMessageA@4 GetCursorPos@4 MapVirtualKeyA@8 PeekMessageA@20 RegisterClassA@4 wsprintfA
+advapi32 RegOpenKeyExA@20 RegQueryValueExA@24
+ole32 CoCreateInstance@20 CoInitialize@4
+dinput8 DirectInput8Create@20
+d3d9 Direct3DCreate9@4
+ws2_32 htons@4#9 inet_addr@4#11 WSAStartup@8#115

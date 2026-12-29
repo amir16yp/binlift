@@ -1,6 +1,6 @@
 """Turn published SNES disassemblies into symbol databases for binlift.
 
-    python -I tools/symbols/import_snes.py SOURCES symbols/snes
+    python -I tools/symbols/import_snes.py SOURCES metadbs/symbols/snes
 
 SOURCES holds clones of the repositories below, each in a directory named
 owner__repository. Only names, addresses, sizes and short notes are taken; a

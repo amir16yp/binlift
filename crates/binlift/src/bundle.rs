@@ -5,7 +5,13 @@ use crate::progress;
 use anyhow::{ensure, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+
+/// Files from this size on go into the build in pieces, of which the page fetches
+/// only those that the program reads. `worker.js` knows the size of a piece too.
+const LARGE: u64 = 4 << 20;
+const PIECE: u64 = 1 << 20;
 
 /// What no program reads of its own folder.
 const NEVER: [&str; 6] = ["exe", "dll", "url", "ico", "lnk", "dylib"];
@@ -180,6 +186,22 @@ fn icon(exe: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Copy a file into the folder `to`, as pieces that are named by their number.
+fn cut(from: &Path, to: &Path) -> Result<u64> {
+    fs::create_dir_all(to)?;
+    let mut file = fs::File::open(from)?;
+    let (mut size, mut n) = (0, 0);
+    loop {
+        let mut piece = Vec::new();
+        file.by_ref().take(PIECE).read_to_end(&mut piece)?;
+        if piece.is_empty() {
+            return Ok(size);
+        }
+        fs::write(to.join(format!("{n:05}")), &piece)?;
+        (size, n) = (size + piece.len() as u64, n + 1);
+    }
+}
+
 /// Put the files of the program at `file`, whose contents are `bytes`, into
 /// `dir/files`, and their list into `dir/files.json`. `include` names more, as
 /// files, folders or patterns, relative to the program's folder or not.
@@ -241,8 +263,15 @@ pub fn collect(file: &Path, bytes: &[u8], include: &[String], dir: &Path) -> Res
     for (relative, path) in &chosen {
         let to = files.join(relative);
         fs::create_dir_all(to.parent().context("a file has a folder")?)?;
-        size += fs::copy(path, &to).with_context(|| format!("cannot copy {}", path.display()))?;
-        list.push((relative.to_ascii_lowercase(), relative.clone()));
+        let large = fs::metadata(path)?.len() >= LARGE;
+        let copied = if large { cut(path, &to) } else { fs::copy(path, &to).map_err(Into::into) };
+        let length = copied.with_context(|| format!("cannot copy {}", path.display()))?;
+        size += length;
+        let mut entry = vec![relative.to_ascii_lowercase().into(), relative.clone().into()];
+        if large {
+            entry.push(length.into());
+        }
+        list.push(serde_json::Value::Array(entry));
     }
     fs::write(dir.join("files.json"), serde_json::to_string_pretty(&list)?)?;
     // What stays behind, so that the page can say when one of these is missed.
@@ -281,5 +310,17 @@ mod tests {
         }
         assert!(named("readme.txt", &strings, &patterns).is_none());
         assert!(pattern("%s\\%s").is_none());
+    }
+
+    #[test]
+    fn large_files_are_cut() {
+        let dir = std::env::temp_dir().join(format!("binlift-cut-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let whole: Vec<u8> = (0..2 * PIECE + 5).map(|i| (i % 251) as u8).collect();
+        fs::write(dir.join("whole"), &whole).unwrap();
+        assert_eq!(cut(&dir.join("whole"), &dir.join("pieces")).unwrap(), whole.len() as u64);
+        let pieces = (0..3).flat_map(|n| fs::read(dir.join(format!("pieces/{n:05}"))).unwrap());
+        assert!(pieces.eq(whole));
+        fs::remove_dir_all(dir).unwrap();
     }
 }

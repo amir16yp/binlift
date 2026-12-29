@@ -224,3 +224,150 @@ pub extern "C" fn x_CharToOemBuffA(from: u32, to: u32, n: u32) -> i32 {
 pub extern "C" fn x_IsDBCSLeadByte(_c: u32) -> i32 {
     0
 }
+
+//= i32 lstrlenA(ptr)
+#[no_mangle]
+pub extern "C" fn x_lstrlenA(a: u32) -> i32 {
+    cstr(a).len() as i32
+}
+//= ptr lstrcpyA(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_lstrcpyA(to: u32, from: u32) -> u32 {
+    let s = cstr(from).to_vec();
+    put_str(to, s.len() as u32 + 1, &s);
+    to
+}
+//= ptr lstrcatA(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_lstrcatA(to: u32, from: u32) -> u32 {
+    x_lstrcpyA(to + cstr(to).len() as u32, from);
+    to
+}
+//= i32 lstrcmpiA(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_lstrcmpiA(a: u32, b: u32) -> i32 {
+    x_CompareStringA(0, 1, a, -1, b, -1) - 2
+}
+
+/// `wsprintf`'s formats, which have no decimals, with the arguments at `slot`.
+fn format(f: &[u8], mut slot: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut next = || {
+        slot += 4;
+        read::<u32>(slot - 4)
+    };
+    let mut i = 0;
+    let at = |i: usize| f.get(i).copied().unwrap_or(0);
+    while i < f.len() {
+        if f[i] != b'%' {
+            out.push(f[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let (mut left, mut zero, mut sharp) = (false, false, false);
+        loop {
+            match at(i) {
+                b'-' => left = true,
+                b'0' => zero = true,
+                b'#' => sharp = true,
+                _ => break,
+            }
+            i += 1;
+        }
+        let mut number = |i: &mut usize| {
+            if at(*i) == b'*' {
+                *i += 1;
+                return next() as usize;
+            }
+            let mut n = 0;
+            while at(*i).is_ascii_digit() {
+                n = n * 10 + (at(*i) - b'0') as usize;
+                *i += 1;
+            }
+            n
+        };
+        let width = number(&mut i);
+        let precision = (at(i) == b'.').then(|| {
+            i += 1;
+            number(&mut i)
+        });
+        let (mut wide, mut short, mut long) = (false, false, false);
+        loop {
+            match at(i) {
+                b'l' | b'w' => wide = true,
+                b'h' => short = true,
+                b'I' if f[i..].starts_with(b"I64") => {
+                    long = true;
+                    i += 2;
+                }
+                _ => break,
+            }
+            i += 1;
+        }
+        let kind = at(i);
+        i += 1;
+        let mut sign: &[u8] = b"";
+        let mut value = || next() as u64 | if long { (next() as u64) << 32 } else { 0 };
+        let digits = match kind {
+            b'd' | b'i' => {
+                let v = value();
+                let v = if long { v as i64 } else { v as u32 as i32 as i64 };
+                if v < 0 {
+                    sign = b"-";
+                }
+                Some(v.unsigned_abs().to_string())
+            }
+            b'u' => Some(value().to_string()),
+            b'x' | b'X' | b'p' => {
+                let v = value();
+                if sharp {
+                    sign = if kind == b'X' { b"0X" } else { b"0x" };
+                }
+                Some(match kind {
+                    b'x' => format!("{v:x}"),
+                    b'X' => format!("{v:X}"),
+                    _ => format!("{v:08X}"),
+                })
+            }
+            _ => None,
+        };
+        let is_number = digits.is_some();
+        let mut body = match (digits, kind) {
+            (Some(d), _) => format!("{d:0>0$}", precision.unwrap_or(1), d = d).into_bytes(),
+            (_, b'c' | b'C') => vec![next() as u8],
+            (_, b's' | b'S') => {
+                let p = next();
+                let is_wide = (wide || kind == b'S') && !short;
+                let mut s = if is_wide {
+                    (0..).map(|n| read::<u16>(p + 2 * n)).take_while(|c| *c != 0).map(|c| c as u8).collect()
+                } else {
+                    cstr(p).to_vec()
+                };
+                s.truncate(precision.unwrap_or(usize::MAX));
+                s
+            }
+            _ => vec![kind],
+        };
+        let pad = width.saturating_sub(sign.len() + body.len());
+        if left {
+            body.splice(0..0, sign.iter().copied());
+            body.resize(body.len() + pad, b' ');
+        } else if zero && is_number {
+            body.splice(0..0, sign.iter().copied().chain(vec![b'0'; pad]));
+        } else {
+            body.splice(0..0, vec![b' '; pad].into_iter().chain(sign.iter().copied()));
+        }
+        out.extend(body);
+    }
+    out
+}
+
+//= i32 wsprintfA(ptr, ptr, va)
+#[no_mangle]
+pub extern "C" fn x_wsprintfA(to: u32, f: u32, arguments: u32) -> i32 {
+    let s = format(cstr(f), arguments);
+    let n = s.len().min(1023);
+    put_str(to, 1024, &s);
+    n as i32
+}

@@ -81,8 +81,8 @@ later, Vulkan and networking are not there. The
 ### Windows programs in a browser
 
 `--web` turns a 32-bit Windows program into a page: the program becomes
-WebAssembly, Direct3D 8 is drawn with WebGPU and DirectSound is played with Web
-Audio.
+WebAssembly, Direct3D 8 and 9 are drawn with WebGPU and DirectSound is played
+with Web Audio.
 
 ```bash
 rustup target add wasm32-unknown-unknown
@@ -93,11 +93,13 @@ python3 -m http.server -d game-web              # then open http://localhost:800
 
 This needs a clang that can compile for `wasm32`, which Apple's cannot, and a
 browser with WebGPU. The files of the game's folder that the program names go
-into the page, and `--include PATH` adds others.
+into the page, and `--include PATH` adds others. For programs listed in
+[`metadbs/build-args.json`](docs/REFERENCE.md#build-arguments), such as
+Tank-O-Box, the right arguments are added by themselves.
 
-It is new and has been tried with Tank-O-Box only, which gets into its first
-level and plays. Direct3D 9, DirectDraw, pixel shaders and networking are not
-there. The [reference](docs/REFERENCE.md#windows-programs-in-a-browser) has the
+It is new and has been tried with Tank-O-Box, which gets into its first level and
+plays, and Grand Theft Auto: San Andreas, which loads a new game. DirectDraw, GDI drawing, game controllers and networking are not there,
+and videos are passed over. The [reference](docs/REFERENCE.md#windows-programs-in-a-browser) has the
 details.
 
 The [full reference](docs/REFERENCE.md) lists the supported cartridge types and

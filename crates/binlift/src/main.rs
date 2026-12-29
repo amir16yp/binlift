@@ -1,9 +1,10 @@
 use anyhow::{anyhow, Context as _, Result};
 use binlift::build::{build, build_web, Backend};
-use binlift::{disc, interpret, lift, lift_with, output, rebuild, registry, select_transforms, symbols, unpack};
+use binlift::{disc, interpret, lift, lift_with, metadbs, output, rebuild, registry, select_transforms, symbols, unpack};
 use clap::{Args, Parser, Subcommand};
 use lift_analysis::transform::Context;
 use lift_analysis::{identify, Options, Transform, TRANSFORMS};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 /// Lift executables to recompilable LLVM IR.
@@ -19,6 +20,7 @@ enum Command {
     /// Report the format, instruction set, toolchain and applicable transforms
     Detect { file: PathBuf },
     /// Lift to LLVM IR and extract the embedded data
+    #[command(args_override_self = true)]
     Lift {
         file: PathBuf,
         /// Output directory
@@ -28,6 +30,7 @@ enum Command {
         lift: LiftArgs,
     },
     /// Compile a lifted directory, or lift and compile an executable
+    #[command(args_override_self = true)]
     Build {
         input: PathBuf,
         /// Native program to create [default: <input>.exe, or no extension on Unix]
@@ -83,6 +86,10 @@ struct LiftArgs {
     /// besides those that the program names. Repeatable
     #[arg(long, value_name = "PATH")]
     include: Vec<String>,
+    /// With --web: do not add the arguments that `metadbs/build-args.json`,
+    /// here or beside binlift, has for this program
+    #[arg(long)]
+    no_build_args: bool,
     /// What a recompiled 2D or 3D console program shows its picture with; only
     /// this is built into it [default: wgpu]
     #[arg(long, value_enum, value_name = "NAME")]
@@ -112,7 +119,7 @@ struct LiftArgs {
     #[arg(long)]
     keep_flags: bool,
     /// Names of functions and variables: a directory of databases, or one of
-    /// them [default: `symbols` here or beside binlift]
+    /// them [default: `metadbs/symbols` here or beside binlift]
     #[arg(long, value_name = "PATH")]
     symbols: Option<PathBuf>,
 }
@@ -173,7 +180,9 @@ fn run_lift(file: &Path, dir: &Path, name: &Path, args: &LiftArgs) -> Result<()>
         Options { entries, pointers: vec![], scan_pointers: !args.no_pointer_scan, observe: args.observe, disc: args.disc.clone(), ..Default::default() };
     // A 32-bit program's DLLs are lifted with it.
     let narrow = system.is_some() && lift_formats::pe::Pe::parse(&bytes).is_some_and(|pe| !pe.wide);
-    let together = if narrow { binlift::together(file, &bytes)? } else { vec![] };
+    // In a browser it has the first 512 MB (`GUEST_END` in win-web).
+    let end = if system.is_some_and(|s| s.prebuilt) { 0x2000_0000 } else { 0x7000_0000 };
+    let together = if narrow { binlift::together(file, &bytes, end)? } else { vec![] };
     let mut l = lift_with(&bytes, &options, &select_transforms(&args.undo)?, args.pdb.as_deref(), &together)?;
     if l.image.title.is_empty() {
         l.image.title = name.file_stem().unwrap_or_default().to_string_lossy().into_owned();
@@ -289,6 +298,7 @@ fn run_detect(file: &Path) -> Result<()> {
     println!("instructions {}", image.isa);
     println!("platform     {:?}", image.platform);
     println!("sha1         {}", symbols::sha1(&bytes, image.platform));
+    println!("sha256       {}", metadbs::sha256(&std::fs::read(file)?));
     let guesses = identify(&image);
     if guesses.is_empty() {
         println!("toolchain    unknown");
@@ -314,9 +324,27 @@ fn run_detect(file: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The command line, with the arguments that are known for the program put before
+/// those that were given: of an option that takes one value, the last one counts.
+fn parse(mut line: Vec<OsString>) -> Result<Cli> {
+    let cli = Cli::parse_from(&line);
+    let (Command::Lift { file, lift, .. } | Command::Build { input: file, lift, .. }) = &cli.command else {
+        return Ok(cli);
+    };
+    if !lift.web || lift.no_build_args || !file.is_file() {
+        return Ok(cli);
+    }
+    let bytes = std::fs::read(file).with_context(|| format!("cannot read {}", file.display()))?;
+    let Some(known) = metadbs::build_args(&bytes)?.filter(|k| !k.web.is_empty()) else { return Ok(cli) };
+    println!("{}: adding {} from build-args.json", known.name, known.web.join(" "));
+    // After the name of binlift and the command.
+    line.splice(2..2, known.web.iter().map(OsString::from));
+    Cli::try_parse_from(line).with_context(|| format!("build-args.json has wrong arguments for {}", known.name))
+}
+
 fn main() -> Result<()> {
     binlift::progress::enable();
-    match Cli::parse().command {
+    match parse(std::env::args_os().collect())?.command {
         Command::Detect { file } => run_detect(&file),
         Command::Lift { file, output, lift } => {
             if !file.is_dir() && disc::detect(&read(&file)?) {
@@ -382,5 +410,18 @@ fn main() -> Result<()> {
             }
             interpret(&read(&file)?, config)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_arguments_win_over_known_ones() {
+        let line = "binlift build --include a --observe 1 -O 1 --include b game.exe --observe 2 -O 3 --web";
+        let Command::Build { opt_level, lift, .. } = Cli::parse_from(line.split(' ')).command else { panic!() };
+        assert_eq!(lift.include, ["a", "b"]);
+        assert_eq!((lift.observe, opt_level.as_str()), (2, "3"));
     }
 }

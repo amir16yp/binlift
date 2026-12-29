@@ -1,0 +1,2 @@
+GREETING RCDATA { "hello from a resource" }
+7 RCDATA { "abc" }

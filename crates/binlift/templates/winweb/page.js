@@ -4,7 +4,7 @@
 "use strict";
 
 // The words of the shared control memory; see worker.js.
-const CHANGED = 2, DONE = 3, EVENT_HEAD = 5, TAIL = 6, RING = 16, EVENTS = 1024;
+const CHANGED = 2, DONE = 3, EVENT_HEAD = 5, TAIL = 6, READ = 7, RING = 16, EVENTS = 1024;
 // The memory: the program's 512 MB, then the runtime's.
 const PAGES = 9216, MOST = 16384;
 
@@ -28,13 +28,20 @@ async function isolate() {
 }
 
 // The bundled files, in memory that the workers share, under the names the
-// program knows them by; and over them what it saved before.
+// program knows them by; and over them what it saved before. The large ones,
+// which have a length in the list, are fetched by the workers in pieces.
 async function loadFiles() {
   const list = await (await fetch("files.json")).json();
   const files = new Map();
   let done = 0;
-  await Promise.all(list.map(async ([name, path]) => {
-    const response = await fetch("files/" + path.split("/").map(encodeURIComponent).join("/"));
+  await Promise.all(list.map(async ([name, path, length]) => {
+    const url = "files/" + path.split("/").map(encodeURIComponent).join("/");
+    if (length !== undefined) {
+      files.set(name, { url: new URL(url, location.href).href, length });
+      status.textContent = `Loading ${++done} of ${list.length}`;
+      return;
+    }
+    const response = await fetch(url);
     if (!response.ok) throw new Error(`cannot fetch ${path}`);
     const data = new Uint8Array(await response.arrayBuffer());
     const shared = new Uint8Array(new SharedArrayBuffer(data.length));
@@ -64,7 +71,7 @@ function storeFile(name, data) {
 
 async function start() {
   if (!await isolate()) throw new Error("This page needs to be served over https or from localhost.");
-  const gpu = await Gpu.create(canvas);
+  const gpu = await Nine.create(canvas);
   const [module, files, left] = await Promise.all([WebAssembly.compileStreaming(fetch("game.wasm")), loadFiles(),
     fetch("left.json").then((r) => r.json())]);
   status.textContent = "";
@@ -88,6 +95,11 @@ async function start() {
     worker.onmessage = ({ data: m }) => {
       if (m.type === "gpu") {
         gpu.run(new Uint32Array(m.words));
+      } else if (m.type === "read") {
+        gpu.read(m, memory).catch((e) => console.error(e)).then(() => {
+          Atomics.add(control, READ, 1);
+          Atomics.notify(control, READ);
+        });
       } else if (m.type === "present") {
         gpu.present();
         // Let the program go on once this picture is on the screen.
@@ -112,6 +124,8 @@ async function start() {
           const v = new Uint32Array(memory.buffer, m.at, m.count * 11);
           return Array.from({ length: m.count }, (_, i) => v[i * 11 + 1]).filter(Boolean).length;
         };
+      } else if (m.type === "mouse") {
+        hold(m.held);
       } else if (m.type === "file") {
         storeFile(m.name, m.data);
       } else if (m.type === "log") {
@@ -137,16 +151,32 @@ async function start() {
     Atomics.add(control, CHANGED, 1);
     Atomics.notify(control, CHANGED);
   }
+  // The scan codes that keyboards send, with 256 for those of the second set.
+  const SCANS = {
+    Escape: 1, Minus: 12, Equal: 13, Backspace: 14, Tab: 15, BracketLeft: 26, BracketRight: 27, Enter: 28, ControlLeft: 29,
+    Semicolon: 39, Quote: 40, Backquote: 41, ShiftLeft: 42, Backslash: 43, Comma: 51, Period: 52, Slash: 53, ShiftRight: 54,
+    NumpadMultiply: 55, AltLeft: 56, Space: 57, CapsLock: 58, NumLock: 325, ScrollLock: 70, Pause: 69, F11: 87, F12: 88,
+    Numpad7: 71, Numpad8: 72, Numpad9: 73, NumpadSubtract: 74, Numpad4: 75, Numpad5: 76, Numpad6: 77, NumpadAdd: 78,
+    Numpad1: 79, Numpad2: 80, Numpad3: 81, Numpad0: 82, NumpadDecimal: 83, IntlBackslash: 86,
+    NumpadEnter: 284, ControlRight: 285, NumpadDivide: 309, PrintScreen: 311, AltRight: 312, Home: 327, ArrowUp: 328,
+    PageUp: 329, ArrowLeft: 331, ArrowRight: 333, End: 335, ArrowDown: 336, PageDown: 337, Insert: 338, Delete: 339,
+    MetaLeft: 347, MetaRight: 348, ContextMenu: 349,
+  };
+  "1234567890".split("").forEach((c, i) => SCANS["Digit" + c] = 2 + i);
+  ["QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"].forEach((row, r) => row.split("").forEach((c, i) => SCANS["Key" + c] = [16, 30, 44][r] + i));
+  for (let i = 1; i <= 10; i++) SCANS["F" + i] = 58 + i;
   const CHARS = { Enter: 13, Backspace: 8, Escape: 27, Tab: 9 };
   const key = (down) => (e) => {
     const character = e.key.length === 1 ? e.key.charCodeAt(0) : CHARS[e.key] || 0;
-    send(down ? 1 : 2, e.keyCode, character < 256 ? character : 0);
+    send(down ? 1 : 2, e.keyCode, character < 256 ? character : 0, SCANS[e.code] || 0);
     e.preventDefault();
   };
   addEventListener("keydown", key(true));
   addEventListener("keyup", key(false));
   // Where on the program's screen, which keeps its shape inside the canvas.
   function at(e) {
+    // While the page holds the mouse, it is where its movements took it.
+    if (document.pointerLockElement === canvas) return [-1, -1];
     const box = canvas.getBoundingClientRect();
     const scale = Math.min(box.width / canvas.width, box.height / canvas.height);
     const clamp = (v, most) => Math.max(0, Math.min(most - 1, Math.round(v)));
@@ -154,13 +184,31 @@ async function start() {
       clamp((e.clientY - box.top - (box.height - canvas.height * scale) / 2) / scale, canvas.height)];
   }
   const buttons = (e) => (e.buttons & 1) | (e.buttons & 2) | (e.buttons & 4) << 2;
-  canvas.addEventListener("pointermove", (e) => send(3, ...at(e), buttons(e)));
+  let wanted = false;
+  function hold(held) {
+    wanted = held;
+    if (!held && document.pointerLockElement === canvas) document.exitPointerLock();
+  }
+  document.addEventListener("pointerlockchange", () => {
+    // The browser keeps the Escape that lets go of the mouse to itself.
+    if (document.pointerLockElement || !wanted || !document.hasFocus()) return;
+    send(1, 27, 27, 1);
+    setTimeout(() => send(2, 27, 27, 1), 80);
+  });
+  canvas.addEventListener("pointermove", (e) => {
+    if (document.pointerLockElement === canvas) send(8, e.movementX, e.movementY, buttons(e));
+    else send(3, ...at(e), buttons(e));
+  });
   // The program looks at the buttons once a picture, so a tap is held for long
   // enough to be seen.
   const pressed = [];
   canvas.addEventListener("pointerdown", (e) => {
     sound.resume();
-    canvas.setPointerCapture(e.pointerId);
+    if (wanted && e.pointerType === "mouse" && document.pointerLockElement !== canvas) {
+      // It fails when asked for right after it was let go of; the next click will do.
+      Promise.resolve(canvas.requestPointerLock()).catch(() => {});
+    }
+    if (document.pointerLockElement !== canvas) canvas.setPointerCapture(e.pointerId);
     pressed[e.button] = performance.now();
     send(4, ...at(e), e.button);
   });

@@ -114,7 +114,7 @@ pub fn sha1(bytes: &[u8], platform: PlatformId) -> String {
 }
 
 /// The database for a program. `given` is a directory or one file; without it,
-/// `symbols` in the current directory and beside binlift are tried.
+/// `metadbs/symbols` in the current directory and beside binlift are tried.
 pub fn find(bytes: &[u8], platform: PlatformId, given: Option<&Path>) -> Result<Option<Database>> {
     let hash = sha1(bytes, platform);
     let within = |dir: &Path| dir.join(directory(platform)).join(format!("{hash}.json"));
@@ -125,8 +125,7 @@ pub fn find(bytes: &[u8], platform: PlatformId, given: Option<&Path>) -> Result<
             Some(within(p))
         }
         None => {
-            let beside = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("symbols")));
-            [Some(PathBuf::from("symbols")), beside].into_iter().flatten().map(|d| within(&d)).find(|p| p.is_file())
+            crate::metadbs::places().map(|d| within(&d.join("symbols"))).find(|p| p.is_file())
         }
     };
     let Some(path) = path.filter(|p| p.is_file()) else { return Ok(None) };

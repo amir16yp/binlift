@@ -90,8 +90,8 @@ and `--link` and PC Engine CDs do not work.
 ### Windows programs in a browser
 
 A 32-bit Windows program is built with its Windows calls answered by a runtime
-of its own, `win-web`, with Direct3D 8 drawn by WebGPU and DirectSound played by
-Web Audio. It has been tried with one game, so expect another to stop at a
+of its own, `win-web`, with Direct3D 8 and 9 drawn by WebGPU and DirectSound
+played by Web Audio. It has been tried with two games, so expect another to stop at a
 function that is not written yet; the page names it.
 
 ```sh
@@ -102,8 +102,8 @@ python3 -m http.server -d game-web              # then open http://localhost:800
 ```
 
 It needs a clang that can compile for `wasm32` (Apple's cannot; set `$CLANG` if
-the one to use is not found) and `wasm-ld`, which Rust ships. The build script
-is `build-web.sh` only, so not yet on Windows.
+the one to use is not found) and `wasm-ld`, which comes with LLVM and with Rust
+(set `$WASM_LD` if it is not found).
 
 The files that go along are those of the program's folder that the program
 names: by name, by a pattern such as `data_%02d.pak`, or by extension. They are
@@ -112,14 +112,37 @@ which takes a file, a folder or a pattern and can be given more than once. When
 the program asks for a file of its folder that was left out, the browser's
 console says which. The page's icon is the program's.
 
+Files of 4 MB and more are put into the build in pieces of 1 MB, which the
+program's worker fetches as it reads them, so a game of gigabytes starts without
+downloading them and any static server will do. The DLLs that come with the
+program are rebuilt into it and started as Windows would. All of this has to fit
+into 512 MB of memory.
+
+Programs in [`metadbs/build-args.json`](#build-arguments) need no `--include`
+given by hand.
+
 The folder holds the program and its files, so putting it on a public server
 gives them away.
 
 The browser needs WebGPU. A click on Play starts the program, as sound needs
-one. What the program saves is kept in local storage. Not there: DirectDraw, GDI
-drawing, Direct3D 9, pixel shaders, reading back what was drawn, dialog boxes,
-DirectInput devices and the network. Released textures and vertex buffers are
-not freed.
+one. A program that reads the mouse through DirectInput gets it from the first
+click in the picture until Escape, which the program is given too. What the
+program saves is kept in local storage.
+
+Direct3D 9 has shaders of versions 1 to 3, the fixed stages, render targets and
+reading back what was drawn. Not there are wireframes (drawn solid), queries
+other than for events, additional swap chains, depth textures, vertex blending
+and multisampling. `d3dx9_NN.dll` has no replacement; most programs of its time
+have D3DX built in. Direct3D 8 has no pixel shaders, and its released textures
+and vertex buffers are not freed.
+
+Not there otherwise: DirectDraw but for asking about memory, GDI drawing, dialog
+boxes, game controllers and the network. Exceptions that a program raises end
+it. DirectShow says at once that a video is over.
+
+`cargo test -p binlift --test windows_web` rebuilds two test programs and runs
+them in Node; on Windows it also compares one with what Windows itself does. It
+is skipped where clang, LLVM's tools, Node or a built `win-web` are missing.
 
 ## Output folder
 
@@ -131,19 +154,43 @@ not freed.
 | `data/strings.txt`, `manifest.json` | Strings, and an index of everything |
 | `runtime/`, `build.*` | What is needed to recompile. Unchanged modules are not rebuilt |
 
-## Symbols
+## Databases of known programs
+
+`metadbs` holds what is known about particular programs. binlift looks for it in
+the current directory and beside itself.
+
+### Build arguments
+
+`metadbs/build-args.json` has the arguments that a program is built with, by the
+SHA-256 of its file, which `detect` prints:
+
+```json
+{
+  "f1be638f088cca9913bb194d980321a4a8a5b7ee1384858a56fbd60937ac0832": {
+    "name": "Tank-O-Box, engine.exe",
+    "web": ["--include", "data_00.rar", "--include", "Samples"]
+  }
+}
+```
+
+`lift` and `build` add those of `web` when `--web` is given, and say so. Paths are
+relative to the program's folder. Arguments given by hand are added to them; of
+an option that takes one value, the one given by hand counts.
+`--no-build-args` leaves the database out.
+
+### Symbols
 
 Names from published disassemblies are written into the LLVM IR, as function
 names and as comments on the instructions that use them. They change nothing
 that the program does.
 
 ```powershell
-target\release\binlift.exe lift game.smc -o out\game                    # looks in .\symbols
+target\release\binlift.exe lift game.smc -o out\game                    # looks in .\metadbs\symbols
 target\release\binlift.exe lift game.smc -o out\game --symbols elsewhere
 target\release\binlift.exe detect game.smc                              # prints the sha1
 ```
 
-There is one file per program, `symbols/<platform>/<sha1>.json`; the hash is
+There is one file per program, `metadbs/symbols/<platform>/<sha1>.json`; the hash is
 taken without copier or iNES headers, and of N64 ROMs in `.z64` byte order.
 Each symbol has an `addr`, a `kind` (`function`, `code` or `data`), a `name`,
 and optionally `space` (`cpu`, the default, or `rom` for a file offset), `size`,
