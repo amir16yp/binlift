@@ -29,8 +29,7 @@ years rewriting the program by hand. binlift automates a middle way:
 - **Change it.** Edit the lifted code or the extracted data, and rebuild.
 - **Move it.** The same lifted game can be built for the desktop or, for 2D
   consoles, for the browser. Windows programs can be rebuilt for macOS, and,
-  experimentally, 32-bit ones that use Direct3D 8
-  [for the browser](docs/REFERENCE.md#windows-programs-in-a-browser).
+  experimentally, [for the browser](#windows-programs-in-a-browser).
 
 ## What works
 
@@ -50,6 +49,7 @@ rather than with commercial games.
 | PlayStation 2 | Experimental; no commercial game reaches play yet |
 | Windows `.exe`, rebuilt for Windows | 32-bit and 64-bit, with [limits](docs/REFERENCE.md#windows-executables) |
 | Windows `.exe`, rebuilt for macOS | 32-bit and 64-bit, with [limits](docs/REFERENCE.md#on-macos) |
+| Windows `.exe`, rebuilt for the browser | Experimental; 32-bit only, [one game tried](#windows-programs-in-a-browser) |
 | Bootable x86 CD images | Become assembly that can be edited and rebuilt |
 
 ### Windows programs on macOS
@@ -77,6 +77,28 @@ Another program may stop at a Windows function that has no replacement yet, or
 at code that binlift did not find; the message says which. Direct3D 10 and
 later, Vulkan and networking are not there. The
 [reference](docs/REFERENCE.md#on-macos) has the details.
+
+### Windows programs in a browser
+
+`--web` turns a 32-bit Windows program into a page: the program becomes
+WebAssembly, Direct3D 8 is drawn with WebGPU and DirectSound is played with Web
+Audio.
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo build --release --target wasm32-unknown-unknown -p win-web
+target/release/binlift build game.exe --web -o game-web
+python3 -m http.server -d game-web              # then open http://localhost:8000
+```
+
+This needs a clang that can compile for `wasm32`, which Apple's cannot, and a
+browser with WebGPU. The files of the game's folder that the program names go
+into the page, and `--include PATH` adds others.
+
+It is new and has been tried with Tank-O-Box only, which gets into its first
+level and plays. Direct3D 9, DirectDraw, pixel shaders and networking are not
+there. The [reference](docs/REFERENCE.md#windows-programs-in-a-browser) has the
+details.
 
 The [full reference](docs/REFERENCE.md) lists the supported cartridge types and
 [what is missing](docs/REFERENCE.md#not-supported-yet).
@@ -148,9 +170,9 @@ This is the layout for console games. Windows programs and disc images
    found by reading alone.
 3. **Translate.** Each instruction becomes LLVM IR with the same effect.
 4. **Connect.** A console game is linked to a runtime that provides the console's
-   graphics, sound, input and saves. For a Windows program on macOS, each
-   supported Windows call becomes code that does the same on macOS.
-5. **Compile.** clang turns the result into a native program.
+   graphics, sound, input and saves. For a Windows program on macOS or in a
+   browser, each supported Windows call becomes code that does the same there.
+5. **Compile.** clang turns the result into a native program, or WebAssembly.
 
 No tool can find all the code in every binary. In console games, code that was
 missed, or that the game creates while running, is interpreted instead. The
