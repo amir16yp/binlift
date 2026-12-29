@@ -2,7 +2,7 @@
 //! itself is a [`Screen`], made with whichever library the build chose.
 
 use crate::gamepads::Gamepads;
-use crate::host::{Backend, Config, Frame, Inputs};
+use crate::host::{Backend, Config, Frame, Inputs, Pointer};
 use crate::hud::{Hud, Sample as Timing};
 use crate::menu::{Menu, Outcome};
 use crate::pad::PadInput;
@@ -64,6 +64,11 @@ pub struct Window {
     /// frames account for.
     interpreted: u64,
     counted: u64,
+    /// The size of the last picture of the guest.
+    picture: (usize, usize),
+    /// Set if the guest has a mouse, and where it is.
+    has_pointer: bool,
+    pointer: Option<Pointer>,
 }
 
 impl Window {
@@ -100,6 +105,9 @@ impl Window {
             displayed: Duration::ZERO,
             interpreted: 0,
             counted: 0,
+            picture: (width, height),
+            has_pointer: false,
+            pointer: None,
         })
     }
 
@@ -133,11 +141,18 @@ impl Window {
     /// Run the settings menu until it is closed; the guest waits meanwhile.
     /// `false` if the window was closed instead.
     fn menu(&mut self) -> bool {
+        self.screen.show_mouse(true);
+        let open = self.run_menu();
+        self.screen.show_mouse(!self.has_pointer);
+        open
+    }
+
+    fn run_menu(&mut self) -> bool {
         let controller = self.controller;
         let mut menu = Menu::new(&controller, self.bindings.clone(), self.hud.is_some());
         let mut before = self.screen.keys();
         let mut pads_before = std::mem::take(&mut self.pads);
-        let mut clicked = self.screen.mouse_down();
+        let mut clicked = self.screen.mouse_buttons()[0];
         loop {
             std::thread::sleep(Duration::from_millis(16));
             let frame = menu.draw();
@@ -161,7 +176,7 @@ impl Window {
                 }
             }
             pads_before = pads;
-            let click = self.screen.mouse_down();
+            let click = self.screen.mouse_buttons()[0];
             if click && !clicked && outcome == Outcome::Stay {
                 let mouse = self.screen.mouse();
                 if let Some((x, y)) = mouse.and_then(|at| unscale(at, self.screen.size(), size)) {
@@ -209,11 +224,18 @@ fn pad_held(pads: &[(usize, PadInput)], bindings: &Bindings, players: usize, pla
 
 /// Where in a picture a point of the window is. The picture is scaled to fit
 /// and centred.
-fn unscale((x, y): (f32, f32), window: (usize, usize), picture: (usize, usize)) -> Option<(usize, usize)> {
+fn unscale(at: (f32, f32), window: (usize, usize), picture: (usize, usize)) -> Option<(usize, usize)> {
+    let (x, y) = across(at, window, picture);
+    let inside = (0.0..1.0).contains(&x) && (0.0..1.0).contains(&y);
+    inside.then_some(((x * picture.0 as f32) as usize, (y * picture.1 as f32) as usize))
+}
+
+/// How far across and down the picture a point of the window is: from 0 to 1,
+/// or beyond that if it is beside the picture.
+fn across((x, y): (f32, f32), window: (usize, usize), picture: (usize, usize)) -> (f32, f32) {
     let (ww, wh, pw, ph) = (window.0 as f32, window.1 as f32, picture.0 as f32, picture.1 as f32);
     let scale = (ww / pw).min(wh / ph);
-    let (x, y) = ((x - (ww - pw * scale) / 2.0) / scale, (y - (wh - ph * scale) / 2.0) / scale);
-    ((0.0..pw).contains(&x) && (0.0..ph).contains(&y)).then_some((x as usize, y as usize))
+    ((x - (ww - pw * scale) / 2.0) / (pw * scale), (y - (wh - ph * scale) / 2.0) / (ph * scale))
 }
 
 impl Backend for Window {
@@ -222,6 +244,7 @@ impl Backend for Window {
         let interpreted = self.interpreted - self.counted;
         self.counted = self.interpreted;
         self.wait();
+        self.picture = (f.width, f.height);
         let start = Instant::now();
         let open = match &mut self.hud {
             Some(hud) => {
@@ -261,6 +284,22 @@ impl Backend for Window {
 
     fn interpreted(&mut self, total: u64) {
         self.interpreted = total;
+    }
+
+    fn use_pointer(&mut self) {
+        self.has_pointer = true;
+        self.screen.show_mouse(false);
+    }
+
+    fn pointer(&mut self) -> Option<Pointer> {
+        let window = self.screen.size();
+        if let Some(at) = self.screen.mouse().filter(|_| window.0 > 0 && window.1 > 0) {
+            let (x, y) = across(at, window, self.picture);
+            self.pointer = Some(Pointer { x: x.clamp(0.0, 1.0), y: y.clamp(0.0, 1.0), ..Pointer::default() });
+        }
+        // Outside of the window it stays where it left.
+        let [left, right] = self.screen.mouse_buttons();
+        self.pointer.map(|p| Pointer { left, right, ..p })
     }
 
     fn play(&mut self, samples: &[Sample]) {
@@ -303,5 +342,7 @@ mod tests {
     fn mouse_position() {
         assert_eq!(unscale((400.0, 200.0), (800, 400), (300, 200)), Some((150, 100)));
         assert_eq!(unscale((50.0, 200.0), (800, 400), (300, 200)), None, "beside the picture");
+        assert_eq!(across((400.0, 100.0), (800, 400), (300, 200)), (0.5, 0.25));
+        assert!(across((50.0, 200.0), (800, 400), (300, 200)).0 < 0.0);
     }
 }

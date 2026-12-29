@@ -47,6 +47,9 @@ impl Transform for LiteralPools {
         "replace constant pool loads with their values"
     }
     fn run(&self, p: &mut Program, cx: &Context) -> usize {
+        if cx.arch.loads_take_time() {
+            return 0;
+        }
         let mut n = 0;
         for i in insns(p) {
             let at = i.at;

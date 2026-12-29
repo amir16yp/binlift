@@ -5,12 +5,25 @@
 //! It runs the same ROM as the console's CPU, so the same lifted code serves
 //! both. This is everything but the CPU: [`crate::Machine`] runs that.
 //!
-//! Approximations: neither CPU slows the other down on the buses they share,
-//! the write protection registers are not enforced, and DMA takes no time.
+//! The console goes first on the buses they share. The SA-1 runs in slices, so
+//! what it waits is reckoned: while the console's code is in ROM, every access
+//! there takes twice as long, and in the RAMs as much longer as the console has
+//! kept them busy.
 
 use lift_65816::State;
 
 pub const IRAM: usize = 0x800;
+
+/// The memories that the two share.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Shared {
+    Rom,
+    Bwram,
+    Iram,
+}
+
+/// Parts of a clock that waiting is reckoned in.
+const PARTS: u64 = 256;
 
 /// What crosses over from one side to the other.
 #[derive(Default)]
@@ -24,6 +37,14 @@ pub struct Sa1 {
     /// past it, in the units of the lifted code.
     pub time: u64,
     pub debt: i64,
+    /// Clocks that the console has kept BW-RAM and I-RAM busy in this slice.
+    held: [u64; 2],
+    /// Clocks that an access to ROM takes, and parts of one that an access to
+    /// the others waits; and the parts not spent yet.
+    rom_time: u32,
+    waits: [u64; 2],
+    parts: u64,
+    lines: u64,
     /// What is left of the time slice while an interrupt is looked at.
     pub rest: i32,
     /// Where interpreted execution of it was expected next.
@@ -56,13 +77,71 @@ pub struct Sa1 {
 }
 
 impl Sa1 {
-    pub fn new() -> Sa1 {
-        let mut s = Sa1 { iram: vec![0; IRAM], r: vec![0; 0x60], ..Sa1::default() };
+    pub fn new(pal: bool) -> Sa1 {
+        let lines = if pal { 312 } else { 262 };
+        let mut s = Sa1 { iram: vec![0; IRAM], r: vec![0; 0x60], rom_time: 2, lines, ..Sa1::default() };
         s.r[0x00] = 0x20;
+        s.r[0x28] = 0x0f;
         for n in 0..4 {
             s.r[0x20 + n] = n as u8;
         }
         s
+    }
+
+    /// Which shared memory an address is in, on either side.
+    pub fn shared(a: u32) -> Option<Shared> {
+        let (bank, low) = (a >> 16 & 0xff, a & 0xffff);
+        match (bank, low) {
+            (0xc0.., _) => Some(Shared::Rom),
+            (0x40..=0x6f, _) => Some(Shared::Bwram),
+            (0x70..=0x7f, _) => None,
+            (_, 0x8000..) => Some(Shared::Rom),
+            (_, 0x6000..) => Some(Shared::Bwram),
+            (_, 0x3000..=0x37ff) => Some(Shared::Iram),
+            _ => None,
+        }
+    }
+
+    /// The console reaches `a` for some clocks.
+    pub fn hold(&mut self, a: u32, clocks: u32) {
+        match Self::shared(a) {
+            Some(Shared::Bwram) => self.held[0] += clocks as u64,
+            Some(Shared::Iram) => self.held[1] += clocks as u64,
+            _ => {}
+        }
+    }
+
+    /// A slice of some clocks begins. `rom` is set if the console's code is in
+    /// ROM. Returns the clocks that fetching a byte of ROM takes.
+    pub fn contend(&mut self, clocks: u64, rom: bool) -> u32 {
+        self.rom_time = if rom { 4 } else { 2 };
+        self.waits = self.held.map(|held| (4 * PARTS * held / clocks.max(1)).min(4 * PARTS));
+        self.held = [0; 2];
+        self.rom_time
+    }
+
+    /// Clocks that it takes to reach `a`.
+    pub fn time(&mut self, a: u32) -> u32 {
+        let (clocks, wait) = match Self::shared(a) {
+            Some(Shared::Rom) => return self.rom_time,
+            Some(Shared::Bwram) => (4, self.waits[0]),
+            // Its memory is also at address 0.
+            _ => (2, self.waits[1]),
+        };
+        self.parts += wait;
+        let whole = self.parts / PARTS;
+        self.parts %= PARTS;
+        clocks + whole as u32
+    }
+
+    /// Whether one of the two may write to a place in BW-RAM.
+    pub fn may_write_bwram(&self, at: usize, own: bool) -> bool {
+        self.r[0x26 + own as usize] & 0x80 != 0 || at & 0x3_ffff >= 0x100 << (self.r[0x28] & 15)
+    }
+
+    /// And in its I-RAM.
+    pub fn may_write_iram(&self, at: usize, own: bool) -> bool {
+        self.r[0x29 + own as usize] >> (at >> 8 & 7) & 1 != 0
     }
 
     fn word(&self, at: usize) -> u16 {
@@ -391,7 +470,7 @@ impl Sa1 {
         if self.r[0x10] & 0x80 != 0 {
             ((dots & 0x1ff) as u16, (dots >> 9 & 0x1ff) as u16)
         } else {
-            ((dots % 341) as u16, (dots / 341 % 262) as u16)
+            ((dots % 341) as u16, (dots / 341 % self.lines) as u16)
         }
     }
 
@@ -401,7 +480,7 @@ impl Sa1 {
         if control & 3 == 0 {
             return u64::MAX;
         }
-        let (line, lines) = if control & 0x80 != 0 { (512, 512) } else { (341, 262) };
+        let (line, lines) = if control & 0x80 != 0 { (512, 512) } else { (341, self.lines) };
         let h = if control & 1 != 0 { self.word(0x12) as u64 & 0x1ff } else { 0 };
         let v = self.word(0x14) as u64 & 0x1ff;
         // Every line, or one line of each picture.
@@ -434,7 +513,7 @@ mod tests {
 
     #[test]
     fn arithmetic() {
-        let mut s = Sa1::new();
+        let mut s = Sa1::new(false);
         set(&mut s, 0x2251, -3i16 as u16);
         set(&mut s, 0x2253, 7);
         assert_eq!(result(&mut s), -21i32 as u32 as u64);
@@ -453,7 +532,7 @@ mod tests {
 
     #[test]
     fn converts_characters() {
-        let mut s = Sa1::new();
+        let mut s = Sa1::new(false);
         // One tile wide, 4 bits, from the start of BW-RAM.
         s.write(0x2231, 1, false, 0);
         s.write(0x2230, 0xb0, true, 0);
@@ -472,7 +551,7 @@ mod tests {
 
     #[test]
     fn banks() {
-        let mut s = Sa1::new();
+        let mut s = Sa1::new(false);
         assert_eq!(s.rom_offset(0x20_8000), Some(0x10_0000));
         assert_eq!(s.rom_offset(0x80_8000), Some(0x20_0000));
         assert_eq!(s.rom_offset(0xd1_0000), Some(0x11_0000));

@@ -32,7 +32,7 @@ mod speaker;
 mod window;
 
 pub use explorer::{Arrivals, Explorer, RamCode, Stays};
-pub use host::{Backend, Button, Config, Frame, Headless, Host, Input, Inputs, MAX_PLAYERS};
+pub use host::{Backend, Button, Config, Frame, Headless, Host, Input, Inputs, Pointer, MAX_PLAYERS};
 pub use pad::PadInput;
 pub use settings::{Action, Binding, Bindings, Controller};
 #[cfg(all(feature = "windowed", not(target_arch = "wasm32")))]

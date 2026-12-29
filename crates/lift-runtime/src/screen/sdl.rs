@@ -79,8 +79,13 @@ impl Screen for Window {
         KEYS.iter().filter(|k| state.is_scancode_pressed(k.0)).map(|k| k.1).collect()
     }
 
-    fn mouse_down(&self) -> bool {
-        self.events.mouse_state().left()
+    fn mouse_buttons(&self) -> [bool; 2] {
+        let mouse = self.events.mouse_state();
+        [mouse.left(), mouse.right()]
+    }
+
+    fn show_mouse(&mut self, show: bool) {
+        self.canvas.window().subsystem().sdl().mouse().show_cursor(show);
     }
 
     fn mouse(&self) -> Option<(f32, f32)> {

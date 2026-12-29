@@ -58,8 +58,12 @@ impl Screen for Window {
         self.0.get_keys().into_iter().filter_map(name).collect()
     }
 
-    fn mouse_down(&self) -> bool {
-        self.0.get_mouse_down(MouseButton::Left)
+    fn mouse_buttons(&self) -> [bool; 2] {
+        [MouseButton::Left, MouseButton::Right].map(|b| self.0.get_mouse_down(b))
+    }
+
+    fn show_mouse(&mut self, show: bool) {
+        self.0.set_cursor_visibility(show);
     }
 
     fn mouse(&self) -> Option<(f32, f32)> {

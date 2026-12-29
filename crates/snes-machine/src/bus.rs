@@ -5,17 +5,23 @@ use crate::apu::Apu;
 use crate::cx4::{self, Cx4};
 use crate::gsu::native::Native;
 use crate::gsu::{Cart, Gsu};
+use crate::mouse::Mouse;
 use crate::necdsp::{self, Dsp};
-use crate::ppu::{Ppu, HEIGHT, OVERSCAN, WIDTH};
+use crate::ppu::{Ppu, OVERSCAN, ROW, WIDTH};
 use crate::sa1::Sa1;
 use crate::st018::{self, St018};
 use lift_runtime::chip::Native as Recompiled;
-use lift_runtime::Inputs;
+use lift_runtime::{Inputs, Pointer};
 use lift_snes::Mapping;
 
-/// Master clocks in a line, and when its horizontal blank begins.
+/// Master clocks in most lines, when the first dot of the picture comes, and
+/// when the horizontal blank begins.
 const LINE: u64 = 1364;
+const PICTURE: u64 = 88;
 const HBLANK: u64 = 1096;
+/// The least clocks that a step of the multiplier takes: it goes with the CPU's
+/// cycles.
+const STEP: u64 = 6;
 
 /// A chip with a program of its own, what it reaches, and its time.
 struct OnCart<C: lift_runtime::chip::Chip> {
@@ -45,8 +51,55 @@ enum DspPort {
     Ram(usize),
 }
 
-/// The master clock of an NTSC console.
-const MASTER: u64 = 21_477_272;
+/// Multiplication and division, which go a bit at a time.
+#[derive(Default)]
+struct Arithmetic {
+    multiplicand: u8,
+    dividend: u16,
+    /// `$4214` and `$4216`.
+    quotient: u16,
+    product: u16,
+    divides: bool,
+    shift: u32,
+    /// The bits left to do, and when the last was done.
+    left: u32,
+    at: u64,
+}
+
+impl Arithmetic {
+    fn start(&mut self, v: u8, divides: bool, now: u64) {
+        self.run(now);
+        (self.divides, self.at) = (divides, now);
+        if divides {
+            (self.product, self.shift, self.left) = (self.dividend, (v as u32) << 16, 16);
+        } else {
+            self.quotient = (v as u16) << 8 | self.multiplicand as u16;
+            (self.product, self.shift, self.left) = (0, v as u32, 8);
+        }
+    }
+
+    fn run(&mut self, now: u64) {
+        let steps = (now.saturating_sub(self.at) / STEP).min(self.left as u64);
+        self.at += steps * STEP;
+        self.left -= steps as u32;
+        for _ in 0..steps {
+            if self.divides {
+                self.quotient <<= 1;
+                self.shift >>= 1;
+                if self.product as u32 >= self.shift {
+                    self.product -= self.shift as u16;
+                    self.quotient |= 1;
+                }
+            } else {
+                if self.quotient & 1 != 0 {
+                    self.product = self.product.wrapping_add(self.shift as u16);
+                }
+                self.quotient >>= 1;
+                self.shift <<= 1;
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 struct Channel {
@@ -62,6 +115,8 @@ struct Channel {
     lines: u8,
     transfer: bool,
     done: bool,
+    /// `$43xB`, which does nothing.
+    unused: u8,
 }
 
 /// The registers on the B bus that each unit of a transfer goes to.
@@ -96,9 +151,15 @@ pub struct Bus {
     pub ppu: Ppu,
     pub apu: Apu,
     pal: bool,
+    /// The frequency of the master clock.
+    master: u64,
+    /// ROM in the upper half of the banks is read at full speed.
+    fast: bool,
 
     channels: [Channel; 8],
     hdma: u8,
+    /// The channels whose DMA is not done. An HDMA on one ends it.
+    dma_left: u8,
     wram_address: u32,
     /// The last value on the data bus, which unmapped reads see.
     open: u8,
@@ -106,11 +167,12 @@ pub struct Bus {
     nmitimen: u8,
     htime: u16,
     vtime: u16,
-    multiplicand: u8,
-    dividend: u16,
-    quotient: u16,
-    product: u16,
+    arithmetic: Arithmetic,
     pads: [u16; 2],
+    /// Mice take the place of controllers.
+    mice: [Option<Mouse>; 2],
+    /// Where in work memory the program keeps its pointer, if that is known.
+    pub pointer_at: Option<usize>,
     /// What the last automatic read of the controllers found.
     auto: [u16; 2],
     auto_until: u64,
@@ -121,6 +183,8 @@ pub struct Bus {
     line: usize,
     line_start: u64,
     in_hblank: bool,
+    /// Columns of the line that are drawn already.
+    drawn: usize,
     irq_at: u64,
     vblank: bool,
     nmi_flag: bool,
@@ -129,7 +193,11 @@ pub struct Bus {
     /// Clocks the CPU has been stopped for.
     stall: u64,
 
-    picture: Box<[u32; WIDTH * OVERSCAN]>,
+    /// Rows as they are drawn, and the picture that they make.
+    rows: Box<[u32]>,
+    picture: Box<[u32]>,
+    /// The picture has both halves of an interlaced one.
+    woven: bool,
     pub frame_ready: bool,
 }
 
@@ -153,18 +221,20 @@ impl Bus {
             ppu: Ppu::new(pal),
             apu: Apu::new(master),
             pal,
+            master,
+            fast: false,
             channels: [Channel { control: 0xff, target: 0xff, source: 0xffff, bank: 0xff, ..Channel::default() }; 8],
             hdma: 0,
+            dma_left: 0,
             wram_address: 0,
             open: 0,
             nmitimen: 0,
             htime: 0x1ff,
             vtime: 0x1ff,
-            multiplicand: 0xff,
-            dividend: 0xffff,
-            quotient: 0,
-            product: 0,
+            arithmetic: Arithmetic { multiplicand: 0xff, dividend: 0xffff, ..Arithmetic::default() },
             pads: [0; 2],
+            mice: [None, None],
+            pointer_at: None,
             auto: [0; 2],
             auto_until: 0,
             shift: [0; 2],
@@ -173,13 +243,16 @@ impl Bus {
             line: 0,
             line_start: 0,
             in_hblank: false,
+            drawn: 0,
             irq_at: u64::MAX,
             vblank: false,
             nmi_flag: false,
             nmi: false,
             irq: false,
             stall: 0,
-            picture: Box::new([0; WIDTH * OVERSCAN]),
+            rows: vec![0; ROW * OVERSCAN].into(),
+            picture: vec![0; 2 * ROW * OVERSCAN].into(),
+            woven: false,
             frame_ready: false,
         }
     }
@@ -326,16 +399,19 @@ impl Bus {
     /// Let the chips do what they had time for.
     fn run_chips(&mut self, now: u64) {
         if let Some(c) = &mut self.cx4 {
-            let count = now.saturating_sub(c.at);
-            c.at = now;
-            c.advance(count);
-            c.ahead += c.chip.take_extra();
+            let count = now.saturating_sub(c.at) * cx4::RATE / self.master;
+            if count != 0 {
+                c.at += count * self.master / cx4::RATE;
+                let count = c.chip.wait(count);
+                c.advance(count);
+                c.ahead += c.chip.take_extra();
+            }
         }
         if let Some(d) = &mut self.dsp {
             let rate = if d.env.large { 10_000_000 } else { 8_000_000 };
-            let count = now.saturating_sub(d.at) * rate / MASTER;
+            let count = now.saturating_sub(d.at) * rate / self.master;
             if count != 0 {
-                d.at += count * MASTER / rate;
+                d.at += count * self.master / rate;
                 d.advance(count);
             }
         }
@@ -360,11 +436,10 @@ impl Bus {
             self.gsu_at = now;
             return;
         }
-        let count = now.saturating_sub(self.gsu_at) / gsu.clocks();
-        self.gsu_at += count * gsu.clocks();
+        let clocks = now.saturating_sub(self.gsu_at);
+        self.gsu_at = now;
         let mut cart = Cart { rom: &self.rom, ram: &mut self.sram };
-        self.native.run(gsu, &mut cart, count);
-        self.irq |= gsu.interrupt();
+        self.native.run(gsu, &mut cart, clocks);
     }
 
     pub fn frames_per_second(pal: bool) -> f64 {
@@ -375,11 +450,77 @@ impl Bus {
         }
     }
 
-    /// The picture, without the extra lines of overscan.
-    pub fn picture(&mut self) -> &[u32] {
-        self.ppu.finish(&mut self.picture[..]);
-        let skip = if self.ppu.height() == OVERSCAN { (OVERSCAN - HEIGHT) / 2 } else { 0 };
-        &self.picture[skip * WIDTH..][..WIDTH * HEIGHT]
+    /// The picture that was drawn last: its width, height and dots. With half
+    /// dots or interlace it has twice as many both ways.
+    pub fn picture(&mut self) -> (usize, usize, &[u32]) {
+        self.ppu.finish(&mut self.rows);
+        let height = self.ppu.height();
+        let rows = self.rows.chunks_exact(ROW).take(height);
+        let interlaced = self.ppu.interlaced();
+        if !interlaced && !self.ppu.wide {
+            self.woven = false;
+            for (to, from) in self.picture.iter_mut().zip(rows.flat_map(|r| r.chunks_exact(2))) {
+                *to = from[1];
+            }
+            return (WIDTH, height, &self.picture[..WIDTH * height]);
+        }
+        // Of an interlaced picture, the other half is still there from before.
+        let both = !interlaced || !std::mem::replace(&mut self.woven, true);
+        self.woven = interlaced;
+        for (pair, row) in self.picture.chunks_exact_mut(2 * ROW).zip(rows) {
+            let (even, odd) = pair.split_at_mut(ROW);
+            if both || !self.ppu.field {
+                even.copy_from_slice(row);
+            }
+            if both || self.ppu.field {
+                odd.copy_from_slice(row);
+            }
+        }
+        (ROW, 2 * height, &self.picture[..2 * ROW * height])
+    }
+
+    /// Put a mouse into a port, counted from 0.
+    pub fn add_mouse(&mut self, port: usize) {
+        self.mice[port] = Some(Mouse::default());
+    }
+
+    pub fn has_mouse(&self) -> bool {
+        self.mice.iter().any(Option::is_some)
+    }
+
+    pub fn point(&mut self, pointer: Pointer) {
+        let word = |at: usize| u16::from_le_bytes([self.wram[at], self.wram[at + 1]]) as i16 as f32;
+        let program = self.pointer_at.map(|at| (word(at), word(at + 2)));
+        self.mice.iter_mut().flatten().for_each(|m| m.point(pointer, program));
+    }
+
+    /// What is in the ports starts to send its state.
+    fn latch_ports(&mut self) {
+        for n in 0..2 {
+            self.shift[n] = match &mut self.mice[n] {
+                Some(m) => m.latch(),
+                None => (self.pads[n] as u32) << 16 | 0xffff,
+            };
+        }
+    }
+
+    /// Clocks that the CPU takes to reach `a`.
+    pub fn access_time(&self, a: u32) -> u32 {
+        let low = a & 0xffff;
+        if a & 0x40_8000 != 0 {
+            if a & 0x80_0000 != 0 { self.rom_time() } else { 8 }
+        } else {
+            match low {
+                0..=0x1fff | 0x6000..=0x7fff => 8,
+                0x4000..=0x41ff => 12,
+                _ => 6,
+            }
+        }
+    }
+
+    /// The same for ROM in the upper half of the banks.
+    pub fn rom_time(&self) -> u32 {
+        if self.fast { 6 } else { 8 }
     }
 
     pub fn set_input(&mut self, inputs: &Inputs) {
@@ -396,7 +537,10 @@ impl Bus {
 
     /// Whether anything asks the CPU for an interrupt.
     pub fn irq_line(&self) -> bool {
-        self.irq || self.sa1.as_ref().is_some_and(|s| s.console_irq()) || self.cx4.as_ref().is_some_and(|c| c.chip.irq)
+        self.irq
+            || self.gsu.as_ref().is_some_and(|g| g.interrupt())
+            || self.sa1.as_ref().is_some_and(|s| s.console_irq())
+            || self.cx4.as_ref().is_some_and(|c| c.chip.irq)
     }
 
     /// The place in ROM that an address shows as the banks are now.
@@ -505,6 +649,10 @@ impl Bus {
             v
         } else if bank & 0x40 == 0 && (0x2000..0x6000).contains(&low) {
             self.read_register(low, now)
+        } else if self.gsu.is_some() && self.sram_at(bank, low).is_some() {
+            self.run_gsu(now);
+            let taken = self.gsu.as_ref().is_some_and(|g| g.owns_ram());
+            self.peek(a).filter(|_| !taken).unwrap_or(self.open)
         } else {
             self.peek(a).unwrap_or(self.open)
         };
@@ -540,6 +688,7 @@ impl Bus {
         } else if bank & 0x40 == 0 && (0x2000..0x6000).contains(&low) {
             self.write_register(low, v, now);
         } else if let Some(at) = self.sram_at(bank, low) {
+            self.run_gsu(now);
             self.sram[at] = v;
             self.sram_written = true;
         }
@@ -550,13 +699,8 @@ impl Bus {
         match a {
             0x3000..=0x32ff if self.gsu.is_some() => {
                 self.run_gsu(now);
-                let gsu = self.gsu.as_mut().expect("just checked");
-                let v = gsu.read(a);
-                // Reading the status acknowledges its interrupt.
-                if a == 0x3031 {
-                    self.irq = false;
-                }
-                v
+                // Reading the status acknowledges its interrupt, not the timer's.
+                self.gsu.as_mut().expect("just checked").read(a)
             }
             0x2137 => {
                 if self.wrio & 0x80 != 0 {
@@ -564,7 +708,10 @@ impl Bus {
                 }
                 open
             }
-            0x2100..=0x213f => self.ppu.read(a as u8, open),
+            0x2100..=0x213f => {
+                self.place_beam(now);
+                self.ppu.read(a as u8, open)
+            }
             0x2140..=0x217f => self.apu.read_port((a & 3) as usize, now),
             0x2180 => {
                 let v = self.wram[self.wram_address as usize];
@@ -574,7 +721,10 @@ impl Bus {
             0x4016 | 0x4017 => {
                 let n = (a & 1) as usize;
                 if self.strobe {
-                    self.shift[n] = (self.pads[n] as u32) << 16 | 0xffff;
+                    match &mut self.mice[n] {
+                        Some(m) => m.next_speed(),
+                        None => self.shift[n] = (self.pads[n] as u32) << 16 | 0xffff,
+                    }
                 }
                 let bit = (self.shift[n] >> 31) as u8;
                 if !self.strobe {
@@ -595,10 +745,11 @@ impl Bus {
                     | (now < self.auto_until) as u8
             }
             0x4213 => self.wrio,
-            0x4214 => self.quotient as u8,
-            0x4215 => (self.quotient >> 8) as u8,
-            0x4216 => self.product as u8,
-            0x4217 => (self.product >> 8) as u8,
+            0x4214..=0x4217 => {
+                self.arithmetic.run(now);
+                let word = if a < 0x4216 { self.arithmetic.quotient } else { self.arithmetic.product };
+                (word >> (8 * (a & 1))) as u8
+            }
             0x4218..=0x421f => {
                 let n = (a - 0x4218) as usize;
                 // Only two controllers are there.
@@ -619,10 +770,32 @@ impl Bus {
                     8 => c.table as u8,
                     9 => (c.table >> 8) as u8,
                     10 => c.lines,
+                    11 | 15 => c.unused,
                     _ => open,
                 }
             }
             _ => open,
+        }
+    }
+
+    /// How many columns of the line the beam has passed.
+    fn column(&self, now: u64) -> usize {
+        ((now.saturating_sub(self.line_start).saturating_sub(PICTURE) / 4) as usize).min(WIDTH)
+    }
+
+    /// Tell the picture chips what they are at while a program reaches them.
+    fn place_beam(&mut self, now: u64) {
+        self.ppu.busy = !self.vblank && !self.ppu.blank();
+        let h = now.saturating_sub(self.line_start);
+        let shows = !self.vblank && self.line != 0 && (PICTURE..HBLANK).contains(&h);
+        self.ppu.at = shows.then(|| (self.line, self.column(now).min(WIDTH - 1)));
+    }
+
+    /// Draw the line as far as the beam has come.
+    fn draw_to(&mut self, column: usize) {
+        if (1..=self.ppu.height()).contains(&self.line) && column > self.drawn {
+            self.ppu.scanline(self.line, self.drawn..column, &mut self.rows);
+            self.drawn = column;
         }
     }
 
@@ -642,7 +815,13 @@ impl Bus {
                 // What it writes is to be saved too.
                 self.sram_written = true;
             }
-            0x2100..=0x213f => self.ppu.write(a as u8, v),
+            0x2100..=0x213f => {
+                self.place_beam(now);
+                if !self.vblank && !self.in_hblank && self.ppu.shows(a as u8) {
+                    self.draw_to(self.column(now));
+                }
+                self.ppu.write(a as u8, v);
+            }
             0x2140..=0x217f => self.apu.write_port((a & 3) as usize, v, now),
             0x2180 => {
                 self.wram[self.wram_address as usize] = v;
@@ -653,10 +832,10 @@ impl Bus {
                 self.wram_address = (self.wram_address & !(0xff << shift) | (v as u32) << shift) & 0x1_ffff;
             }
             0x4016 => {
-                self.strobe = v & 1 != 0;
-                if self.strobe {
-                    self.shift = self.pads.map(|p| (p as u32) << 16 | 0xffff);
+                if v & 1 != 0 && !self.strobe {
+                    self.latch_ports();
                 }
+                self.strobe = v & 1 != 0;
             }
             0x4200 => {
                 // Enabling the interrupt during the blank raises it at once.
@@ -675,25 +854,18 @@ impl Bus {
                 }
                 self.wrio = v;
             }
-            0x4202 => self.multiplicand = v,
-            0x4203 => {
-                self.product = self.multiplicand as u16 * v as u16;
-                self.quotient = v as u16;
-            }
-            0x4204 => set_low(&mut self.dividend),
-            0x4205 => self.dividend = self.dividend & 0xff | (v as u16) << 8,
-            0x4206 => {
-                (self.quotient, self.product) = match v {
-                    0 => (0xffff, self.dividend),
-                    _ => (self.dividend / v as u16, self.dividend % v as u16),
-                };
-            }
+            0x4202 => self.arithmetic.multiplicand = v,
+            0x4203 => self.arithmetic.start(v, false, now),
+            0x4204 => set_low(&mut self.arithmetic.dividend),
+            0x4205 => self.arithmetic.dividend = self.arithmetic.dividend & 0xff | (v as u16) << 8,
+            0x4206 => self.arithmetic.start(v, true, now),
             0x4207 => self.htime = self.htime & 0x100 | v as u16,
             0x4208 => self.htime = self.htime & 0xff | (v as u16 & 1) << 8,
             0x4209 => self.vtime = self.vtime & 0x100 | v as u16,
             0x420a => self.vtime = self.vtime & 0xff | (v as u16 & 1) << 8,
             0x420b => self.dma(v, now),
             0x420c => self.hdma = v,
+            0x420d => self.fast = v & 1 != 0,
             0x4300..=0x437f => {
                 let c = &mut self.channels[(a >> 4 & 7) as usize];
                 match a & 15 {
@@ -708,6 +880,7 @@ impl Bus {
                     8 => set_low(&mut c.table),
                     9 => c.table = c.table & 0xff | (v as u16) << 8,
                     10 => c.lines = v,
+                    11 | 15 => c.unused = v,
                     _ => {}
                 }
             }
@@ -720,40 +893,60 @@ impl Bus {
     /// One byte between the buses.
     fn transfer(&mut self, control: u8, a: u32, b: u8, now: u64) {
         let b = 0x2100 | b as u32;
-        // Work memory cannot be copied to itself through its port.
+        // Work memory cannot be copied to itself through its port, and the
+        // registers cannot be reached from this side.
         let loops = b == 0x2180 && Self::wram_at(a).is_some();
+        let low = a & 0xffff;
+        let registers = matches!(low, 0x2100..=0x21ff | 0x4000..=0x421f | 0x4300..=0x437f);
+        let hidden = a & 0x40_0000 == 0 && registers;
         if control & 0x80 == 0 {
-            let v = self.read(a, now);
+            let v = if hidden { 0 } else { self.read(a, now) };
             if !loops {
                 self.write_register(b, v, now);
             }
         } else {
             let v = if loops { self.open } else { self.read_register(b, now) };
-            self.write(a, v, now);
+            if !hidden {
+                self.write(a, v, now);
+            }
         }
     }
 
+    /// Copy while the CPU stands still. Time goes on: the picture is drawn, and
+    /// HDMA comes in between.
     fn dma(&mut self, channels: u8, now: u64) {
+        let mut at = now.next_multiple_of(8) + 8;
+        self.dma_left = channels;
         for n in 0..8 {
-            if channels >> n & 1 == 0 {
+            if self.dma_left >> n & 1 == 0 {
                 continue;
             }
-            let c = self.channels[n];
-            let count = if c.count == 0 { 0x1_0000 } else { c.count as u32 };
-            let pattern = pattern(c.control);
-            let mut source = c.source;
-            for i in 0..count {
-                let a = (c.bank as u32) << 16 | source as u32;
-                let b = c.target.wrapping_add(pattern[i as usize % pattern.len()]);
-                self.transfer(c.control, a, b, now);
+            at += 8;
+            let pattern = pattern(self.channels[n].control);
+            for i in 0.. {
+                while self.next_event() <= at {
+                    self.sync(at);
+                    at += self.take_stall();
+                }
+                if self.dma_left >> n & 1 == 0 {
+                    break;
+                }
+                let c = self.channels[n];
+                let a = (c.bank as u32) << 16 | c.source as u32;
+                self.transfer(c.control, a, c.target.wrapping_add(pattern[i % pattern.len()]), at);
+                at += 8;
+                let c = &mut self.channels[n];
                 if c.control & 0x08 == 0 {
-                    source = source.wrapping_add(if c.control & 0x10 != 0 { 0xffff } else { 1 });
+                    c.source = c.source.wrapping_add(if c.control & 0x10 != 0 { 0xffff } else { 1 });
+                }
+                c.count = c.count.wrapping_sub(1);
+                if c.count == 0 {
+                    break;
                 }
             }
-            self.channels[n].source = source;
-            self.channels[n].count = 0;
-            self.stall += 8 * count as u64 + 16;
+            self.dma_left &= !(1 << n);
         }
+        self.stall += at - now;
     }
 
     fn table_byte(&mut self, n: usize) -> u8 {
@@ -770,25 +963,37 @@ impl Bus {
             let lo = self.table_byte(n);
             let hi = self.table_byte(n);
             self.channels[n].count = u16::from_le_bytes([lo, hi]);
+            self.stall += 16;
         }
         self.channels[n].done = lines == 0;
         self.channels[n].transfer = lines != 0;
     }
 
-    fn hdma_start(&mut self) {
+    /// Begin a picture. Every channel may run again, also one that is off now:
+    /// a program may turn it on further down, with the table it set by hand.
+    pub(crate) fn hdma_start(&mut self) {
         for n in 0..8 {
+            self.channels[n].done = false;
+            self.channels[n].transfer = false;
             if self.hdma >> n & 1 != 0 {
+                self.dma_left &= !(1 << n);
                 self.channels[n].table = self.channels[n].source;
+                self.stall += 8;
                 self.next_entry(n);
             }
         }
+        self.stall += if self.hdma != 0 { 18 } else { 0 };
     }
 
-    fn hdma_line(&mut self, now: u64) {
+    pub(crate) fn hdma_line(&mut self, now: u64) {
+        let mut active = false;
         for n in 0..8 {
             if self.hdma >> n & 1 == 0 || self.channels[n].done {
                 continue;
             }
+            active = true;
+            self.dma_left &= !(1 << n);
+            self.stall += 8;
             if self.channels[n].transfer {
                 for &offset in pattern(self.channels[n].control) {
                     let c = self.channels[n];
@@ -800,6 +1005,7 @@ impl Bus {
                         (c.bank as u32) << 16 | c.table as u32
                     };
                     self.transfer(c.control, a, c.target.wrapping_add(offset), now);
+                    self.stall += 8;
                 }
             }
             let c = &mut self.channels[n];
@@ -809,6 +1015,7 @@ impl Bus {
                 self.next_entry(n);
             }
         }
+        self.stall += if active { 18 } else { 0 };
     }
 
     // Time.
@@ -822,8 +1029,24 @@ impl Bus {
         self.irq_at = if on_line && fits && at > now { at } else { u64::MAX };
     }
 
+    /// Clocks in this line. One is shorter in every other picture, or longer,
+    /// so that the colour carrier shifts.
+    fn line_clocks(&self) -> u64 {
+        match (self.pal, self.ppu.interlaced(), self.ppu.field, self.line) {
+            (false, false, true, 240) => LINE - 4,
+            (true, true, true, 311) => LINE + 4,
+            _ => LINE,
+        }
+    }
+
+    /// Lines in this picture.
+    fn lines(&self) -> usize {
+        let extra = self.ppu.interlaced() && !self.ppu.field;
+        extra as usize + if self.pal { 312 } else { 262 }
+    }
+
     pub fn next_event(&self) -> u64 {
-        let beam = self.line_start + if self.in_hblank { LINE } else { HBLANK };
+        let beam = self.line_start + if self.in_hblank { self.line_clocks() } else { HBLANK };
         beam.min(self.irq_at)
     }
 
@@ -838,19 +1061,18 @@ impl Bus {
             } else if !self.in_hblank {
                 self.in_hblank = true;
                 let height = self.ppu.height();
-                if (1..=height).contains(&self.line) {
-                    self.ppu.scanline(self.line, &mut self.picture[..]);
-                }
+                self.draw_to(WIDTH);
                 if self.line <= height {
                     self.hdma_line(at);
                 }
             } else {
                 self.in_hblank = false;
-                self.line_start += LINE;
+                self.drawn = 0;
+                self.line_start += self.line_clocks();
                 // The CPU stands still while work memory is refreshed. Without
                 // that, a loop that waits for the beam can miss it for good.
                 self.stall += 40;
-                self.line = (self.line + 1) % if self.pal { 312 } else { 262 };
+                self.line = if self.line + 1 < self.lines() { self.line + 1 } else { 0 };
                 self.new_line();
                 self.plan_irq(self.line_start);
             }
@@ -861,6 +1083,7 @@ impl Bus {
         if self.line == 0 {
             self.vblank = false;
             self.nmi_flag = false;
+            self.ppu.start();
             self.hdma_start();
         } else if self.line == self.ppu.height() + 1 {
             self.vblank = true;
@@ -869,8 +1092,9 @@ impl Bus {
             self.ppu.vblank();
             self.frame_ready = true;
             if self.nmitimen & 1 != 0 {
-                self.auto = self.pads;
-                self.shift = self.pads.map(|_| 0xffff_ffff);
+                self.latch_ports();
+                self.auto = self.shift.map(|w| (w >> 16) as u16);
+                self.shift = self.shift.map(|w| w << 16 | 0xffff);
                 self.auto_until = self.line_start + 4224;
             }
         }
@@ -900,6 +1124,9 @@ impl Bus {
     fn set_pixel(&mut self, at: usize, v: u8) {
         let Some(sa1) = &self.sa1 else { return };
         let (byte, shift, mask) = sa1.pixel(at);
+        if !sa1.may_write_bwram(byte, true) {
+            return;
+        }
         let old = self.bwram(byte);
         self.set_bwram(byte, old & !(mask << shift) | (v & mask) << shift);
     }
@@ -959,15 +1186,30 @@ impl Bus {
                     sa1.time = now;
                 }
                 if dma {
-                    self.sa1_dma();
+                    let clocks = self.sa1_dma();
+                    if let Some(sa1) = &mut self.sa1 {
+                        sa1.debt += clocks as i64;
+                    }
                 }
             }
-            0x3000..=0x37ff if system => sa1.iram[(low - 0x3000) as usize] = v,
+            0x3000..=0x37ff if system => {
+                let at = (low - 0x3000) as usize;
+                if sa1.may_write_iram(at, false) {
+                    sa1.iram[at] = v;
+                }
+            }
             0x6000..=0x7fff if system => {
                 let at = sa1.console_window(low);
-                self.set_bwram(at, v);
+                if sa1.may_write_bwram(at, false) {
+                    self.set_bwram(at, v);
+                }
             }
-            _ if (0x40..0x50).contains(&bank) => self.set_bwram((a & 0xf_ffff) as usize, v),
+            _ if (0x40..0x50).contains(&bank) => {
+                let at = (a & 0xf_ffff) as usize;
+                if sa1.may_write_bwram(at, false) {
+                    self.set_bwram(at, v);
+                }
+            }
             _ => return false,
         }
         true
@@ -995,31 +1237,44 @@ impl Bus {
         (word >> 8) as u8
     }
 
-    /// The SA-1 writes.
-    pub fn sa1_write(&mut self, a: u32, v: u8) {
+    /// The SA-1 writes. Returns the clocks that a DMA then stops it for.
+    pub fn sa1_write(&mut self, a: u32, v: u8) -> u32 {
         let (bank, low) = (a >> 16 & 0xff, a & 0xffff);
         let system = bank & 0x40 == 0;
-        let Some(sa1) = &mut self.sa1 else { return };
+        let Some(sa1) = &mut self.sa1 else { return 0 };
         match low {
             0x2200..=0x23ff if system => {
                 if sa1.write(low, v, true, sa1.time) {
-                    self.sa1_dma();
+                    return self.sa1_dma();
                 }
             }
-            0..=0x7ff if system => sa1.iram[low as usize] = v,
-            0x3000..=0x37ff if system => sa1.iram[(low - 0x3000) as usize] = v,
+            0..=0x7ff | 0x3000..=0x37ff if system => {
+                let at = (low & 0x7ff) as usize;
+                if sa1.may_write_iram(at, true) {
+                    sa1.iram[at] = v;
+                }
+            }
             0x6000..=0x7fff if system => match sa1.own_window(low) {
-                (at, false) => self.set_bwram(at, v),
+                (at, false) if sa1.may_write_bwram(at, true) => self.set_bwram(at, v),
                 (at, true) => self.set_pixel(at, v),
+                _ => {}
             },
-            _ if (0x40..0x50).contains(&bank) => self.set_bwram((a & 0xf_ffff) as usize, v),
+            _ if (0x40..0x50).contains(&bank) => {
+                let at = (a & 0xf_ffff) as usize;
+                if sa1.may_write_bwram(at, true) {
+                    self.set_bwram(at, v);
+                }
+            }
             _ if (0x60..0x70).contains(&bank) => self.set_pixel((a & 0xf_ffff) as usize, v),
             _ => {}
         }
+        0
     }
 
-    fn sa1_dma(&mut self) {
-        let Some(sa1) = &mut self.sa1 else { return };
+    /// Returns how many clocks it takes: 4 for a byte from or to BW-RAM, and
+    /// otherwise 2.
+    fn sa1_dma(&mut self) -> u32 {
+        let Some(sa1) = &mut self.sa1 else { return 0 };
         let (kind, source, to_bwram, target, count) = sa1.dma();
         for n in 0..count {
             let from = source + n;
@@ -1036,5 +1291,6 @@ impl Bus {
                 sa1.iram[to % size] = v;
             }
         }
+        count * if to_bwram || kind == 1 { 4 } else { 2 }
     }
 }

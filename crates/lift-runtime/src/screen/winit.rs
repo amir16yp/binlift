@@ -51,7 +51,9 @@ struct State {
     window: Option<Arc<winit::window::Window>>,
     keys: Vec<&'static str>,
     mouse: Option<(f32, f32)>,
-    mouse_down: bool,
+    mouse_buttons: [bool; 2],
+    /// Buttons that were pressed since the last picture, if only for a moment.
+    clicked: [bool; 2],
     closed: bool,
     error: Option<String>,
 }
@@ -72,7 +74,7 @@ impl ApplicationHandler for State {
             // Releases that happen elsewhere are not told.
             WindowEvent::Focused(false) => {
                 self.keys.clear();
-                self.mouse_down = false;
+                self.mouse_buttons = [false; 2];
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let PhysicalKey::Code(code) = event.physical_key else { return };
@@ -84,8 +86,10 @@ impl ApplicationHandler for State {
             }
             WindowEvent::CursorMoved { position, .. } => self.mouse = Some((position.x as f32, position.y as f32)),
             WindowEvent::CursorLeft { .. } => self.mouse = None,
-            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
-                self.mouse_down = state == ElementState::Pressed;
+            WindowEvent::MouseInput { state, button: button @ (MouseButton::Left | MouseButton::Right), .. } => {
+                let (n, down) = ((button == MouseButton::Right) as usize, state == ElementState::Pressed);
+                self.mouse_buttons[n] = down;
+                self.clicked[n] |= down;
             }
             _ => {}
         }
@@ -120,6 +124,7 @@ impl Screen for Window {
     }
 
     fn update(&mut self, f: Frame) -> bool {
+        self.state.clicked = [false; 2];
         let status = self.events.pump_app_events(Some(Duration::ZERO), &mut self.state);
         let Some(window) = &self.state.window else { return false };
         if self.state.closed || matches!(status, PumpStatus::Exit(_)) {
@@ -137,8 +142,14 @@ impl Screen for Window {
         self.state.keys.clone()
     }
 
-    fn mouse_down(&self) -> bool {
-        self.state.mouse_down
+    fn mouse_buttons(&self) -> [bool; 2] {
+        [0, 1].map(|n| self.state.mouse_buttons[n] || self.state.clicked[n])
+    }
+
+    fn show_mouse(&mut self, show: bool) {
+        if let Some(window) = &self.state.window {
+            window.set_cursor_visible(show);
+        }
     }
 
     fn mouse(&self) -> Option<(f32, f32)> {

@@ -5,9 +5,9 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 type Step = unsafe extern "C" fn(*mut Gsu, *mut Cart) -> bool;
-/// A block from its `first` instruction on, for at most `left` of them: how
-/// many it ran.
-type Function = unsafe extern "C" fn(*mut Gsu, *mut Cart, u32, u32) -> u32;
+/// A block from its `first` instruction on, until the processor's time is up:
+/// how many it ran.
+type Function = unsafe extern "C" fn(*mut Gsu, *mut Cart, u32) -> u32;
 
 /// A place in a block, as the generated code lists it.
 #[repr(C)]
@@ -25,8 +25,8 @@ static REGISTERED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 /// # Safety
 /// `blocks` must point to `count` blocks that live as long as the program.
 #[no_mangle]
-pub unsafe extern "C" fn blrt_gsu_register(blocks: *const Block, count: usize) {
-    REGISTERED.lock().expect("registering").push((blocks as usize, count));
+pub unsafe extern "C" fn blrt_gsu_register(blocks: *const Block, count: u64) {
+    REGISTERED.lock().expect("registering").push((blocks as usize, count as usize));
 }
 
 /// # Safety
@@ -74,21 +74,25 @@ impl Native {
         Native { blocks, ran: [0; 2], check }
     }
 
-    /// Run the processor for `count` instructions. A block stops where they end,
-    /// so that nothing happens sooner than it would interpreted.
-    pub fn run(&mut self, gsu: &mut Gsu, cart: &mut Cart, count: u64) {
-        let mut left = count;
-        while left > 0 && gsu.running() {
+    /// Run the processor for `clocks`. A block stops where they end, so that
+    /// nothing happens sooner than it would interpreted.
+    pub fn run(&mut self, gsu: &mut Gsu, cart: &mut Cart, clocks: u64) {
+        gsu.left += clocks as i64;
+        while gsu.left > 0 && gsu.running() {
+            // Only the console can end this wait, and it cannot start within a
+            // block.
+            if gsu.held_up() {
+                break;
+            }
             let block = gsu.position(cart.rom.len()).and_then(|at| self.blocks.get(&at).copied());
-            if let Some((first, run)) = block {
+            if let (Some((first, run)), 0x18) = (block, gsu.scmr & 0x18) {
                 let checked = self.check.then(|| (gsu.clone(), cart.ram.to_vec()));
                 // SAFETY: the code was generated for these.
-                let ran = u64::from(unsafe { run(gsu, cart, first, left.min(u32::MAX.into()) as u32) });
+                let ran = u64::from(unsafe { run(gsu, cart, first) });
                 if let Some((other, ram)) = checked {
                     compare(other, ram, ran, gsu, cart);
                 }
                 self.ran[0] += ran;
-                left -= ran;
             } else {
                 if gsu.landed {
                     let at = gsu.position(cart.rom.len());
@@ -98,9 +102,10 @@ impl Native {
                 }
                 gsu.step(cart);
                 self.ran[1] += 1;
-                left -= 1;
             }
         }
+        // Time spent waiting or stopped is gone; time owed stays owed.
+        gsu.left = gsu.left.min(0);
     }
 }
 

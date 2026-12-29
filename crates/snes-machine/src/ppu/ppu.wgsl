@@ -27,10 +27,13 @@ const CGWSEL = 39u;
 const CGADSUB = 40u;
 const FIXED = 41u;
 const SETINI = 42u;
+const FIELD = 43u;
+// How many sprite tiles are on the line, and what they are, the front last.
+const TILE_COUNT = 44u;
+const TILES = 45u;
 
-// Where colours and sprites are in the memory; video memory comes first.
+// Where colours are in the memory; video memory comes first.
 const CGRAM = 0x4000u;
-const OAM = 0x4080u;
 
 const OBJ = 4u;
 const COLOUR = 5u;
@@ -52,10 +55,6 @@ fn vram(a: u32) -> u32 {
 
 fn cgram(n: u32) -> u32 {
     return (mem(CGRAM + (n >> 1u)) >> (16u * (n & 1u))) & 0xffffu;
-}
-
-fn oam(a: u32) -> u32 {
-    return (mem(OAM + (a >> 2u)) >> (8u * (a & 3u))) & 0xffu;
 }
 
 fn map_entry(bg: u32, x: u32, y: u32, wide: bool, tall: bool) -> u32 {
@@ -100,7 +99,8 @@ fn background(bg: u32, line: u32, bpp: u32, z: vec2<u32>, n: u32) -> Dot {
     let big = ((reg(BGMODE) >> (4u + bg)) & 1u) != 0u;
     let tiles = ((reg(BG_TILES + bg / 2u) >> (4u * (bg & 1u))) & 15u) * 0x1000u;
     let size = mosaic_size(bg);
-    let n_used = n - n % (size << hires);
+    let mosaic = ((reg(MOSAIC) >> bg) & 1u) != 0u;
+    let n_used = n - n % select(1u, size << hires, mosaic);
     let screen = n_used >> hires;
     var hofs = reg(HOFS + bg) & 0x3ffu;
     var vofs = reg(VOFS + bg) & 0x3ffu;
@@ -127,7 +127,11 @@ fn background(bg: u32, line: u32, bpp: u32, z: vec2<u32>, n: u32) -> Dot {
         }
     }
     let x = n_used + (hofs << hires);
-    let y = line - (line - 1u) % size + vofs;
+    var y = line - (line - 1u) % size;
+    if hires != 0u && (reg(SETINI) & 1u) != 0u {
+        y = 2u * y + select(reg(FIELD), 0u, mosaic);
+    }
+    y += vofs;
     let entry = map_entry(bg, x >> hires, y, big, big);
     let width = select(8u, 16u, big || hires != 0u);
     let height = select(8u, 16u, big);
@@ -230,55 +234,22 @@ fn mode7(bg: u32, line: u32, z: vec2<u32>, n: u32) -> Dot {
     return Dot(value, z[high], bg, true);
 }
 
-// The frontmost sprite in column `column`. Only the first 32 of a line count.
-fn sprite(row: u32, z: vec4<u32>, column: i32) -> Dot {
-    var sizes = array<vec4<i32>, 8>(
-        vec4(8, 8, 16, 16), vec4(8, 8, 32, 32), vec4(8, 8, 64, 64), vec4(16, 16, 32, 32),
-        vec4(16, 16, 64, 64), vec4(32, 32, 64, 64), vec4(16, 32, 32, 64), vec4(16, 32, 32, 32),
-    );
-    let obsel = reg(OBSEL);
-    let base = (obsel & 7u) << 13u;
-    let second = base + ((((obsel >> 3u) & 3u) + 1u) << 12u);
-    let both = sizes[obsel >> 5u];
-    var found = 0u;
-    for (var n = 0u; n < 128u && found < 32u; n++) {
-        let high = oam(0x200u + n / 4u) >> (2u * (n % 4u));
-        var size = both.xy;
-        if (high & 2u) != 0u {
-            size = both.zw;
-        }
-        let width = size.x;
-        let height = size.y;
-        let x = i32(oam(4u * n)) - i32((high & 1u) << 8u);
-        var y = i32((row - oam(4u * n + 1u)) & 255u);
-        if !(y < height && (x + width > 0 || x == -256) && x < 256) {
+// The frontmost sprite in column `x`.
+fn sprite(z: vec4<u32>, x: u32) -> Dot {
+    for (var n = reg(TILE_COUNT); n > 0u; n--) {
+        let t = reg(TILES + n - 1u);
+        // The column in it, which wraps to something large on its left.
+        let dx = x + 8u - (t & 511u);
+        if dx >= 8u {
             continue;
         }
-        found += 1u;
-        let dx = column - x;
-        if dx < 0 || dx >= width {
-            continue;
-        }
-        let tile = oam(4u * n + 2u);
-        let attr = oam(4u * n + 3u);
-        if (attr & 0x80u) != 0u {
-            // Tall sprites are flipped as two squares.
-            if height <= width {
-                y = height - 1 - y;
-            } else if y < width {
-                y = width - 1 - y;
-            } else {
-                y = width + (width - 1) - (y - width);
-            }
-        }
-        let table = select(base, second, (attr & 1u) != 0u);
-        let palette = (attr >> 1u) & 7u;
-        let tx = u32(select(dx, width - 1 - dx, (attr & 0x40u) != 0u));
-        let cell = (tile + tx / 8u) & 15u;
-        let line = ((tile >> 4u) + u32(y) / 8u) & 15u;
-        let c = tile_dot(table + (line * 16u + cell) * 16u, tx % 8u, u32(y) % 8u, 4u);
+        let bit = select(7u - dx, dx, (t & 0x200u) != 0u);
+        let low = vram(t >> 15u) >> bit;
+        let high = vram((t >> 15u) + 8u) >> bit;
+        let c = (low & 1u) | ((low >> 7u) & 2u) | ((high & 1u) << 2u) | ((high >> 5u) & 8u);
         if c != 0u {
-            return Dot(cgram(128u + palette * 16u + c), z[(attr >> 4u) & 3u], OBJ, palette >= 4u);
+            let palette = (t >> 10u) & 7u;
+            return Dot(cgram(128u + palette * 16u + c), z[(t >> 13u) & 3u], OBJ, palette >= 4u);
         }
     }
     return CLEAR;
@@ -306,7 +277,6 @@ fn window(layer: u32, x: u32) -> bool {
 // What shows in a column of the main or sub screen.
 fn front(enabled: u32, windows: u32, line: u32, column: u32, x: u32) -> Dot {
     let mode = reg(BGMODE) & 7u;
-    let hires = mode == 5u || mode == 6u;
     // Depths of sprites by priority, and of each background's two.
     var sprite_z = vec4(2u, 4u, 6u, 7u);
     var bg_z = array<vec2<u32>, 4>(vec2(3u, 3u), vec2(1u, 5u), vec2(0u, 0u), vec2(0u, 0u));
@@ -349,14 +319,14 @@ fn front(enabled: u32, windows: u32, line: u32, column: u32, x: u32) -> Dot {
         }
     }
 
-    var best = Dot(0u, 0u, BACKDROP, true);
+    var best = Dot(cgram(0u), 0u, BACKDROP, true);
     for (var n = 0u; n < 5u; n++) {
         if ((enabled >> n) & 1u) == 0u || (((windows >> n) & 1u) != 0u && window(n, x)) {
             continue;
         }
         var dot = CLEAR;
         if n == OBJ {
-            dot = sprite(line - 1u, sprite_z, i32(select(column, column / 2u, hires)));
+            dot = sprite(sprite_z, x);
         } else if depths[n] != 0u {
             if mode == 7u {
                 dot = mode7(n, line, bg_z[n], column);
@@ -403,48 +373,38 @@ fn region(how: u32, inside: bool) -> bool {
     }
 }
 
-fn pixel(x: u32, y: u32) -> u32 {
+// `column` counts half dots.
+fn pixel(column: u32, y: u32) -> u32 {
     if (reg(INIDISP) & 0x80u) != 0u {
         return 0u;
     }
+    let x = column / 2u;
     let line = y + 1u;
     let mode = reg(BGMODE) & 7u;
     let hires = mode == 5u || mode == 6u;
-    let shows_both = hires || (reg(SETINI) & 8u) != 0u;
-    let main_column = select(x, 2u * x + 1u, hires);
-    let sub_column = select(x, 2u * x, hires);
+    let half_dots = hires || (reg(SETINI) & 8u) != 0u;
 
-    var main = front(reg(MAIN_LAYERS), reg(MAIN_WINDOWS), line, main_column, x);
-    if main.layer == BACKDROP {
-        main.colour = cgram(0u);
-    }
+    let main = front(reg(MAIN_LAYERS), reg(MAIN_WINDOWS), line, select(x, 2u * x + 1u, hires), x);
+    // The half dot of the sub screen, to which the same applies.
+    let left = half_dots && (column & 1u) == 0u;
     let cgwsel = reg(CGWSEL);
     let cgadsub = reg(CGADSUB);
     let inside = window(COLOUR, x);
     let clipped = region(cgwsel >> 6u, inside);
-    if clipped {
-        main.colour = 0u;
-    }
-    var colour = main.colour;
     let applies = main.math && ((cgadsub >> main.layer) & 1u) != 0u && !region((cgwsel >> 4u) & 3u, inside);
-    var sub = Dot(0u, 0u, BACKDROP, true);
-    if shows_both || (applies && (cgwsel & 2u) != 0u) {
-        sub = front(reg(SUB_LAYERS), reg(SUB_WINDOWS), line, sub_column, x);
+    var sub = CLEAR;
+    if left || (applies && (cgwsel & 2u) != 0u) {
+        sub = front(reg(SUB_LAYERS), reg(SUB_WINDOWS), line, select(x, 2u * x, hires), x);
     }
-    let empty = sub.layer == BACKDROP;
-    if empty {
-        sub.colour = reg(FIXED);
+    var colour = select(main.colour, sub.colour, left);
+    if clipped {
+        colour = 0u;
     }
     if applies {
-        let from_sub = (cgwsel & 2u) != 0u;
-        let other = select(reg(FIXED), sub.colour, from_sub);
-        let half = (cgadsub & 0x40u) != 0u && !clipped && !(from_sub && empty);
+        let from_sub = (cgwsel & 2u) != 0u && sub.layer != BACKDROP;
+        let other = select(reg(FIXED), select(sub.colour, main.colour, left), from_sub);
+        let half = (cgadsub & 0x40u) != 0u && !clipped && (from_sub || (cgwsel & 2u) == 0u);
         colour = mix_colours(colour, other, (cgadsub & 0x80u) != 0u, half);
     }
-    let brightness = reg(INIDISP) & 15u;
-    var rgb = expand(colour, brightness);
-    if shows_both {
-        rgb = (rgb & 0xfefefeu) / 2u + (expand(sub.colour, brightness) & 0xfefefeu) / 2u;
-    }
-    return rgb;
+    return expand(colour, reg(INIDISP) & 15u);
 }

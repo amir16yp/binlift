@@ -6,6 +6,10 @@
 
 const RATE = 48000;
 const QUIT = 4, PAUSED = 5;
+// Where the mouse is in the picture, in 65536ths of its size; the buttons held
+// (1 left, 2 right, and 4 once it has been seen); and those pressed since the
+// program last looked, however briefly.
+const POINTER_X = 8, POINTER_Y = 9, POINTER_BUTTONS = 10, POINTER_CLICKED = 11;
 // The order of the buttons in the runtime, and of gamepad buttons in browsers.
 const PADS = ["South", "East", "West", "North", "LeftShoulder", "RightShoulder", "LeftTrigger",
   "RightTrigger", "Select", "Start", "LeftStick", "RightStick", "Up", "Down", "Left", "Right"];
@@ -68,7 +72,7 @@ async function start() {
     status.textContent = "This page needs to be served over https or from localhost.";
     return;
   }
-  const shared = new Int32Array(new SharedArrayBuffer(8 * 4));
+  const shared = new Int32Array(new SharedArrayBuffer(12 * 4));
   const keys = new Set();
   let bindings = [], sound = null, next = 0, running = true;
 
@@ -122,6 +126,38 @@ async function start() {
   })();
   set(PAUSED, document.hidden ? 1 : 0);
 
+  // The picture is scaled to fit the canvas and centred. Beside it, the pointer
+  // is at the nearest edge.
+  function point(e) {
+    const box = canvas.getBoundingClientRect();
+    const scale = Math.min(box.width / canvas.width, box.height / canvas.height);
+    const across = (at, start, size, picture) => {
+      const part = (at - start - (size - picture * scale) / 2) / (picture * scale);
+      return Math.round(Math.min(Math.max(part, 0), 1) * 65536);
+    };
+    Atomics.store(shared, POINTER_X, across(e.clientX, box.left, box.width, canvas.width));
+    Atomics.store(shared, POINTER_Y, across(e.clientY, box.top, box.height, canvas.height));
+    Atomics.store(shared, POINTER_BUTTONS, 4 | e.buttons & 3);
+  }
+
+  function usePointer() {
+    canvas.style.cursor = "none";
+    canvas.style.touchAction = "none";
+    canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+    canvas.addEventListener("pointerdown", (e) => {
+      // Follow a drag that leaves the window.
+      canvas.setPointerCapture(e.pointerId);
+      e.preventDefault();
+    });
+    for (const type of ["pointermove", "pointerdown", "pointerup", "pointercancel"]) addEventListener(type, point);
+    // A second button pressed with the first held is told as a movement.
+    for (const type of ["pointermove", "pointerdown"]) {
+      addEventListener(type, (e) => Atomics.or(shared, POINTER_CLICKED, e.buttons & 3));
+    }
+    document.documentElement.addEventListener("pointerleave", point);
+    addEventListener("blur", () => Atomics.and(shared, POINTER_BUTTONS, 4));
+  }
+
   const worker = new Worker("worker.js");
   worker.onmessage = ({ data: m }) => {
     if (m.type === "frame") {
@@ -154,6 +190,8 @@ async function start() {
           pad: pad.split(",").filter(Boolean) };
       });
       status.textContent = sound?.state === "running" ? "" : hint;
+    } else if (m.type === "pointer") {
+      usePointer();
     } else if (m.type === "file") {
       storeFile(m.name, m.data);
     } else if (m.type === "log") {

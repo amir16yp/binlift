@@ -36,6 +36,13 @@ pub struct State {
     pub pc: u32,
     pub budget: i32,
     pub depth: u32,
+    /// Clocks that it takes to fetch a byte of code from the lower half of the
+    /// banks, to fetch one from ROM in the upper half, and for a cycle without
+    /// an access. The runtime sets them, and changes them only while it has
+    /// control: see [`crate::W65816`].
+    pub slow: u32,
+    pub fast: u32,
+    pub idle: u32,
 }
 
 pub const A: RegId = RegId(0);
@@ -54,6 +61,9 @@ pub const D: RegId = RegId(11);
 /// reads it at times they do not know about.
 pub const I: RegId = RegId(12);
 pub const MODE: RegId = RegId(13);
+pub const SLOW: RegId = RegId(14);
+pub const FAST: RegId = RegId(15);
+pub const IDLE: RegId = RegId(16);
 
 impl State {
     pub fn reg(&self, r: RegId) -> u64 {
@@ -71,6 +81,9 @@ impl State {
             V => self.v as u64,
             D => self.d as u64,
             I => self.i as u64,
+            SLOW => self.slow as u64,
+            FAST => self.fast as u64,
+            IDLE => self.idle as u64,
             _ => self.mode as u64,
         }
     }
@@ -90,6 +103,9 @@ impl State {
             V => self.v = v as u8,
             D => self.d = v as u8,
             I => self.i = v as u8,
+            SLOW => self.slow = v as u32,
+            FAST => self.fast = v as u32,
+            IDLE => self.idle = v as u32,
             _ => self.mode = v as u8,
         }
     }
@@ -109,7 +125,7 @@ const fn reg(name: &'static str, ty: Ty, offset: usize) -> RegDesc {
     RegDesc { name, ty, offset: offset as u32 }
 }
 
-pub static REGISTERS: [RegDesc; 14] = [
+pub static REGISTERS: [RegDesc; 17] = [
     reg("a", Ty::I16, offset_of!(State, a)),
     reg("x", Ty::I16, offset_of!(State, x)),
     reg("y", Ty::I16, offset_of!(State, y)),
@@ -124,6 +140,9 @@ pub static REGISTERS: [RegDesc; 14] = [
     reg("df", Ty::I1, offset_of!(State, d)),
     reg("irqmask", Ty::I8, offset_of!(State, i)),
     reg("widths", Ty::I8, offset_of!(State, mode)),
+    reg("slow", Ty::I32, offset_of!(State, slow)),
+    reg("fast", Ty::I32, offset_of!(State, fast)),
+    reg("idle", Ty::I32, offset_of!(State, idle)),
 ];
 
 pub const LAYOUT: StateLayout = StateLayout {

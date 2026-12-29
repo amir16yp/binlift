@@ -32,10 +32,15 @@ impl Host for Machine {
     fn set_reg(&mut self, r: RegId, v: u64) {
         self.cpu.set_reg(r, v)
     }
+    fn spend(&mut self, clocks: u64) {
+        self.cpu.budget -= clocks as i32;
+    }
     fn load(&mut self, a: u64, _: Ty) -> u64 {
+        self.cpu.budget -= DATA;
         self.mem.0[a as usize] as u64
     }
     fn store(&mut self, a: u64, _: Ty, v: u64) {
+        self.cpu.budget -= DATA;
         self.mem.0[a as usize] = v as u8;
     }
     fn intrinsic(&mut self, _: &'static str, a: &[u64]) -> u64 {
@@ -43,12 +48,17 @@ impl Host for Machine {
     }
 }
 
+/// Clocks of an access to memory, of fetching a byte and of an idle cycle, as
+/// far apart as it takes to tell them apart.
+const DATA: i32 = 1_0000;
+const FETCH: u32 = 100;
+
 /// Run from `$8000` in native mode until `stp`.
 fn run(source: &str) -> Machine {
     let (origin, code) = assemble(&format!(".org $8000\n{source}\n stp\n")).unwrap();
     let mut mem = vec![0; 0x3_0000];
     mem[origin as usize..][..code.len()].copy_from_slice(&code);
-    let cpu = State { s: 0x1ff, mode: MODE_M | MODE_X, pc: origin, ..State::default() };
+    let cpu = State { s: 0x1ff, mode: MODE_M | MODE_X, pc: origin, slow: FETCH, idle: 1, ..State::default() };
     let mut m = Machine { cpu, mem: Memory(mem) };
     let mut eval = Evaluator::default();
     for _ in 0..10_000 {
@@ -150,4 +160,27 @@ fn calls_and_block_moves() {
 fn assembler_sizes() {
     let (_, b) = assemble(".org $8000\n lda $12\n lda $1234\n lda $123456\n lda <$1234,x\n jmp ($1234,x)\n").unwrap();
     assert_eq!(b, [0xa5, 0x12, 0xad, 0x34, 0x12, 0xaf, 0x56, 0x34, 0x12, 0xb5, 0x34, 0x7c, 0x34, 0x12]);
+}
+
+#[test]
+fn time() {
+    // Accesses, bytes and idle cycles, without the `stp` that ends each.
+    let time = |source: &str| {
+        let t = -run(source).cpu.budget - 102;
+        (t / DATA, t % DATA / 100, t % 100)
+    };
+    assert_eq!(time("nop"), (0, 1, 1));
+    assert_eq!(time("lda $12"), (1, 2, 0));
+    assert_eq!(time("lda $1234"), (1, 3, 0));
+    assert_eq!(time("lda $12,x"), (1, 2, 1));
+    assert_eq!(time("inc $1234,x"), (2, 3, 2));
+    assert_eq!(time("pha\n pla"), (2, 2, 3));
+    // Crossing a page, storing, and a long index take a cycle more.
+    assert_eq!(time("ldx #$10\n lda $12ef,x"), (1, 5, 0));
+    assert_eq!(time("ldx #$11\n lda $12ef,x"), (1, 5, 1));
+    assert_eq!(time("ldx #$10\n sta $12ef,x"), (1, 5, 1));
+    assert_eq!(time("rep #$10\n lda $1200,x"), (1, 5, 2));
+    // Wide accesses reach memory twice.
+    assert_eq!(time("rep #$20\n lda ($12)"), (4, 4, 1));
+    assert_eq!(time("bra next\nnext:"), (0, 2, 1));
 }

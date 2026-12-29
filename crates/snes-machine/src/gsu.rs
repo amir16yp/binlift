@@ -1,8 +1,11 @@
 //! The Super FX (GSU): a 16-bit processor on the cartridge that runs its own
 //! code from the ROM and draws into the cartridge's RAM.
 //!
-//! An instruction takes one unit of its time; the wait for ROM and RAM is not
-//! modelled. Its instruction cache only holds what the console puts there.
+//! Time is counted in master clocks. An instruction takes one cycle from the
+//! cache, and longer from ROM or RAM, which its own reads and writes wait for
+//! too. A byte of ROM is fetched ahead when `r14` changes, and a write to RAM
+//! goes on while the next instructions run. The pixels that wait to be written
+//! together only show in the time that takes.
 
 pub mod native;
 pub mod recompile;
@@ -56,8 +59,19 @@ pub struct Gsu {
     /// The low byte of a register the console has half written.
     latch: u8,
     cache: [u8; 512],
+    /// The lines of 16 bytes that hold something, and those of them that the
+    /// console wrote, which need not be what the ROM has.
     cached: u32,
-    pub instructions: u64,
+    foreign: u32,
+    /// Master clocks it may still run for. Less than none once an instruction
+    /// took longer.
+    left: i64,
+    /// Until the byte `r14` points at is there, and the last write is done.
+    rom_wait: u32,
+    ram_wait: u32,
+    /// The eight pixels being collected, by column and row, and which are set.
+    pixels: (u8, u8),
+    plotted: u8,
 }
 
 impl Default for Gsu {
@@ -89,7 +103,12 @@ impl Default for Gsu {
             latch: 0,
             cache: [0; 512],
             cached: 0,
-            instructions: 0,
+            foreign: 0,
+            left: 0,
+            rom_wait: 0,
+            ram_wait: 0,
+            pixels: (0, 0),
+            plotted: 0,
         }
     }
 }
@@ -127,13 +146,54 @@ impl Gsu {
         self.running() && self.scmr & 0x10 != 0
     }
 
-    /// Master clocks an instruction takes.
-    pub fn clocks(&self) -> u64 {
+    /// Whether the console must keep off the RAM.
+    pub fn owns_ram(&self) -> bool {
+        self.running() && self.scmr & 8 != 0
+    }
+
+    /// Master clocks of a cycle.
+    fn cycle(&self) -> u32 {
         if self.fast {
             1
         } else {
             2
         }
+    }
+
+    /// Master clocks to reach a byte of ROM or RAM.
+    fn access(&self) -> u32 {
+        if self.fast {
+            5
+        } else {
+            6
+        }
+    }
+
+    fn spend(&mut self, clocks: u32) {
+        self.left -= clocks as i64;
+        self.rom_wait = self.rom_wait.saturating_sub(clocks);
+        self.ram_wait = self.ram_wait.saturating_sub(clocks);
+    }
+
+    /// Whether the instruction that is next must wait until the console lets
+    /// go of the ROM or RAM.
+    fn held_up(&self) -> bool {
+        let (rom, ram) = (self.scmr & 0x10 == 0, self.scmr & 8 == 0);
+        if !(rom || ram) {
+            return false;
+        }
+        let into = self.r[15].wrapping_sub(self.cbr);
+        let cached = into < 512 && self.cached >> (into / 16) & 1 != 0;
+        let code = !cached && if self.pbr < 0x60 { rom } else { ram };
+        let prefixed = self.alt1 || self.alt2;
+        let data = match self.pipe {
+            0x30..=0x3b | 0x40..=0x4c | 0x90 => ram,
+            0xa0..=0xaf | 0xf0..=0xff => ram && prefixed,
+            0xdf => rom && !self.alt2,
+            0xef => rom,
+            _ => false,
+        };
+        code || data
     }
 
     /// The console reads `$3000` to `$32FF`.
@@ -165,6 +225,9 @@ impl Gsu {
                     self.latch = v;
                 } else {
                     self.r[(a as usize & 31) / 2] = (v as u16) << 8 | self.latch as u16;
+                    if a == 0x301d {
+                        self.rom_wait = self.access();
+                    }
                     // The high byte of the program counter starts it.
                     if a == 0x301f {
                         self.sfr |= GO;
@@ -178,12 +241,13 @@ impl Gsu {
                 self.sfr = self.sfr & !0x7e | v as u16 & 0x7e;
                 if was && !self.running() {
                     self.cbr = 0;
-                    self.cached = 0;
+                    self.empty_cache();
                 }
             }
+            // `$3033` guards a second memory that no cartridge has.
             0x3034 => {
                 self.pbr = v & 0x7f;
-                self.cached = 0;
+                self.empty_cache();
             }
             0x3037 => self.cfgr = v,
             0x3038 => self.scbr = v,
@@ -192,6 +256,7 @@ impl Gsu {
             0x3100..=0x32ff => {
                 let at = (self.cbr as usize + a as usize - 0x3100) & 511;
                 self.cache[at] = v;
+                self.foreign |= 1 << (at / 16);
                 if at & 15 == 15 {
                     self.cached |= 1 << (at / 16);
                 }
@@ -201,18 +266,43 @@ impl Gsu {
     }
 
     fn status(&self) -> u16 {
-        self.sfr | (self.alt1 as u16) << 8 | (self.alt2 as u16) << 9 | (self.b as u16) << 12
+        self.sfr | ((self.rom_wait != 0) as u16) << 6 | (self.alt1 as u16) << 8 | (self.alt2 as u16) << 9 | (self.b as u16) << 12
     }
 
-    fn fetch(&self, cart: &Cart, address: u16) -> u8 {
+    fn empty_cache(&mut self) {
+        (self.cached, self.foreign) = (0, 0);
+    }
+
+    /// A byte of the program where it is stored, once that can be reached.
+    fn code(&mut self, cart: &Cart, address: u16) -> u8 {
+        if self.pbr >= 0x60 {
+            self.spend(self.ram_wait + self.access());
+            self.ram_read(cart, self.pbr, address)
+        } else {
+            self.spend(self.rom_wait + self.access());
+            cart.rom.get(rom_at(self.pbr, address, cart.rom.len())).copied().unwrap_or(0)
+        }
+    }
+
+    /// The program near the cache's base is run from the cache, which fills a
+    /// line at a time.
+    fn fetch(&mut self, cart: &Cart, address: u16) -> u8 {
         let into = address.wrapping_sub(self.cbr);
-        if into < 512 && self.cached >> (into / 16) & 1 != 0 {
-            return self.cache[into as usize];
+        if into >= 512 {
+            return self.code(cart, address);
         }
-        match self.pbr {
-            0x70..=0x71 => self.ram_read(cart, self.pbr - 0x70, address),
-            bank => cart.rom.get(rom_at(bank, address, cart.rom.len())).copied().unwrap_or(0),
+        let line = 1 << (into / 16);
+        if self.cached & line != 0 {
+            self.spend(self.cycle());
+        } else {
+            for n in 0..16 {
+                let at = into & !15 | n;
+                self.cache[at as usize] = self.code(cart, self.cbr.wrapping_add(at));
+            }
+            self.cached |= line;
+            self.foreign &= !line;
         }
+        self.cache[into as usize]
     }
 
     fn ram_index(cart: &Cart, bank: u8, address: u16) -> usize {
@@ -225,16 +315,20 @@ impl Gsu {
 
     fn load8(&mut self, cart: &Cart, address: u16) -> u8 {
         self.last = address;
+        self.spend(self.ram_wait + self.access());
         self.ram_read(cart, self.rambr, address)
     }
 
     fn load16(&mut self, cart: &Cart, address: u16) -> u16 {
         self.last = address;
+        self.spend(self.ram_wait + self.access() + self.cycle());
         u16::from_le_bytes([self.ram_read(cart, self.rambr, address), self.ram_read(cart, self.rambr, address ^ 1)])
     }
 
     fn store8(&mut self, cart: &mut Cart, address: u16, v: u8) {
         self.last = address;
+        self.spend(self.ram_wait);
+        self.ram_wait = self.access();
         let at = Self::ram_index(cart, self.rambr, address);
         if let Some(b) = cart.ram.get_mut(at) {
             *b = v;
@@ -248,13 +342,17 @@ impl Gsu {
     }
 
     /// The byte `r14` points at.
-    fn rom_byte(&self, cart: &Cart) -> u8 {
+    fn rom_byte(&mut self, cart: &Cart) -> u8 {
+        self.spend(self.rom_wait);
         cart.rom.get(rom_at(self.rombr, self.r[14], cart.rom.len())).copied().unwrap_or(0)
     }
 
     fn set(&mut self, n: usize, v: u16) {
         self.r[n] = v;
         self.jumped |= n == 15;
+        if n == 14 {
+            self.rom_wait = self.access();
+        }
     }
 
     /// Write the destination register.
@@ -296,7 +394,7 @@ impl Gsu {
     /// Where in the ROM the byte in the pipe is from, if that is where the
     /// program counter says and the console has not put code in the cache.
     fn position(&self, size: usize) -> Option<usize> {
-        let known = !self.branched && self.pbr < 0x60 && self.cached == 0;
+        let known = !self.branched && self.pbr < 0x60 && self.foreign == 0;
         known.then(|| rom_at(self.pbr, self.r[15].wrapping_sub(1), size))
     }
 
@@ -304,7 +402,6 @@ impl Gsu {
         let opcode = self.pipe;
         self.pipe = self.fetch(cart, self.r[15]);
         self.jumped = false;
-        self.instructions += 1;
         self.execute(opcode, cart);
         self.advance();
     }
@@ -317,15 +414,16 @@ impl Gsu {
     }
 
     /// [`Gsu::step`] for an instruction that is known to be `OPCODE`. Whether
-    /// the code that follows it must not simply go on.
+    /// the code that follows it must not simply go on: the time is up, or
+    /// something else is next. The byte after a jump always is next.
     #[inline(always)]
     fn step_known<const OPCODE: u8>(&mut self, cart: &mut Cart) -> bool {
         self.pipe = self.fetch(cart, self.r[15]);
         self.jumped = false;
-        self.instructions += 1;
+        let jump = matches!(OPCODE, 0x05..=0x0f | 0x3c | 0x98..=0x9d) || OPCODE == 0xff && !(self.alt1 || self.alt2);
         self.execute(OPCODE, cart);
         self.advance();
-        self.jumped || !self.running()
+        self.left <= 0 || self.jumped && !jump || !self.running()
     }
 
     /// Where the screen keeps the pixel at (`x`, `y`): its offset in RAM and
@@ -366,6 +464,11 @@ impl Gsu {
         }
         let (at, planes) = self.pixel(x, y);
         let bit = 0x80 >> (x & 7);
+        if self.pixels != (x >> 3, y) {
+            self.write_pixels(planes as u32);
+            self.pixels = (x >> 3, y);
+        }
+        self.plotted |= bit;
         for plane in 0..planes {
             let i = (at + (plane / 2) * 16 + plane % 2) % cart.ram.len().max(1);
             if let Some(b) = cart.ram.get_mut(i) {
@@ -374,9 +477,23 @@ impl Gsu {
         }
     }
 
-    fn read_pixel(&self, cart: &Cart) -> u16 {
+    /// The time to write the pixels that were collected. Unless there are
+    /// eight, the others have to be read first.
+    fn write_pixels(&mut self, planes: u32) {
+        let accesses = match self.plotted {
+            0 => return,
+            0xff => planes,
+            _ => 2 * planes,
+        };
+        self.plotted = 0;
+        self.spend(self.ram_wait + accesses * self.access());
+    }
+
+    fn read_pixel(&mut self, cart: &Cart) -> u16 {
         let (x, y) = (self.r[1] as u8, self.r[2] as u8);
         let (at, planes) = self.pixel(x, y);
+        self.write_pixels(planes as u32);
+        self.spend(planes as u32 * self.access());
         (0..planes).fold(0, |v, plane| {
             let i = (at + (plane / 2) * 16 + plane % 2) % cart.ram.len().max(1);
             let b = cart.ram.get(i).copied().unwrap_or(0);
@@ -432,7 +549,7 @@ impl Gsu {
             0x02 => {
                 if self.cbr != self.r[15] & 0xfff0 {
                     self.cbr = self.r[15] & 0xfff0;
-                    self.cached = 0;
+                    self.empty_cache();
                 }
             }
             0x03 => {
@@ -580,6 +697,9 @@ impl Gsu {
                 } else {
                     (sr as i8 as i16 * b as i8 as i16) as u16
                 };
+                if self.cfgr & 0x20 == 0 {
+                    self.spend(self.cycle());
+                }
                 self.result(v);
                 self.sign_zero(v);
             }
@@ -614,7 +734,7 @@ impl Gsu {
                     self.pbr = self.r[n] as u8 & 0x7f;
                     self.set(15, sr);
                     self.cbr = sr & 0xfff0;
-                    self.cached = 0;
+                    self.empty_cache();
                 } else {
                     let to = self.r[n];
                     self.set(15, to);
@@ -632,6 +752,7 @@ impl Gsu {
                 if alt1 {
                     self.set(4, wide as u16);
                 }
+                self.spend(if self.cfgr & 0x20 == 0 { 7 } else { 3 } * self.cycle());
                 let v = (wide >> 16) as u16;
                 self.result(v);
                 self.sign_zero(v);
@@ -768,6 +889,27 @@ mod tests {
         let (g, ram) = run(&code, |_| {});
         assert_eq!(&ram[0x100..0x102], [0x34, 0x12]);
         assert_eq!((g.r[3], g.r[4]), (0x2468, 0x2468));
+    }
+
+    #[test]
+    fn runs_from_the_cache_and_keeps_time() {
+        // iwt r13,#loop; iwt r12,#100; cache; loop: loop; nop; stop; nop
+        let code = [0xfd, 0x07, 0x80, 0xfc, 100, 0, 0x02, 0x3c, 0x01, 0x00, 0x01];
+        let (g, _) = run(&code, |_| {});
+        assert_eq!((g.cbr, g.cached, g.cache[7]), (0x8000, 1, 0x3c));
+        // Seven fetches from ROM, a line of the cache, then two cycles a turn.
+        let clocks = -g.left;
+        assert!((7 * 6 + 16 * 6 + 200 * 2..7 * 6 + 16 * 6 + 200 * 2 + 20).contains(&clocks), "{clocks}");
+    }
+
+    #[test]
+    fn waits_for_the_console_to_let_go() {
+        let mut g = Gsu::default();
+        g.write(0x301e, 0);
+        g.write(0x301f, 0x80);
+        assert!(g.held_up());
+        g.write(0x303a, 0x18);
+        assert!(!g.held_up() && g.owns_ram() && g.owns_rom());
     }
 
     #[test]

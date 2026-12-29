@@ -5,6 +5,8 @@
 
 // The words of the shared memory, after the buttons of the four players.
 const QUIT = 4, PAUSED = 5, SLEEP = 6;
+// The mouse, for programs that have one. page.js says what is in them.
+const POINTER_X = 8, POINTER_Y = 9, POINTER_BUTTONS = 10, POINTER_CLICKED = 11;
 
 onmessage = async ({ data: { control, args, files } }) => {
   const shared = new Int32Array(control);
@@ -52,6 +54,13 @@ onmessage = async ({ data: { control, args, files } }) => {
       const players = new Uint32Array(memory.buffer, held >>> 0, 4);
       for (let n = 0; n < 4; n++) players[n] = Atomics.load(shared, n);
       return Atomics.load(shared, QUIT) ? 0 : 1;
+    },
+    blweb_use_pointer: () => postMessage({ type: "pointer" }),
+    blweb_pointer: (to) => {
+      const at = new Float32Array(memory.buffer, to >>> 0, 2);
+      at[0] = Atomics.load(shared, POINTER_X) / 65536;
+      at[1] = Atomics.load(shared, POINTER_Y) / 65536;
+      return Atomics.load(shared, POINTER_BUTTONS) | Atomics.exchange(shared, POINTER_CLICKED, 0);
     },
     blweb_audio: (at, count) => {
       const samples = new Int16Array(memory.buffer, at >>> 0, count * 2).slice();

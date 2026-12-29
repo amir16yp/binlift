@@ -5,9 +5,10 @@
 //! [`state::MODE_M`] and its neighbours.
 //!
 //! Addresses are the 24 bits that the CPU puts on its bus. Time is counted in
-//! master clocks, of which a CPU cycle takes 6 or 8. Approximations: every cycle
-//! of an instruction takes as long as fetching it does, and crossing a page
-//! costs nothing extra.
+//! master clocks, of which a CPU cycle takes 6, 8 or 12. An instruction spends
+//! what its own bytes and the cycles without an access take, as the state says
+//! they do. The runtime adds the time of each access to memory, as only it knows
+//! where that goes.
 
 pub mod asm;
 mod lift;
@@ -91,6 +92,10 @@ impl Architecture for W65816 {
     }
     fn bus_address(&self, addr: u64, _: Ty) -> u64 {
         addr
+    }
+    /// The runtime counts it.
+    fn loads_take_time(&self) -> bool {
+        true
     }
     fn code_pointer(&self, value: u64) -> CodeAddr {
         CodeAddr::new(value, 0)

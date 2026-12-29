@@ -1,14 +1,19 @@
-//! The two picture chips, drawn a line at a time.
+//! The two picture chips, drawn a line at a time, or in parts where a program
+//! changes something within a line.
 //!
-//! Hires pictures (modes 5 and 6, and pseudo-hires) come out at the usual width
-//! with each pair of dots mixed. Interlace shows one field. Sprites have the
-//! limit of 32 on a line, but not that of 34 tiles.
+//! Rows are 512 dots wide: the half dots of modes 5 and 6 and of pseudo-hires,
+//! or every dot twice. The sprites of a line are looked up when it begins. What
+//! is written to video or sprite memory while the picture is drawn is lost; a
+//! colour goes where the picture chip is reading, as on the hardware.
 
 mod hardware;
 
 use hardware::Hardware;
+use std::ops::Range;
 
 pub const WIDTH: usize = 256;
+/// Dots of a row as it is drawn.
+pub const ROW: usize = 2 * WIDTH;
 /// Lines of a picture, and of one with overscan.
 pub const HEIGHT: usize = 224;
 pub const OVERSCAN: usize = 239;
@@ -17,12 +22,16 @@ const OBJ: usize = 4;
 /// The colour window, among the layers that windows can hide.
 const COLOUR: usize = 5;
 const BACKDROP: u8 = 5;
+/// The most sprites, and tiles of them, on a line.
+const SPRITES: usize = 32;
+const TILES: usize = 34;
 
 /// What a layer shows in a dot.
 #[derive(Clone, Copy, Default)]
 struct Dot {
-    /// The 15-bit colour.
+    /// The 15-bit colour, and where it is from.
     colour: u16,
+    index: u8,
     /// Higher is in front; 0 is transparent.
     z: u8,
     layer: u8,
@@ -82,6 +91,24 @@ pub struct Ppu {
     changed: bool,
     /// The graphics card, if it draws.
     hardware: Option<Box<Hardware>>,
+    /// Sprites begin with the one that the address names.
+    rotate: bool,
+    /// Which half of an interlaced picture this one is.
+    pub field: bool,
+    /// Too many sprites, and tiles of them, were on a line.
+    over: [bool; 2],
+    /// What each of the two chips last put on the bus.
+    last: [u8; 2],
+    /// The sprite tiles of the line that is drawn, the front last. See
+    /// [`Ppu::evaluate`].
+    tiles: [u32; TILES],
+    tile_count: usize,
+    /// Whether video memory is in use for the picture, and the dot for which a
+    /// colour is being read.
+    pub busy: bool,
+    pub at: Option<(usize, usize)>,
+    /// This picture has half dots somewhere.
+    pub wide: bool,
 }
 
 impl Ppu {
@@ -132,6 +159,15 @@ impl Ppu {
             pal,
             changed: true,
             hardware: None,
+            rotate: false,
+            field: false,
+            over: [false; 2],
+            last: [0; 2],
+            tiles: [0; TILES],
+            tile_count: 0,
+            busy: false,
+            at: None,
+            wide: false,
         }
     }
 
@@ -141,16 +177,24 @@ impl Ppu {
         Ok(lift_gpu::Rasterizer::adapter().unwrap_or("the graphics card"))
     }
 
-    /// Draw scanline `line`, counted from 1, into its row of `picture`. With the
-    /// graphics card the row is only there after [`Ppu::finish`].
-    pub fn scanline(&mut self, line: usize, picture: &mut [u32]) {
+    /// Draw some columns of scanline `line`, counted from 1, into its row of
+    /// `picture`. With the graphics card they are only there after
+    /// [`Ppu::finish`].
+    pub fn scanline(&mut self, line: usize, columns: Range<usize>, picture: &mut [u32]) {
+        if columns.is_empty() {
+            return;
+        }
+        if columns.start == 0 {
+            self.evaluate(line);
+        }
+        self.wide |= !self.blank() && self.half_dots();
         match self.hardware.take() {
             Some(mut h) => {
-                h.line(self, line);
+                h.line(self, line, columns);
                 self.changed = false;
                 self.hardware = Some(h);
             }
-            None => self.render(line, &mut picture[(line - 1) * WIDTH..][..WIDTH]),
+            None => self.render(line, columns, &mut picture[(line - 1) * ROW..][..ROW]),
         }
     }
 
@@ -166,6 +210,44 @@ impl Ppu {
             OVERSCAN
         } else {
             HEIGHT
+        }
+    }
+
+    pub fn blank(&self) -> bool {
+        self.inidisp & 0x80 != 0
+    }
+
+    pub fn interlaced(&self) -> bool {
+        self.setini & 1 != 0
+    }
+
+    fn hires(&self) -> bool {
+        matches!(self.bgmode & 7, 5 | 6)
+    }
+
+    fn half_dots(&self) -> bool {
+        self.hires() || self.setini & 8 != 0
+    }
+
+    /// A new picture begins.
+    pub fn start(&mut self) {
+        self.field = !self.field;
+        self.wide = false;
+        if !self.blank() {
+            self.over = [false; 2];
+        }
+    }
+
+    /// Whether writing a register changes how the picture goes on.
+    pub fn shows(&self, r: u8) -> bool {
+        r == 0 || !self.blank() && matches!(r, 0x05..=0x14 | 0x1a..=0x20 | 0x22..=0x33)
+    }
+
+    /// The colour in memory that a program reaches now.
+    fn colour_place(&self) -> usize {
+        match self.at {
+            Some((line, x)) if !self.blank() => self.colour_shown(line, x) as usize,
+            _ => self.cgadd as usize,
         }
     }
 
@@ -195,6 +277,13 @@ impl Ppu {
         }) as usize
             & 0x7fff
     }
+    fn vram_read(&self) -> u16 {
+        if self.busy {
+            0
+        } else {
+            self.vram[self.vram_address()]
+        }
+    }
     fn vram_step(&mut self, high: bool) {
         if high == (self.vmain & 0x80 != 0) {
             let by = match self.vmain & 3 {
@@ -212,26 +301,43 @@ impl Ppu {
 
     /// Registers `$2100` to `$213F`.
     pub fn read(&mut self, r: u8, open: u8) -> u8 {
+        let chip = match r {
+            0x34..=0x36 | 0x38..=0x3a | 0x3e => 0,
+            0x3b..=0x3d | 0x3f => 1,
+            // Some that can only be written show what the first chip read last.
+            0x04..=0x06 | 0x08..=0x0a | 0x14..=0x16 | 0x18..=0x1a | 0x24..=0x26 | 0x28..=0x2a => return self.last[0],
+            _ => return open,
+        };
+        self.last[chip] = self.read_chip(r, self.last[chip]);
+        self.last[chip]
+    }
+
+    /// `open` is what the chip that answers read last.
+    fn read_chip(&mut self, r: u8, open: u8) -> u8 {
         match r {
             0x34..=0x36 => (self.mode7_product() >> (8 * (r - 0x34))) as u8,
             0x38 => {
                 let a = self.oam_cursor as usize;
                 self.oam_cursor = self.oam_cursor.wrapping_add(1) & 0x3ff;
+                if self.busy {
+                    return open;
+                }
                 self.oam[if a < 0x200 { a } else { 0x200 + (a & 31) }]
             }
             0x39 | 0x3a => {
                 let high = r == 0x3a;
                 let v = (self.vram_latch >> (8 * high as u16)) as u8;
                 if high == (self.vmain & 0x80 != 0) {
-                    self.vram_latch = self.vram[self.vram_address()];
+                    self.vram_latch = self.vram_read();
                 }
                 self.vram_step(high);
                 v
             }
             0x3b => {
-                let v = (self.cgram[self.cgadd as usize] >> (8 * self.cg_high as u16)) as u8;
+                let mut v = (self.cgram[self.colour_place()] >> (8 * self.cg_high as u16)) as u8;
                 if self.cg_high {
                     self.cgadd = self.cgadd.wrapping_add(1);
+                    v = v & 0x7f | open & 0x80;
                 }
                 self.cg_high = !self.cg_high;
                 v
@@ -240,11 +346,16 @@ impl Ppu {
                 let n = (r - 0x3c) as usize;
                 let high = self.latch_high[n];
                 self.latch_high[n] = !high;
-                (self.latched[n] >> (8 * high as u16)) as u8
+                let v = (self.latched[n] >> (8 * high as u16)) as u8;
+                if high {
+                    v & 1 | open & 0xfe
+                } else {
+                    v
+                }
             }
-            0x3e => 1,
+            0x3e => (self.over[1] as u8) << 7 | (self.over[0] as u8) << 6 | open & 0x10 | 1,
             0x3f => {
-                let v = (self.latch_flag as u8) << 6 | (self.pal as u8) << 4 | 3;
+                let v = (self.field as u8) << 7 | (self.latch_flag as u8) << 6 | open & 0x20 | (self.pal as u8) << 4 | 3;
                 self.latch_flag = false;
                 self.latch_high = [false; 2];
                 v
@@ -264,11 +375,14 @@ impl Ppu {
             }
             0x03 => {
                 self.oam_address = self.oam_address & 0xff | (v as u16 & 1) << 8;
+                self.rotate = v & 0x80 != 0;
                 self.oam_cursor = self.oam_address << 1;
             }
             0x04 => {
                 let a = self.oam_cursor as usize;
-                if a >= 0x200 {
+                if self.busy {
+                    // Lost.
+                } else if a >= 0x200 {
                     self.oam[0x200 + (a & 31)] = v;
                 } else if a & 1 == 0 {
                     self.oam_latch = v;
@@ -305,13 +419,15 @@ impl Ppu {
             0x16 | 0x17 => {
                 self.vmadd =
                     if r == 0x16 { self.vmadd & 0xff00 | v as u16 } else { self.vmadd & 0xff | (v as u16) << 8 };
-                self.vram_latch = self.vram[self.vram_address()];
+                self.vram_latch = self.vram_read();
             }
             0x18 | 0x19 => {
                 let high = r == 0x19;
                 let a = self.vram_address();
-                let w = &mut self.vram[a];
-                *w = if high { *w & 0xff | (v as u16) << 8 } else { *w & 0xff00 | v as u16 };
+                if !self.busy {
+                    let w = &mut self.vram[a];
+                    *w = if high { *w & 0xff | (v as u16) << 8 } else { *w & 0xff00 | v as u16 };
+                }
                 self.vram_step(high);
             }
             0x1a => self.m7sel = v,
@@ -330,7 +446,8 @@ impl Ppu {
             }
             0x22 => {
                 if self.cg_high {
-                    self.cgram[self.cgadd as usize] = ((v as u16) << 8 | self.cg_latch as u16) & 0x7fff;
+                    let at = self.colour_place();
+                    self.cgram[at] = ((v as u16) << 8 | self.cg_latch as u16) & 0x7fff;
                     self.cgadd = self.cgadd.wrapping_add(1);
                 } else {
                     self.cg_latch = v;
@@ -418,17 +535,20 @@ impl Ppu {
     }
 
     /// One line of a tiled background. `z` holds the depth of each priority.
-    fn background(&self, bg: usize, line: usize, bpp: usize, z: [u8; 2], out: &mut [Dot]) {
+    fn background(&self, bg: usize, line: usize, bpp: usize, z: [u8; 2], columns: Range<usize>, out: &mut [Dot]) {
         let mode = self.bgmode & 7;
-        let hires = mode == 5 || mode == 6;
+        let hires = self.hires();
         let big = self.bgmode >> (4 + bg) & 1 != 0;
-        let (wide, tall) = (big || hires, big);
         let tiles = (self.bg_tiles[bg / 2] >> (4 * (bg & 1)) & 15) as usize * 0x1000;
-        let size = if self.mosaic >> bg & 1 != 0 { (self.mosaic >> 4) as usize + 1 } else { 1 };
-        let y = line - (line - 1) % size;
+        let mosaic = self.mosaic >> bg & 1 != 0;
+        let size = if mosaic { (self.mosaic >> 4) as usize + 1 } else { 1 };
+        let mut y = line - (line - 1) % size;
+        if hires && self.interlaced() {
+            y = 2 * y + (self.field && !mosaic) as usize;
+        }
         let offsets = matches!(mode, 2 | 4 | 6) && bg < 2;
-        for n in 0..out.len() {
-            let n_used = n - n % (size << hires as usize);
+        for n in columns {
+            let n_used = n - n % if mosaic { size << hires as usize } else { 1 };
             let screen = n_used >> hires as usize;
             let mut hofs = (self.hofs[bg] as usize) & 0x3ff;
             let mut vofs = (self.vofs[bg] as usize) & 0x3ff;
@@ -456,9 +576,8 @@ impl Ppu {
             }
             let x = n_used + (hofs << hires as usize);
             let y = y + vofs;
-            let entry = self.map_entry(bg, x >> hires as usize, y, big && !hires || big, tall);
-            let _ = wide;
-            let (width, height) = (if big || hires { 16 } else { 8 }, if tall { 16 } else { 8 });
+            let entry = self.map_entry(bg, x >> hires as usize, y, big, big);
+            let (width, height) = (if big || hires { 16 } else { 8 }, if big { 16 } else { 8 });
             let (mut tx, mut ty) = (x % width, y % height);
             if entry & 0x4000 != 0 {
                 tx = width - 1 - tx;
@@ -472,20 +591,16 @@ impl Ppu {
                 continue;
             }
             let palette = entry >> 10 & 7;
-            let colour = match bpp {
-                8 if self.cgwsel & 1 != 0 => Self::direct_colour(c, palette),
-                8 => self.cgram[c as usize],
-                _ => {
-                    let base = if mode == 0 { bg * 32 } else { 0 };
-                    self.cgram[(base + (palette as usize) * (1 << bpp) + c as usize) & 255]
-                }
-            };
-            out[n] = Dot { colour, z: z[(entry >> 13 & 1) as usize], layer: bg as u8, math: true };
+            let base = if mode == 0 { bg * 32 } else { 0 };
+            let index = if bpp == 8 { c } else { (base + (palette as usize) * (1 << bpp) + c as usize) as u8 };
+            let direct = bpp == 8 && self.cgwsel & 1 != 0;
+            let colour = if direct { Self::direct_colour(c, palette) } else { self.cgram[index as usize] };
+            out[n] = Dot { colour, index, z: z[(entry >> 13 & 1) as usize], layer: bg as u8, math: true };
         }
     }
 
     /// One line of the rotated background of mode 7.
-    fn mode7(&self, bg: usize, line: usize, z: [u8; 2], out: &mut [Dot]) {
+    fn mode7(&self, bg: usize, line: usize, z: [u8; 2], columns: Range<usize>, out: &mut [Dot]) {
         let extended = bg == 1;
         let signed13 = |v: u16| ((v << 3) as i16 >> 3) as i32;
         let [a, b, c, d] = self.m7.map(|v| v as i16 as i32);
@@ -498,7 +613,7 @@ impl Ppu {
         let y = if self.m7sel & 2 != 0 { 255 - y as i32 } else { y as i32 };
         let x0 = ((a * h) & !63) + ((b * v) & !63) + ((b * y) & !63) + (cx << 8);
         let y0 = ((c * h) & !63) + ((d * v) & !63) + ((d * y) & !63) + (cy << 8);
-        for (n, dot) in out.iter_mut().enumerate() {
+        for n in columns {
             let x = n - n % size;
             let x = if self.m7sel & 1 != 0 { 255 - x as i32 } else { x as i32 };
             let (mut px, mut py) = ((x0 + a * x) >> 8, (y0 + c * x) >> 8);
@@ -523,12 +638,18 @@ impl Ppu {
             } else {
                 self.cgram[colour as usize]
             };
-            *dot = Dot { colour: value, z: z[high as usize], layer: bg as u8, math: true };
+            out[n] = Dot { colour: value, index: colour, z: z[high as usize], layer: bg as u8, math: true };
         }
     }
 
-    /// The sprites on a line. `z` holds the depth of each priority.
-    fn sprites(&self, row: usize, z: [u8; 4], out: &mut [Dot; WIDTH]) {
+    /// Find the sprite tiles of a line, for as many as the hardware has time
+    /// for. Each is a word: the column plus 8, then from bit 9 on whether it is
+    /// mirrored, the palette, the priority and the place of its row.
+    fn evaluate(&mut self, line: usize) {
+        self.tile_count = 0;
+        if self.blank() {
+            return;
+        }
         const SIZES: [[(usize, usize); 2]; 8] = [
             [(8, 8), (16, 16)],
             [(8, 8), (32, 32)],
@@ -539,69 +660,111 @@ impl Ppu {
             [(16, 32), (32, 64)],
             [(16, 32), (32, 32)],
         ];
+        let row = line - 1;
+        // Interlaced sprites have half the height.
+        let halved = self.setini & 2 != 0;
         let base = (self.obsel as usize & 7) << 13;
         let second = base + (((self.obsel as usize >> 3 & 3) + 1) << 12);
-        let mut found = Vec::with_capacity(32);
-        for n in 0..128 {
+        let first = if self.rotate { self.oam_address as usize >> 1 & 127 } else { 0 };
+        let mut found = [(0, 0, 0, 0, 0); SPRITES];
+        let mut count = 0;
+        for n in (0..128).map(|n| (first + n) & 127) {
             let high = self.oam[0x200 + n / 4] >> (2 * (n % 4));
-            let (width, height) = SIZES[self.obsel as usize >> 5][(high >> 1 & 1) as usize];
+            let large = high >> 1 & 1;
+            let (width, height) = match SIZES[self.obsel as usize >> 5][large as usize] {
+                (16, 32) if halved && large == 0 => (16, 16),
+                size => size,
+            };
             let x = self.oam[4 * n] as i32 - ((high as i32 & 1) << 8);
             let y = (row.wrapping_sub(self.oam[4 * n + 1] as usize)) & 255;
-            if y < height && (x + width as i32 > 0 || x == -256) && x < 256 {
-                found.push((n, x, y, width, height));
-                if found.len() == 32 {
+            if y < height >> halved as usize && (x + width as i32 > 0 || x == -256) {
+                if count == SPRITES {
+                    self.over[0] = true;
                     break;
                 }
+                found[count] = (n, x, y, width, height);
+                count += 1;
             }
         }
-        // The first in the list is in front.
-        for &(n, x, mut y, width, height) in found.iter().rev() {
-            let (tile, attr) = (self.oam[4 * n + 2] as usize, self.oam[4 * n + 3]);
-            if attr & 0x80 != 0 {
+        // The last tiles are fetched first, so what there is no time for is of
+        // the sprites in front.
+        let mut fetched = 0;
+        for &(n, x, mut y, width, height) in found[..count].iter().rev() {
+            let (tile, attr) = (self.oam[4 * n + 2] as usize, self.oam[4 * n + 3] as usize);
+            let flipped = attr & 0x80 != 0;
+            if halved {
+                y *= 2;
+            }
+            if flipped {
                 // Tall sprites are flipped as two squares.
-                y = if height > width {
-                    if y < width {
-                        width - 1 - y
-                    } else {
-                        width + (width - 1) - (y - width)
-                    }
-                } else {
+                y = if height == width {
                     height - 1 - y
+                } else if y < width {
+                    width - 1 - y
+                } else {
+                    width + (width - 1) - (y - width)
                 };
             }
+            if halved && self.field {
+                y = if flipped { y - 1 } else { y + 1 };
+            }
             let table = if attr & 1 != 0 { second } else { base };
-            let palette = (attr >> 1 & 7) as usize;
-            for dx in 0..width {
-                let sx = x + dx as i32;
-                if !(0..256).contains(&sx) {
+            let mirrored = attr >> 6 & 1;
+            for tx in 0..width / 8 {
+                let sx = x + 8 * tx as i32;
+                let visible = sx > -8 && sx < 256;
+                // One at -256 takes its time though nothing of it shows.
+                if !visible && x != -256 {
                     continue;
                 }
-                let tx = if attr & 0x40 != 0 { width - 1 - dx } else { dx };
-                let column = (tile + tx / 8) & 15;
-                let line = ((tile >> 4) + y / 8) & 15;
-                let c = self.pixel(table + (line * 16 + column) * 16, tx % 8, y % 8, 4);
+                if fetched == TILES {
+                    self.over[1] = true;
+                    return;
+                }
+                fetched += 1;
+                if !visible {
+                    continue;
+                }
+                let tx = if mirrored != 0 { width / 8 - 1 - tx } else { tx };
+                let cell = ((tile >> 4) + y / 8 & 15) << 4 | (tile + tx) & 15;
+                let place = (table + cell * 16 + y % 8) & 0x7fff;
+                let look = mirrored | (attr >> 1 & 7) << 1 | (attr >> 4 & 3) << 4;
+                self.tiles[self.tile_count] = ((sx + 8) as usize | look << 9 | place << 15) as u32;
+                self.tile_count += 1;
+            }
+        }
+    }
+
+    /// Put the sprites of the line into some of its columns. `z` holds the
+    /// depth of each priority.
+    fn sprites(&self, z: [u8; 4], columns: Range<usize>, out: &mut [Dot]) {
+        for &t in &self.tiles[..self.tile_count] {
+            let left = (t & 511) as i32 - 8;
+            let [low, high] = [0, 8].map(|n| self.vram[(t >> 15) as usize + n & 0x7fff]);
+            let palette = (t >> 10 & 7) as u8;
+            for dx in 0..8 {
+                let x = left + dx;
+                if x < columns.start as i32 || x >= columns.end as i32 {
+                    continue;
+                }
+                let bit = if t & 0x200 != 0 { dx } else { 7 - dx };
+                let two = |w: u16| (w >> bit & 1 | (w >> (bit + 8) & 1) << 1) as u8;
+                let c = two(low) | two(high) << 2;
                 if c != 0 {
-                    out[sx as usize] = Dot {
-                        colour: self.cgram[128 + palette * 16 + c as usize],
-                        z: z[(attr >> 4 & 3) as usize],
-                        layer: OBJ as u8,
-                        math: palette >= 4,
-                    };
+                    let index = 128 + palette * 16 + c;
+                    let z = z[(t >> 13 & 3) as usize];
+                    out[x as usize] =
+                        Dot { colour: self.cgram[index as usize], index, z, layer: OBJ as u8, math: palette >= 4 };
                 }
             }
         }
     }
 
-    /// Draw scanline `line`, counted from 1, as `WIDTH` pixels `0x00RRGGBB`.
-    pub fn render(&self, line: usize, out: &mut [u32]) {
-        if self.inidisp & 0x80 != 0 {
-            out.fill(0);
-            return;
-        }
+    /// Hand on what the main and the sub screen show in each of some columns.
+    fn compose(&self, line: usize, columns: Range<usize>, mut each: impl FnMut(usize, Dot, Dot)) {
         let mode = self.bgmode & 7;
-        let hires = mode == 5 || mode == 6;
-        let pseudo = self.setini & 8 != 0;
-        let columns = if hires { 2 * WIDTH } else { WIDTH };
+        let hires = self.hires();
+        let dots = columns.start << hires as usize..columns.end << hires as usize;
 
         // Depths of sprites by priority, and of each background's two.
         let (sprite_z, bg_z): ([u8; 4], [[u8; 2]; 4]) = match mode {
@@ -627,26 +790,53 @@ impl Ppu {
         };
 
         let used = self.main_layers | self.sub_layers;
-        let mut layers = [[Dot::default(); 2 * WIDTH]; 5];
+        let mut layers = [[Dot::default(); ROW]; 5];
         for (bg, &bpp) in depths.iter().enumerate() {
             if used >> bg & 1 == 0 {
                 continue;
             }
             if mode == 7 {
-                self.mode7(bg, line, bg_z[bg], &mut layers[bg][..columns]);
+                self.mode7(bg, line, bg_z[bg], dots.clone(), &mut layers[bg]);
             } else {
-                self.background(bg, line, bpp, bg_z[bg], &mut layers[bg][..columns]);
+                self.background(bg, line, bpp, bg_z[bg], dots.clone(), &mut layers[bg]);
             }
         }
         if used >> OBJ & 1 != 0 {
-            let mut sprites = [Dot::default(); WIDTH];
-            self.sprites(line - 1, sprite_z, &mut sprites);
-            for (n, dot) in layers[OBJ][..columns].iter_mut().enumerate() {
-                *dot = sprites[if hires { n / 2 } else { n }];
-            }
+            self.sprites(sprite_z, columns.clone(), &mut layers[OBJ]);
         }
 
         let hidden: [[bool; WIDTH]; 5] = std::array::from_fn(|n| self.window(n));
+        let front = |enabled: u8, windows: u8, column: usize, x: usize| {
+            let mut best = Dot { colour: self.cgram[0], index: 0, z: 0, layer: BACKDROP, math: true };
+            for n in 0..5 {
+                let dot = layers[n][if n == OBJ { x } else { column }];
+                if dot.z > best.z && enabled >> n & 1 != 0 && !(windows >> n & 1 != 0 && hidden[n][x]) {
+                    best = dot;
+                }
+            }
+            best
+        };
+        for x in columns {
+            let (main_column, sub_column) = if hires { (2 * x + 1, 2 * x) } else { (x, x) };
+            let main = front(self.main_layers, self.main_windows, main_column, x);
+            each(x, main, front(self.sub_layers, self.sub_windows, sub_column, x));
+        }
+    }
+
+    /// Which colour the main screen has at a dot.
+    fn colour_shown(&self, line: usize, x: usize) -> u8 {
+        let mut index = 0;
+        self.compose(line, x..x + 1, |_, main, _| index = main.index);
+        index
+    }
+
+    /// Draw some columns of scanline `line`, counted from 1, into its row of
+    /// [`ROW`] pixels `0x00RRGGBB`.
+    fn render(&self, line: usize, columns: Range<usize>, out: &mut [u32]) {
+        if self.blank() {
+            out[2 * columns.start..2 * columns.end].fill(0);
+            return;
+        }
         let colour_window = self.window(COLOUR);
         let region = |how: u8, x: usize| match how {
             0 => false,
@@ -654,48 +844,28 @@ impl Ppu {
             2 => colour_window[x],
             _ => true,
         };
-        let front = |enabled: u8, windows: u8, column: usize, x: usize| {
-            let mut best = Dot { colour: 0, z: 0, layer: BACKDROP, math: true };
-            for n in 0..5 {
-                let dot = layers[n][column];
-                if dot.z > best.z && enabled >> n & 1 != 0 && !(windows >> n & 1 != 0 && hidden[n][x]) {
-                    best = dot;
-                }
-            }
-            best
-        };
-
+        let half_dots = self.half_dots();
         let brightness = (self.inidisp & 15) as u32;
-        for (x, pixel) in out.iter_mut().enumerate().take(WIDTH) {
-            let (main_column, sub_column) = if hires { (2 * x + 1, 2 * x) } else { (x, x) };
-            let mut main = front(self.main_layers, self.main_windows, main_column, x);
-            if main.layer == BACKDROP {
-                main.colour = self.cgram[0];
-            }
-            let mut sub = front(self.sub_layers, self.sub_windows, sub_column, x);
+        let (subtract, half) = (self.cgadsub & 0x80 != 0, self.cgadsub & 0x40 != 0);
+        self.compose(line, columns, |x, main, sub| {
             let empty = sub.layer == BACKDROP;
-            if empty {
-                sub.colour = self.fixed;
-            }
             let clipped = region(self.cgwsel >> 6, x);
-            if clipped {
-                main.colour = 0;
-            }
-            let mut colour = main.colour;
+            let [colour, below] = [main.colour, sub.colour].map(|c| if clipped { 0 } else { c });
             let applies = main.math && self.cgadsub >> main.layer & 1 != 0 && !region(self.cgwsel >> 4 & 3, x);
-            if applies {
-                let from_sub = self.cgwsel & 2 != 0;
-                let other = if from_sub { sub.colour } else { self.fixed };
-                let half = self.cgadsub & 0x40 != 0 && !clipped && !(from_sub && empty);
-                colour = mix(colour, other, self.cgadsub & 0x80 != 0, half);
-            }
-            let mut rgb = expand(colour, brightness);
-            if hires || pseudo {
-                let left = expand(sub.colour, brightness);
-                rgb = (rgb & 0xfefefe) / 2 + (left & 0xfefefe) / 2;
-            }
-            *pixel = rgb;
-        }
+            let from_sub = self.cgwsel & 2 != 0 && !empty;
+            let half = half && !clipped && (from_sub || self.cgwsel & 2 == 0);
+            let blend = |c: u16, other: u16| {
+                if applies {
+                    mix(c, if from_sub { other } else { self.fixed }, subtract, half)
+                } else {
+                    c
+                }
+            };
+            let right = expand(blend(colour, sub.colour), brightness);
+            // The half dot of the sub screen, to which the same applies.
+            let left = if half_dots { expand(blend(below, main.colour), brightness) } else { right };
+            (out[2 * x], out[2 * x + 1]) = (left, right);
+        });
     }
 }
 

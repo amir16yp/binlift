@@ -4,15 +4,17 @@
 //! that the console sees too.
 //!
 //! The table of constants inside the chip is computed here rather than
-//! dumped, so the tangent and arcsine entries may differ in the last bits.
-//! Approximations: pages are fetched from ROM without the cache's delays, and
-//! a transfer is done at once.
+//! dumped, and is the same to the last bit. The chip runs its code from a cache of two pages, and waits while one is fetched
+//! from ROM. A transfer takes its time, though its bytes all arrive at the
+//! start of that.
 
 use lift_runtime::chip::{Chip, Code, Step};
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
 pub const RAM: usize = 0xc00;
+/// Instructions per second.
+pub const RATE: u64 = 20_000_000;
 /// Longer stretches of code are split.
 const LONGEST: usize = 64;
 
@@ -54,8 +56,16 @@ pub struct Cx4 {
     /// Instruction times until a byte on the bus arrives.
     pending: u32,
     pending_write: bool,
+    /// Where that byte is: programs step `mar` before it has arrived.
+    pending_at: u32,
     /// Instruction times used beyond one each.
     extra: u64,
+    /// Instruction times until a transfer, or a page fetched while it did not
+    /// run, is done.
+    busy: u64,
+    /// The pages in its cache, by address, and the one in use.
+    pages: [Option<u32>; 2],
+    page: usize,
     landed: bool,
 }
 
@@ -73,6 +83,8 @@ fn table(i: usize) -> u32 {
                     0x100..=0x1ff => 0x10_0000 as f64 * ((i - 0x100) as f64).sqrt(),
                     0x200..=0x27f => 0x100_0000 as f64 * angle.sin(),
                     0x280..=0x2ff => 0x80_0000 as f64 / std::f64::consts::FRAC_PI_2 * (n / 128.0).asin(),
+                    // Computed, the tangent of 45 degrees falls just short of 1.
+                    0x340 => 0x1_0000 as f64,
                     0x300..=0x37f => 0x1_0000 as f64 * angle.tan(),
                     _ => 0x100_0000 as f64 * angle.cos(),
                 };
@@ -114,7 +126,11 @@ impl Default for Cx4 {
             irq: false,
             pending: 0,
             pending_write: false,
+            pending_at: 0,
             extra: 0,
+            busy: 0,
+            pages: [None; 2],
+            page: 0,
             landed: false,
         }
     }
@@ -138,7 +154,10 @@ impl Cx4 {
         }
         match a | 0x7000 {
             0x7f40..=0x7f52 => self.io[a - 0xf40],
-            0x7f5e | 0x7f5f => (self.irq as u8) << 1 | (self.running as u8) << 6,
+            0x7f53..=0x7f5f => {
+                let busy = self.busy != 0;
+                (self.irq as u8) << 1 | ((self.running || busy) as u8) << 6 | (busy as u8) << 7
+            }
             0x7f60..=0x7f7f => self.vectors[a - 0xf60],
             0x7f80..=0x7faf | 0x7fc0..=0x7fef => {
                 let n = a & 0x3f;
@@ -160,12 +179,18 @@ impl Cx4 {
                 self.io[a - 0xf40] = v;
                 match a | 0x7000 {
                     0x7f47 if !self.running => self.transfer(rom),
-                    0x7f48 if !self.running => self.pb = self.page_register(),
+                    0x7f48 if !self.running => {
+                        self.pb = self.page_register();
+                        self.page = v as usize & 1;
+                        self.busy += self.enter_page().unwrap_or(0);
+                    }
                     0x7f4f if !self.running => {
                         self.pb = self.page_register();
                         self.pc = v;
                         self.stack = [0; 8];
-                        (self.running, self.landed) = (true, true);
+                        let fetched = self.enter_page();
+                        self.busy += fetched.unwrap_or(0);
+                        (self.running, self.landed) = (fetched.is_some(), true);
                     }
                     0x7f51 if v & 1 != 0 => self.irq = false,
                     _ => {}
@@ -187,9 +212,52 @@ impl Cx4 {
         u16::from_le_bytes([self.io[0x0d], self.io[0x0e]]) & 0x7fff
     }
 
+    /// Instruction times to reach a byte in ROM, or in its own memory.
+    fn access(&self, rom: bool) -> u64 {
+        1 + (self.io[0x10] >> if rom { 4 } else { 0 } & 7) as u64
+    }
+
+    /// Have the page `pb` in the cache: the time that takes, or `None` if both
+    /// pages there are to be kept.
+    fn enter_page(&mut self) -> Option<u64> {
+        let wanted = Some(self.long(9) + self.pb as u32 * 512);
+        if self.pages[self.page] == wanted {
+            return Some(0);
+        }
+        self.page ^= 1;
+        if self.pages[self.page] == wanted {
+            return Some(0);
+        }
+        if self.io[0x0c] >> self.page & 1 != 0 {
+            self.page ^= 1;
+            if self.io[0x0c] >> self.page & 1 != 0 {
+                return None;
+            }
+        }
+        self.pages[self.page] = wanted;
+        Some(512 * self.access(true))
+    }
+
+    /// The program goes on in the page `pb`.
+    fn change_page(&mut self) {
+        match self.enter_page() {
+            Some(time) => self.extra += time,
+            None => self.running = false,
+        }
+    }
+
+    /// Of `count` instruction times, those left after a transfer.
+    pub fn wait(&mut self, count: u64) -> u64 {
+        let waited = count.min(self.busy);
+        self.busy -= waited;
+        count - waited
+    }
+
     fn transfer(&mut self, rom: &Rom) {
         let (from, to) = (self.long(0), self.long(5));
         let count = u16::from_le_bytes([self.io[3], self.io[4]]) as u32;
+        let own = |a: u32| a >> 16 & 0x40 == 0 && (0x6000..0x8000).contains(&(a & 0xffff));
+        self.busy += count as u64 * (self.access(!own(from)) + self.access(!own(to)));
         for n in 0..count {
             let v = self.bus_read(rom, from + n);
             self.bus_write(to + n, v);
@@ -228,6 +296,7 @@ impl Cx4 {
         self.pc = self.pc.wrapping_add(1);
         if self.pc == 0 {
             (self.pb, self.landed) = (self.p, true);
+            self.change_page();
             return true;
         }
         false
@@ -257,7 +326,7 @@ impl Cx4 {
             // Reading starts fetching a byte.
             0x2e | 0x2f => {
                 let wait = self.io[0x10] >> if r == 0x2e { 4 } else { 0 } & 7;
-                (self.pending, self.pending_write) = (1 + wait as u32, false);
+                (self.pending, self.pending_write, self.pending_at) = (1 + wait as u32, false, self.mar);
                 0
             }
             0x50..=0x5f => CONSTANTS[(r & 15) as usize],
@@ -283,7 +352,7 @@ impl Cx4 {
             0x28 => self.p = v as u16 & 0x7fff,
             0x2e | 0x2f => {
                 let wait = self.io[0x10] >> if r == 0x2e { 4 } else { 0 } & 7;
-                (self.pending, self.pending_write) = (1 + wait as u32, true);
+                (self.pending, self.pending_write, self.pending_at) = (1 + wait as u32, true, self.mar);
             }
             0x60..=0x7f => self.gpr[(r & 15) as usize] = v,
             _ => {}
@@ -300,9 +369,9 @@ impl Cx4 {
         } else {
             self.pending = 0;
             if self.pending_write {
-                self.bus_write(self.mar, self.mdr as u8);
+                self.bus_write(self.pending_at, self.mdr as u8);
             } else {
-                self.mdr = self.bus_read(rom, self.mar) as u32;
+                self.mdr = self.bus_read(rom, self.pending_at) as u32;
             }
         }
     }
@@ -331,6 +400,7 @@ impl Cx4 {
     fn jump(&mut self, far: bool, to: u8) {
         if far {
             self.pb = self.p;
+            self.change_page();
         }
         (self.pc, self.landed) = (to, true);
         self.extra += 2;
@@ -404,6 +474,7 @@ impl Cx4 {
                 self.stack[7] = 0;
                 (self.pb, self.pc, self.landed) = ((back >> 8) as u16, back as u8, true);
                 self.extra += 2;
+                self.change_page();
                 left = true;
             }
             0x40..=0x43 => self.mar = (self.mar + 1) & 0xff_ffff,
@@ -661,6 +732,45 @@ mod tests {
         assert_eq!(c.gpr[1], 0x7f_ffc0);
         assert_eq!(table(0x102), 0x16_a09e);
         assert_eq!(table(0x200 + 127), 0xff_fb10);
+    }
+
+    /// The sum that Mega Man X2 and X3 compare with when they start.
+    #[test]
+    fn the_constants_are_those_of_the_chip() {
+        let sum: u32 = (0..1024).flat_map(|i| table(i).to_le_bytes()).map(u32::from).sum();
+        assert_eq!(sum, 0x05_4336);
+    }
+
+    #[test]
+    fn a_byte_comes_from_where_it_was_asked_for() {
+        let c = run(&[
+            0x6480, // ld a,$80
+            0x8600, // add a,a<<8,0: $8000
+            0xe013, // st mar,a
+            0x612e, // ld mdr,rom: the byte at $008000, the first of the program
+            0x4000, // inc mar
+            0x1c00, // wait
+            0x6003, // ld a,mdr
+            0xe060, // st r0,a
+            0x612e, // the byte after it
+            0x4000, 0x1c00, 0x6003, 0xe061, // st r1,a
+            0xfc00, // halt
+        ]);
+        assert_eq!((c.gpr[0], c.gpr[1]), (0x80, 0x64));
+    }
+
+    #[test]
+    fn a_transfer_and_a_page_take_time() {
+        let rom = Rom((0..0x8000).map(|n| n as u8).collect());
+        let mut c = Cx4::default();
+        // 16 bytes from $008010 to its memory, which then waits 3 more cycles.
+        for (n, b) in [0x10, 0x80, 0, 16, 0, 0, 0x60, 0].into_iter().enumerate() {
+            c.console_write(0x7f40 + n as u32, b, &rom);
+        }
+        assert_eq!((c.ram[0], c.ram[15], c.console_read(0x7f5e)), (0x10, 0x1f, 0xc0));
+        assert_eq!((c.wait(100), c.wait(100), c.console_read(0x7f5e)), (0, 100 - 28, 0));
+        // The same page is only fetched once.
+        assert_eq!((c.enter_page(), c.enter_page()), (Some(512 * 4), Some(0)));
     }
 
     #[test]

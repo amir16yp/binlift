@@ -2,15 +2,16 @@
 //! the rest (what runs from RAM, or was not found), keeping time and
 //! delivering interrupts.
 //!
-//! Effects within a line are seen from the next line on, as pictures are drawn
-//! a line at a time. Of the coprocessors there are the Super FX, SA-1 and Cx4, and the DSP, ST010,
-//! ST011 and ST018 with their firmware; light guns and mice are not provided.
+//! Of the coprocessors there are the Super FX, SA-1 and Cx4, and the DSP, ST010,
+//! ST011 and ST018 with their firmware. A mouse can be plugged in; light guns are
+//! not provided.
 
 mod apu;
 mod bus;
 mod cx4;
 mod dsp;
 mod gsu;
+mod mouse;
 mod necdsp;
 mod ppu;
 mod sa1;
@@ -96,6 +97,8 @@ pub struct Machine {
     watch: Option<Watch>,
     /// The guest PC that [`YIELD`] stands in for.
     resume: u32,
+    /// The CPU's speed has changed, which lifted code is to notice.
+    look: bool,
     /// Lifted copies of code that runs in work memory: number, address, bytes.
     ram_code: Vec<(u64, u32, &'static [u8])>,
 }
@@ -150,6 +153,10 @@ struct Cartridge {
     cx4: bool,
     dsp: Option<necdsp::Firmware>,
     st018: Option<st018::Firmware>,
+    /// The program is played with the mouse.
+    wants_mouse: bool,
+    /// Where in work memory it keeps its pointer, two words, if that is known.
+    pointer_at: Option<usize>,
 }
 
 fn cartridge(data: &[(u64, &[u8])]) -> Result<Cartridge, String> {
@@ -176,17 +183,22 @@ fn cartridge(data: &[(u64, &[u8])]) -> Result<Cartridge, String> {
         n => n,
     };
     let cx4 = lift_snes::is_cx4(header[7], header.get(12).copied().unwrap_or(0));
-    Ok(Cartridge { superfx, sa1, cx4, dsp, st018, rom, mapping, ram, pal: header[5] != 0, battery: matches!(header[7] & 15, 2 | 5 | 6 | 10) })
+    let wants_mouse = rom.get(0x7fc0..0x7fca).is_some_and(|title| title == b"MARIOPAINT");
+    // Known for the release with this checksum, that of Japan and America.
+    let known = rom.get(0x7fde..0x7fe0) == Some(&[0x9e, 0x4b]);
+    let pointer_at = (wants_mouse && known).then_some(0x04dc);
+    Ok(Cartridge { wants_mouse, pointer_at, superfx, sa1, cx4, dsp, st018, rom, mapping, ram, pal: header[5] != 0, battery: matches!(header[7] & 15, 2 | 5 | 6 | 10) })
 }
 
 /// The console around a cartridge, with what is on its board.
 fn bus(cart: Cartridge) -> Bus {
     let mut bus = Bus::new(cart.rom, cart.mapping, cart.ram, cart.pal);
+    bus.pointer_at = cart.pointer_at;
     if cart.superfx {
         bus.add_superfx();
     }
     if cart.sa1 {
-        bus.sa1 = Some(Box::new(sa1::Sa1::new()));
+        bus.sa1 = Some(Box::new(sa1::Sa1::new(cart.pal)));
     }
     if cart.cx4 {
         bus.add_cx4();
@@ -202,10 +214,16 @@ fn bus(cart: Cartridge) -> Bus {
 
 impl Machine {
     pub fn new(program: Program, mut config: Config) -> Result<Box<Machine>, String> {
-        if let Some(name) = config.with.first() {
-            return Err(format!("no hardware called {name}; for the Super Nintendo there is nothing"));
-        }
         let cart = cartridge(&program.data)?;
+        let mut ports = [cart.wants_mouse, false];
+        for name in &config.with {
+            match name.as_str() {
+                "mouse" => ports[0] = true,
+                "mouse2" => ports[1] = true,
+                "pad" => ports = [false; 2],
+                _ => return Err(format!("no hardware called {name}; for the Super Nintendo there are mouse (in the first port), mouse2 (in the second), and pad (no mouse in either)")),
+            }
+        }
         config.fps = Bus::frames_per_second(cart.pal);
         if !cart.battery {
             config.save = None;
@@ -216,7 +234,13 @@ impl Machine {
             bus.sram[..n].copy_from_slice(&saved[..n]);
             bus.restore_chips();
         }
-        let host = Host::open(config, CONTROLLER, WIDTH, HEIGHT)?;
+        let mut host = Host::open(config, CONTROLLER, WIDTH, HEIGHT)?;
+        for port in (0..2).filter(|&n| ports[n]) {
+            bus.add_mouse(port);
+        }
+        if bus.has_mouse() {
+            host.use_pointer();
+        }
         if !host.config.software {
             match bus.ppu.use_hardware() {
                 Ok(name) if host.config.verbose => lift_runtime::report!("drawing on {name}"),
@@ -230,7 +254,7 @@ impl Machine {
     fn with_host(program: Program, bus: Bus, host: Host) -> Box<Machine> {
         let pc = program.entry as u32 & 0xff_ffff;
         let mut m = Box::new(Machine {
-            cpu: State { s: 0x1ff, i: 1, mode: MODE_RESET, pc, ..State::default() },
+            cpu: State { s: 0x1ff, i: 1, mode: MODE_RESET, pc, slow: 8, fast: 8, idle: 6, ..State::default() },
             bus,
             deadline: 0,
             host,
@@ -243,6 +267,7 @@ impl Machine {
             missed: HashMap::new(),
             watch: None,
             resume: 0,
+            look: false,
             ram_code: vec![],
         });
         for &(addr, bytes) in &m.program.data {
@@ -262,7 +287,7 @@ impl Machine {
     fn reschedule(&mut self) {
         let now = self.now();
         // While an interrupt is pending, look at the mask before every block.
-        let event = if self.bus.irq_line() || self.bus.nmi { now } else { self.bus.next_event().max(now) };
+        let event = if self.look || self.bus.irq_line() || self.bus.nmi { now } else { self.bus.next_event().max(now) };
         // The budget is exhausted when it is negative, not when it is zero.
         let cycles = (event - now) as i32 - 1;
         self.cpu.budget = cycles;
@@ -286,6 +311,7 @@ impl Machine {
             return self.sa1_load(a & 0xff_ffff);
         }
         self.sa1_meet(a);
+        self.spend_access(a);
         let now = self.time_of(a);
         let v = self.bus.read(a & 0xff_ffff, now);
         // Only registers can change what happens next.
@@ -300,12 +326,27 @@ impl Machine {
             return self.sa1_store(a & 0xff_ffff, v);
         }
         self.sa1_meet(a);
+        self.spend_access(a);
         let now = self.time_of(a);
+        if a & 0x40_ffff == 0x420b && v != 0 {
+            // The DMA may copy what the two share.
+            self.sa1_run(now);
+        }
         self.bus.write(a & 0xff_ffff, v, now);
         if a & 0x40_0000 == 0 && (0x2000..0x6000).contains(&(a & 0xffff)) {
             self.deadline = self.deadline.wrapping_add(self.bus.take_stall());
+            let fast = self.bus.rom_time();
+            self.look |= fast != self.cpu.fast;
+            self.cpu.fast = fast;
             self.reschedule();
         }
+    }
+
+    /// The CPU takes the time of an access.
+    fn spend_access(&mut self, a: u32) {
+        let clocks = self.bus.access_time(a);
+        self.cpu.budget -= clocks as i32;
+        self.sa1_hold(a, clocks);
     }
 
     /// Bring the hardware up to date, and the host.
@@ -316,9 +357,14 @@ impl Machine {
         self.sa1_run(self.now());
         if std::mem::take(&mut self.bus.frame_ready) {
             self.host.interpreted(self.interpreted + self.bus.superfx_counts().map_or(0, |c| c[1]));
-            let frame = Frame { width: WIDTH, height: HEIGHT, pixels: self.bus.picture() };
-            match self.host.present(frame) {
-                Some(inputs) => self.bus.set_input(&inputs),
+            let (width, height, pixels) = self.bus.picture();
+            match self.host.present(Frame { width, height, pixels }) {
+                Some(inputs) => {
+                    self.bus.set_input(&inputs);
+                    if let Some(p) = self.host.pointer().filter(|_| self.bus.has_mouse()) {
+                        self.bus.point(p);
+                    }
+                }
                 None => self.stop = true,
             }
             self.bus.apu.run(now);
@@ -343,7 +389,8 @@ impl Machine {
     fn interrupt(&mut self, native: u32, emulation: u32) {
         let pc = self.cpu.pc;
         let e = self.cpu.mode & MODE_E != 0;
-        self.cpu.budget -= 56;
+        // Two cycles; what is pushed and read takes its own time.
+        self.cpu.budget -= 14;
         if !e {
             self.push((pc >> 16) as u8);
         }
@@ -373,6 +420,7 @@ impl Machine {
         if self.bus.sa1_side {
             return self.sa1_tick();
         }
+        self.look = false;
         self.catch_up();
         if self.stop {
             self.cpu.pc = STOPPED;
@@ -546,6 +594,7 @@ impl Machine {
             Some(sa1) if self.bus.sa1_side => sa1.interpreted += 1,
             _ => self.interpreted += 1,
         }
+        self.sa1_fetch(pc, insn.size);
         let mut eval = std::mem::take(&mut self.eval);
         let next = eval.step(&insn, self);
         self.eval = eval;
@@ -651,11 +700,34 @@ mod tests {
             0x78, 0xa9, 0x00, 0x8d, 0x03, 0x22, 0xa9, 0x81, 0x8d, 0x04, 0x22, 0xa9, 0x00, 0x8d, 0x00, 0x22, //
             0xad, 0x00, 0x30, 0xc9, 0x42, 0xd0, 0xf9, 0x8d, 0x10, 0x00, 0xdb,
         ];
-        // Count to $42 and leave that in I-RAM.
-        let second = [0x78, 0xa9, 0x00, 0x18, 0x69, 0x01, 0xc9, 0x42, 0xd0, 0xf9, 0x8d, 0x00, 0x30, 0xdb];
+        // Count to $42 and leave that in I-RAM, once it may write there.
+        let second = [0x78, 0xa9, 0xff, 0x8d, 0x2a, 0x22, 0xa9, 0x00, 0x18, 0x69, 0x01, 0xc9, 0x42, 0xd0, 0xf9, 0x8d, 0x00, 0x30, 0xdb];
         let m = run_for(&cartridge_with(0x23, 0x34, &code, &second), 2);
         assert_eq!(m.bus.ram(0x7e_0010, 1), Some(&[0x42][..]));
         assert!(m.bus.sa1.as_ref().is_some_and(|s| s.stopped && s.interpreted > 100));
+    }
+
+    /// Yoshi's Island turns HDMA on below the top of every picture, so that no
+    /// channel is on when a picture begins.
+    #[test]
+    fn hdma_turned_on_late_runs_in_every_picture() {
+        let mut m = run_for(&cartridge_with(0x20, 0, &[0x78, 0xdb], &[]), 1);
+        // One line of $0f for the brightness, and the end of the table.
+        for (i, v) in [0x01, 0x0f, 0x00].into_iter().enumerate() {
+            m.bus.write(0x7e_1000 + i as u32, v, 0);
+        }
+        for _ in 0..2 {
+            m.bus.write(0x2100, 0x80, 0);
+            m.bus.hdma_start();
+            for (a, v) in [(0x4300, 0), (0x4301, 0), (0x4304, 0x7e), (0x4308, 0), (0x4309, 0x10), (0x430a, 1), (0x420c, 1)] {
+                m.bus.write(a, v, 0);
+            }
+            for _ in 0..3 {
+                m.bus.hdma_line(0);
+            }
+            assert!(!m.bus.ppu.blank());
+            m.bus.write(0x420c, 0, 0);
+        }
     }
 
     #[test]

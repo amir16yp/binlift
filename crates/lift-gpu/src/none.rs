@@ -17,6 +17,9 @@ impl Lines {
     pub fn line(&mut self, _y: usize, _registers: &[u32]) {
         match *self {}
     }
+    pub fn part(&mut self, _y: usize, _columns: std::ops::Range<usize>, _registers: &[u32]) {
+        match *self {}
+    }
     pub fn is_empty(&self) -> bool {
         match *self {}
     }

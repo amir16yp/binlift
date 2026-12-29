@@ -3,7 +3,7 @@
 //! when it returns; the page's side is in `binlift`'s `templates/web`.
 
 use crate::sound::Sample;
-use crate::{Action, Backend, Bindings, Button, Controller, Frame, Input, Inputs, MAX_PLAYERS};
+use crate::{Action, Backend, Bindings, Button, Controller, Frame, Input, Inputs, Pointer, MAX_PLAYERS};
 use std::fmt::Write;
 use std::path::Path;
 
@@ -19,6 +19,12 @@ extern "C" {
     /// each player holds. False to quit.
     fn blweb_present(pixels: *const u32, width: usize, height: usize, held: *mut u32) -> u32;
     fn blweb_audio(samples: *const Sample, count: usize);
+    /// The program has a mouse: the page hides its own pointer.
+    fn blweb_use_pointer();
+    /// Write how far across the picture and down it the pointer is, from 0 to
+    /// 1. Bit 0 is the left button, bit 1 the right one, and bit 2 is set once
+    /// the pointer has been seen.
+    fn blweb_pointer(at: *mut f32) -> u32;
     fn blweb_time() -> f64;
     /// The size of a stored file, or -1. Copies it if `capacity` suffices.
     fn blweb_read(name: *const u8, len: usize, to: *mut u8, capacity: usize) -> isize;
@@ -94,6 +100,18 @@ impl Backend for Web {
                 input
             })
         })
+    }
+
+    fn use_pointer(&mut self) {
+        // SAFETY: takes and returns nothing.
+        unsafe { blweb_use_pointer() }
+    }
+
+    fn pointer(&mut self) -> Option<Pointer> {
+        let mut at = [0f32; 2];
+        // SAFETY: there is room for two numbers.
+        let bits = unsafe { blweb_pointer(at.as_mut_ptr()) };
+        (bits & 4 != 0).then_some(Pointer { x: at[0], y: at[1], left: bits & 1 != 0, right: bits & 2 != 0 })
     }
 
     fn play(&mut self, samples: &[Sample]) {

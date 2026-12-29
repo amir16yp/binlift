@@ -6,6 +6,7 @@
 //! see `lines.wgsl`.
 
 use super::{bytes, device, Store};
+use std::ops::Range;
 
 /// Words of a page of video memory.
 const PAGE: usize = 256;
@@ -19,8 +20,8 @@ pub struct Lines {
     held: Vec<Option<u32>>,
     pages: Vec<u32>,
     records: Vec<u32>,
-    /// The row of each record.
-    rows: Vec<usize>,
+    /// The row of each record, and the columns of it that count.
+    rows: Vec<(usize, Range<usize>)>,
     stride: usize,
     registers: usize,
     globals: Store,
@@ -76,6 +77,12 @@ impl Lines {
 
     /// Record the line of row `y`, with its registers.
     pub fn line(&mut self, y: usize, registers: &[u32]) {
+        self.part(y, 0..self.width, registers);
+    }
+
+    /// Record some columns of row `y`, for a line whose registers change within
+    /// it. The part from column 0 on comes first.
+    pub fn part(&mut self, y: usize, columns: Range<usize>, registers: &[u32]) {
         let stride = 1 + registers.len() + self.held.len();
         assert!(self.rows.is_empty() || stride == self.stride, "lines differ in their number of registers");
         (self.stride, self.registers) = (stride, registers.len());
@@ -87,10 +94,18 @@ impl Lines {
             }
         }
         // A line drawn again replaces itself: the shader draws them in no order.
-        let n = self.rows.iter().position(|&r| r == y).unwrap_or(self.rows.len());
+        let mut n = self.rows.len();
+        if columns.start == 0 {
+            for (i, row) in self.rows.iter_mut().enumerate().filter(|r| r.1 .0 == y) {
+                row.1 = 0..0;
+                n = n.min(i);
+            }
+        }
         if n == self.rows.len() {
-            self.rows.push(y);
+            self.rows.push((y, columns));
             self.records.resize(self.rows.len() * stride, 0);
+        } else {
+            self.rows[n].1 = columns;
         }
         let record = &mut self.records[n * stride..][..stride];
         record[0] = y as u32;
@@ -148,8 +163,9 @@ impl Lines {
         gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("the graphics card stopped answering");
         {
             let mapped = slice.get_mapped_range().expect("just mapped");
-            for (row, &y) in mapped.chunks_exact(self.width * 4).zip(&self.rows) {
-                for (to, from) in pixels[y * self.width..][..self.width].iter_mut().zip(row.chunks_exact(4)) {
+            for (row, (y, columns)) in mapped.chunks_exact(self.width * 4).zip(&self.rows) {
+                let to = pixels[y * self.width..][..self.width][columns.clone()].iter_mut();
+                for (to, from) in to.zip(row[columns.start * 4..].chunks_exact(4)) {
                     *to = u32::from_le_bytes(from.try_into().expect("four bytes"));
                 }
             }

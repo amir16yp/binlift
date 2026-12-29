@@ -3,22 +3,11 @@
 //! Lifted code is handed the machine and finds the CPU state at its start, so
 //! the two states change places while the SA-1 runs. It runs in slices: up to
 //! now whenever the console looks at what they share, and at least once a line.
-//! At the end of a slice the guest PC is set to [`YIELD`], which makes lifted
+//! Its cycles take 2 master clocks, or more where it waits for memory. At the end of a slice the guest PC is set to [`YIELD`], which makes lifted
 //! code return.
 
 use crate::{Machine, YIELD};
 use lift_65816::state::{State, MODE_E, MODE_RESET};
-
-/// The mode of the CPU state and the bank do not matter for the budget, but the
-/// speed of the bank that lifted code was made for does: its cycles count 6 or
-/// 8 units, and one of the SA-1 takes 2 master clocks.
-fn units_per_clock(pc: u32) -> i64 {
-    if pc >= 0x80_0000 {
-        3
-    } else {
-        4
-    }
-}
 
 impl Machine {
     /// Before the console's CPU reaches what the two share, the other one
@@ -41,6 +30,22 @@ impl Machine {
         }
     }
 
+    /// The console's CPU keeps what is at `a` busy for some clocks.
+    pub(crate) fn sa1_hold(&mut self, a: u32, clocks: u32) {
+        if let Some(sa1) = &mut self.bus.sa1 {
+            sa1.hold(a & 0xff_ffff, clocks);
+        }
+    }
+
+    /// The SA-1 is about to interpret `size` bytes. They count as if they were
+    /// in ROM, but may be in its memories.
+    pub(crate) fn sa1_fetch(&mut self, pc: u32, size: u32) {
+        let slow = self.cpu.slow;
+        if let Some(sa1) = self.bus.sa1.as_mut().filter(|_| self.bus.sa1_side) {
+            self.cpu.budget += (0..size).map(|n| slow as i32 - sa1.time(pc + n) as i32).sum::<i32>();
+        }
+    }
+
     /// Let the SA-1 run up to `now`.
     pub(crate) fn sa1_run(&mut self, now: u64) {
         if self.bus.sa1_side || self.stop {
@@ -50,7 +55,7 @@ impl Machine {
             let Some(sa1) = &mut self.bus.sa1 else { return };
             if std::mem::take(&mut sa1.starting) {
                 let pc = sa1.reset_vector() as u32;
-                sa1.cpu = State { s: 0x1ff, i: 1, mode: MODE_RESET, pc, ..State::default() };
+                sa1.cpu = State { s: 0x1ff, i: 1, mode: MODE_RESET, pc, slow: 2, fast: 2, idle: 2, ..State::default() };
                 (sa1.debt, sa1.rest, sa1.expected) = (0, 0, u64::MAX);
             }
             if sa1.held() {
@@ -72,12 +77,15 @@ impl Machine {
 
     fn sa1_slice(&mut self, until: u64) {
         let Some(sa1) = &mut self.bus.sa1 else { return };
-        let budget = (until - sa1.time) as i64 * units_per_clock(sa1.cpu.pc) - sa1.debt;
+        let clocks = until - sa1.time;
+        let budget = clocks as i64 - sa1.debt;
         sa1.time = until;
         sa1.debt = (-budget).max(0);
         if budget <= 0 {
             return;
         }
+        let rom = sa1.contend(clocks, crate::sa1::Sa1::shared(self.cpu.pc) == Some(crate::sa1::Shared::Rom));
+        (sa1.cpu.slow, sa1.cpu.fast) = (rom, rom);
         std::mem::swap(&mut self.cpu, &mut sa1.cpu);
         if let Some(w) = &mut self.watch {
             std::mem::swap(&mut w.expected, &mut sa1.expected);
@@ -144,7 +152,8 @@ impl Machine {
             }
             let e = self.cpu.mode & MODE_E != 0;
             let pc = self.cpu.pc;
-            self.cpu.budget -= 56;
+            // Two cycles; what is pushed takes its own time.
+            self.cpu.budget -= 4;
             if !e {
                 self.push((pc >> 16) as u8);
             }
@@ -168,11 +177,19 @@ impl Machine {
     }
 
     pub(crate) fn sa1_load(&mut self, a: u32) -> u8 {
+        self.sa1_spend(a);
         self.bus.sa1_read(a)
     }
 
+    fn sa1_spend(&mut self, a: u32) {
+        if let Some(sa1) = &mut self.bus.sa1 {
+            self.cpu.budget -= sa1.time(a) as i32;
+        }
+    }
+
     pub(crate) fn sa1_store(&mut self, a: u32, v: u8) {
-        self.bus.sa1_write(a, v);
+        self.sa1_spend(a);
+        self.cpu.budget -= self.bus.sa1_write(a, v) as i32;
         if a & 0x40_0000 == 0 && matches!(a & 0xffff, 0x2200..=0x23ff) {
             self.sa1_look();
         }

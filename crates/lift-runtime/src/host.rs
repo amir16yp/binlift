@@ -63,6 +63,16 @@ pub const MAX_PLAYERS: usize = 4;
 /// The input of each player. Those a platform does not have hold nothing.
 pub type Inputs = [Input; MAX_PLAYERS];
 
+/// Where the host's mouse points, for guests that have one.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Pointer {
+    /// How far across the picture and down it is, from 0 to 1.
+    pub x: f32,
+    pub y: f32,
+    pub left: bool,
+    pub right: bool,
+}
+
 /// A graphics, sound and input library.
 pub trait Backend {
     /// Show a frame, wait until the next one is due, and report the input.
@@ -74,6 +84,13 @@ pub trait Backend {
     /// How many instructions the guest has had to interpret since it started,
     /// for want of lifted code. Told before each frame.
     fn interpreted(&mut self, _total: u64) {}
+    /// The guest has a mouse, so its pointer takes the place of the host's.
+    fn use_pointer(&mut self) {}
+    /// Where the host's mouse is, once that is known. Beside the picture it is
+    /// at the nearest edge.
+    fn pointer(&mut self) -> Option<Pointer> {
+        None
+    }
 }
 
 /// Runs at full speed without a window.
@@ -102,6 +119,8 @@ pub struct Config {
     /// Buttons held from the given frame on by a player (counted from 0), for
     /// scripted runs.
     pub hold: Vec<(u64, usize, Button)>,
+    /// The same for a mouse: where it points from the given frame on.
+    pub points: Vec<(u64, Pointer)>,
     /// Where the guest keeps its save data.
     pub save: Option<PathBuf>,
     /// Disc image, for guests that read one.
@@ -130,6 +149,9 @@ pub const USAGE: &str = "options:
   --mute               do not play the sound
   --hold [P:]BUTTON[@N]
                        hold a button (as player P, from frame N on)
+  --point X,Y[,left][,right][@N]
+                       point the mouse at this place, in percent of the picture,
+                       and hold its buttons (from frame N on)
   --save FILE          save data file
   --disc FILE          disc image (.bin or .iso), for disc based games
   --settings FILE      settings file, instead of settings.json next to the program
@@ -172,6 +194,23 @@ impl Config {
                     let player = player.ok_or(format!("--hold expects a player from 1 to {MAX_PLAYERS}"))?;
                     let button = Button::parse(name).ok_or(format!("unknown button {name}"))?;
                     c.hold.push((from.parse().map_err(|_| "--hold expects BUTTON@FRAME")?, player - 1, button));
+                }
+                "--point" => {
+                    let v = value()?;
+                    let wrong = || "--point expects X,Y[,left][,right][@FRAME]".to_string();
+                    let (what, from) = v.split_once('@').unwrap_or((&v, "0"));
+                    let mut parts = what.split(',');
+                    let mut place = || Some(parts.next()?.parse::<f32>().ok()?.clamp(0.0, 100.0) / 100.0);
+                    let (x, y) = place().zip(place()).ok_or_else(wrong)?;
+                    let mut p = Pointer { x, y, ..Pointer::default() };
+                    for button in parts {
+                        match button {
+                            "left" => p.left = true,
+                            "right" => p.right = true,
+                            _ => return Err(wrong()),
+                        }
+                    }
+                    c.points.push((from.parse().map_err(|_| wrong())?, p));
                 }
                 _ => return Err(format!("unknown option {a}\n{USAGE}")),
             }
@@ -235,6 +274,17 @@ impl Host {
         self.backend.interpreted(total);
     }
 
+    /// Called by a guest that has a mouse; see [`Backend::use_pointer`].
+    pub fn use_pointer(&mut self) {
+        self.backend.use_pointer();
+    }
+
+    /// Where the mouse points as of the last frame.
+    pub fn pointer(&mut self) -> Option<Pointer> {
+        let scripted = self.config.points.iter().filter(|p| self.frame >= p.0).max_by_key(|p| p.0);
+        scripted.map(|p| p.1).or_else(|| self.backend.pointer())
+    }
+
     /// Called by the guest once per frame. `None` tells it to stop.
     pub fn present(&mut self, frame: Frame) -> Option<Inputs> {
         let inputs = self.backend.present(frame);
@@ -286,6 +336,12 @@ mod tests {
         assert!(first[1].held(Button::A) && !first[0].held(Button::A));
         assert!(h.present(f).unwrap()[0].held(Button::Start));
         assert_eq!(h.present(f), None);
+        let args = ["--point", "50,25", "--point", "0,100,left@2"].map(String::from);
+        let mut h = Host::with_backend(Config::parse(args).unwrap(), Box::new(Headless));
+        assert_eq!(h.pointer(), Some(Pointer { x: 0.5, y: 0.25, ..Pointer::default() }));
+        h.frame = 2;
+        assert_eq!(h.pointer(), Some(Pointer { x: 0.0, y: 1.0, left: true, right: false }));
+        assert!(Config::parse(["--point", "50"].map(String::from)).is_err());
         for bad in ["banana", "0:a", "5:a", "x:a"] {
             assert!(Config::parse(["--hold", bad].map(String::from)).is_err(), "{bad}");
         }

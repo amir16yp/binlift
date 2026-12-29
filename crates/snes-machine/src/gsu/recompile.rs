@@ -137,8 +137,7 @@ pub fn source(rom: &[u8], seen: &BTreeSet<usize>) -> Option<String> {
         }
         let b = block(rom, start);
         work.extend(b.next.iter().filter(|n| !done.contains(n)));
-        _ = writeln!(out, "define internal i32 @g{start}(ptr %g, ptr %cart, i32 %first, i32 %left) {{");
-        _ = writeln!(out, "  %stop = add i32 %first, %left");
+        _ = writeln!(out, "define internal i32 @g{start}(ptr %g, ptr %cart, i32 %first) {{");
         let cases: String = (1..b.code.len()).map(|n| format!(" i32 {n}, label %c{n}")).collect();
         _ = writeln!(out, "  switch i32 %first, label %c0 [{cases} ]");
         let mut at = start;
@@ -155,13 +154,7 @@ pub fn source(rom: &[u8], seen: &BTreeSet<usize>) -> Option<String> {
                 _ = writeln!(out, "  ret i32 %d{n}");
                 continue;
             }
-            _ = writeln!(out, "  %e{n} = icmp eq i32 %stop, {count}");
-            // The delay slot of a jump comes next, whatever it says.
-            let leave = if jumps(&b.code, n) { format!("%e{n}") } else { format!("%x{n}") };
-            if !jumps(&b.code, n) {
-                _ = writeln!(out, "  %x{n} = or i1 %e{n}, %j{n}");
-            }
-            _ = writeln!(out, "  br i1 {leave}, label %r{n}, label %c{count}\nr{n}:\n  ret i32 %d{n}");
+            _ = writeln!(out, "  br i1 %j{n}, label %r{n}, label %c{count}\nr{n}:\n  ret i32 %d{n}");
         }
         out.push_str("}\n");
     }
@@ -174,11 +167,6 @@ pub fn source(rom: &[u8], seen: &BTreeSet<usize>) -> Option<String> {
     _ = writeln!(out, "define internal void @register_blocks() {{\n  call void @blrt_gsu_register(ptr @blocks, i64 {count})\n  ret void\n}}");
     out.push_str("@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @register_blocks, ptr null }]\n");
     Some(out)
-}
-
-/// Whether instruction `n` of a block is the jump before its delay slot.
-fn jumps(code: &[u8], n: usize) -> bool {
-    n + 2 == code.len() && matches!(code[n], 0x05..=0x0f | 0x3c | 0x98..=0x9d | 0xff)
 }
 
 #[cfg(test)]

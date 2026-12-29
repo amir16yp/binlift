@@ -85,7 +85,8 @@ Keys and gamepad buttons are the defaults below; there is no settings menu, and
 `settings.json` is not read. Escape quits. Sound starts with the first click or
 key press. Saved data is kept in the browser's local storage. Options go in the
 address, as in `?args=--mute%20--verbose`. Pictures are drawn by the processor,
-and `--link` and PC Engine CDs do not work.
+and `--link` and PC Engine CDs do not work. A program that uses the
+[Super Nintendo's mouse](#optional-hardware) gets it from the mouse over the picture.
 
 ### Windows programs in a browser
 
@@ -221,7 +222,8 @@ records it on any system.
 Default keys: arrows, `X` = A, `Z` = B, `A`/`D` = L/R, Enter = Start, Backspace
 or right Shift = Select, `F1` = settings, Escape quits. Options: `--headless`,
 `--frames N`, `--screenshot FILE`, `--wav FILE`, `--mute`,
-`--hold [PLAYER:]BUTTON[@FRAME]`, `--save FILE`, `--settings FILE`, `--configure`, `--software`,
+`--hold [PLAYER:]BUTTON[@FRAME]`, `--point X,Y[,left][,right][@FRAME]` (the mouse, in percent
+of the picture), `--save FILE`, `--settings FILE`, `--configure`, `--software`,
 `--hardware`, `--verbose`.
 
 The consoles that draw 3D (PlayStation, PlayStation 2, Nintendo 64) draw with the graphics
@@ -710,9 +712,9 @@ difference.
 
 | Chip | Console | Found by | Tried with |
 | --- | --- | --- | --- |
-| Super FX | SNES | header | Star Fox |
-| SA-1 | SNES | header | Super Mario RPG, up to the file select |
-| Cx4 | SNES | header | test cartridge only |
+| Super FX | SNES | header | the introductions of Star Fox, Yoshi's Island, Stunt Race FX and Vortex |
+| SA-1 | SNES | header | Super Mario RPG, up to the file select; the introduction of Kirby Super Star |
+| Cx4 | SNES | header | the introductions of Mega Man X2 and X3 |
 | SVP | Mega Drive | header | test cartridge only |
 | DSP-1 to DSP-4 | SNES | header and title | test firmware only |
 | ST010, ST011, ST018 | SNES | header | test firmware only for the ST018; none for the ST01x |
@@ -800,7 +802,10 @@ The drive has the memory of a Super System Card and an Arcade Card.
 `--with NAME` adds or selects hardware. For the PC Engine that is `six-buttons`,
 `supergrafx` (chosen by itself if the program seems to need it), `pc-engine` (never
 a SuperGrafx) and `japanese`. Many games do not work with six buttons. For the Master System,
-`japanese` selects a Japanese console.
+`japanese` selects a Japanese console. For the Super Nintendo, `mouse` plugs a mouse
+into the first port in place of the controller, `mouse2` one into the second, and `pad` none.
+Mario Paint has it by itself. Its hand goes where the pointer of your own mouse is; in other
+programs, move that to a corner of the picture once to bring the two together.
 
 `--link N` runs up to four Atari Lynx consoles side by side, connected by a ComLynx
 cable. Player 2 has the second console, and so on.
@@ -824,11 +829,11 @@ A Game Boy Color program runs in colour; `--with dmg` runs it on an original Gam
 
 ## Not supported yet
 
-* Super Nintendo: the S-DD1, SPC7110, OBC1 and S-RTC chips, the
-  mouse and light guns, changes to the picture within a line, and interlace.
-  Sound is interpolated differently from the original and timing is not
-  cycle-exact. Only tested with a program written for that, not with commercial
-  games or test ROMs.
+* Super Nintendo: the S-DD1, SPC7110, OBC1 and S-RTC chips, light guns and
+  adapters for more controllers. Instructions, memory, DMA and the picture's lines
+  take the time that they should, but the order of accesses within an instruction
+  is not kept, and how the SA-1 and the CPU hold each other up is an average.
+  Tested with the first minute or so of some commercial games, not with test ROMs.
 * Mega Drive: bank switching other than Super Street Fighter II's (as unlicensed cartridges have), add-ons
   such as the CD drive and 32X, interlace, the Master System mode, changes to the
   picture within a line and the SSG-EG envelopes of the FM chip. The FM sound and

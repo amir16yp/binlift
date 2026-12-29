@@ -13,8 +13,10 @@ pub(crate) trait Screen: Sized {
     fn update(&mut self, frame: Frame) -> bool;
     /// The keys held down, by their names in the settings file.
     fn keys(&self) -> Vec<&'static str>;
-    /// Whether the left mouse button is held down.
-    fn mouse_down(&self) -> bool;
+    /// Whether the left and the right mouse button are held down.
+    fn mouse_buttons(&self) -> [bool; 2];
+    /// Show the system's mouse pointer over the window, or do not.
+    fn show_mouse(&mut self, show: bool);
     /// Where the mouse is, if it is over the window, in the units of
     /// [`Screen::size`].
     fn mouse(&self) -> Option<(f32, f32)>;

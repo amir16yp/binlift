@@ -32,8 +32,6 @@ struct Lifter<'a> {
     code: &'a dyn CodeSource,
     at: CodeAddr,
     mode: u8,
-    /// Master clocks per CPU cycle.
-    unit: u32,
 }
 
 impl Lifter<'_> {
@@ -61,14 +59,42 @@ impl Lifter<'_> {
         }
     }
 
-    fn spend(&mut self, cycles: u32) {
-        self.b.spend(c32(cycles * self.unit));
+    fn times(&mut self, n: u32, clocks: RegId) -> Val {
+        if n == 0 {
+            return c32(0);
+        }
+        let clocks = self.b.reg(clocks, Ty::I32);
+        if n == 1 {
+            return clocks;
+        }
+        self.b.bin(BinOp::Mul, clocks, c32(n))
+    }
+    /// Fetching `bytes` of code, and `idle` cycles without an access.
+    fn spend(&mut self, bytes: u32, idle: u32) {
+        // Programs run from the upper banks to use the faster ROM.
+        let rom = self.at.addr >= 0xc0_0000 || self.at.addr & 0x80_8000 == 0x80_8000;
+        let fetch = self.times(bytes, if rom { FAST } else { SLOW });
+        let idle = self.times(idle, IDLE);
+        let all = self.b.add(fetch, idle);
+        self.b.spend(all);
     }
     /// One more cycle if `c`.
     fn spend_if(&mut self, c: Val) {
-        let unit = c32(self.unit);
-        let v = self.b.select(c, unit, c32(0));
+        let one = self.times(1, IDLE);
+        let v = self.b.select(c, one, c32(0));
         self.b.spend(v);
+    }
+    /// One more cycle to read at `base` plus an index, unless the index is short
+    /// and stays within the page.
+    fn spend_crossing(&mut self, base: Val, index: RegId) {
+        if !self.x8() {
+            return self.spend(0, 1);
+        }
+        let (low, i) = (self.low(base), self.r16(index));
+        let low = self.b.zext(low, Ty::I16);
+        let sum = self.b.add(low, i);
+        let crosses = self.b.cmp(CmpOp::Ult, c16(0xff), sum);
+        self.spend_if(crosses);
     }
 
     fn r16(&mut self, r: RegId) -> Val {
@@ -205,9 +231,9 @@ impl Lifter<'_> {
         }
     }
 
-    /// The memory operand with the value `raw` after the opcode. `write` is set
-    /// if the instruction cannot skip the cycle for crossing a page.
-    fn operand(&mut self, mode: Mode, raw: u32) -> Ea {
+    /// The memory operand with the value `raw` after the opcode. `reads` is set
+    /// if the instruction can skip the cycle for crossing a page.
+    fn operand(&mut self, mode: Mode, raw: u32, reads: bool) -> Ea {
         let byte = raw as u8;
         let abs = c16(raw as u16);
         match mode {
@@ -223,6 +249,9 @@ impl Lifter<'_> {
                 let a = self.direct(byte, (mode == Mode::Izx).then_some(X));
                 let ea = self.bank0(a);
                 let p = self.load16(ea);
+                if reads && mode == Mode::Izy {
+                    self.spend_crossing(p, Y);
+                }
                 self.data(p, (mode == Mode::Izy).then_some(Y))
             }
             Mode::Indl | Mode::Indly => {
@@ -231,8 +260,13 @@ impl Lifter<'_> {
                 self.linear(p, (mode == Mode::Indly).then_some(Y))
             }
             Mode::Abs => self.data(abs, None),
-            Mode::Abx => self.data(abs, Some(X)),
-            Mode::Aby => self.data(abs, Some(Y)),
+            Mode::Abx | Mode::Aby => {
+                let index = if mode == Mode::Abx { X } else { Y };
+                if reads {
+                    self.spend_crossing(abs, index);
+                }
+                self.data(abs, Some(index))
+            }
             Mode::Long => self.linear(c32(raw), None),
             Mode::Longx => self.linear(c32(raw), Some(X)),
             Mode::Sr | Mode::Sry => {
@@ -515,46 +549,30 @@ impl Lifter<'_> {
     }
 }
 
-/// Cycles with 8-bit registers and an aligned direct page, without extra ones
-/// for taken branches.
-fn cycles(op: Op, mode: Mode, e: bool) -> u32 {
+/// The cycles in which an instruction neither fetches its own bytes nor reaches
+/// memory, apart from those that depend on values.
+fn idle(op: Op, mode: Mode) -> u32 {
     use Op::*;
-    let native = !e as u32;
     match (op, mode) {
-        (Brk | Cop, _) => return 7 + native,
-        (Jsr, Mode::AbsIndx) => return 8,
-        (Jsr, _) => return 6,
-        (Jsl, _) => return 8,
-        (Rts | Rtl, _) => return 6,
-        (Rti, _) => return 6 + native,
-        (Jmp, Mode::Abs) => return 3,
-        (Jml, Mode::Long) => return 4,
-        (Jmp, Mode::AbsInd) => return 5,
-        (Jmp | Jml, _) => return 6,
-        (Bra, _) => return 3,
-        (Brl, _) => return 4,
-        (Pha | Phx | Phy | Php | Phb | Phk, _) => return 3,
-        (Pla | Plx | Ply | Plp | Plb | Phd, _) => return 4,
-        (Pld | Pea, _) => return 5,
-        (Pei | Per, _) => return 6,
-        (Rep | Sep | Xba | Wai | Stp, _) => return 3,
-        (Mvn | Mvp, _) => return 7,
+        (Brk | Cop | Pea | Pei | Wdm, _) => return 0,
+        (Jsr | Jsl | Jmp | Jml, _) => return matches!(op, Jsr | Jsl) as u32 | (mode == Mode::AbsIndx) as u32,
+        (Rts, _) => return 3,
+        (Rtl | Rti, _) => return 2,
+        (Bra | Brl | Per | Rep | Sep, _) => return 1,
+        (Pha | Phx | Phy | Php | Phb | Phk | Phd, _) => return 1,
+        (Pla | Plx | Ply | Plp | Plb | Pld, _) => return 2,
+        (Xba | Wai | Stp | Mvn | Mvp, _) => return 2,
         _ => {}
     }
-    let read = match mode {
-        Mode::Dp => 3,
-        Mode::Dpx | Mode::Dpy | Mode::Abs | Mode::Abx | Mode::Aby | Mode::Sr => 4,
-        Mode::Ind | Mode::Izy | Mode::Long | Mode::Longx => 5,
-        Mode::Izx | Mode::Indl | Mode::Indly => 6,
-        Mode::Sry => 7,
-        _ => 2,
+    let writes = matches!(op, Sta | Stz | Stx | Sty);
+    let modifies = matches!(op, Asl | Lsr | Rol | Ror | Inc | Dec | Tsb | Trb) && mode != Mode::Acc;
+    let address = match mode {
+        Mode::Imp | Mode::Acc | Mode::Dpx | Mode::Dpy | Mode::Sr | Mode::Izx => 1,
+        Mode::Sry => 2,
+        Mode::Abx | Mode::Aby | Mode::Izy => (writes || modifies) as u32,
+        _ => 0,
     };
-    let indexed = matches!(mode, Mode::Abx | Mode::Aby | Mode::Izy);
-    match op {
-        Sta | Stz | Stx | Sty => read + indexed as u32,
-        Asl | Lsr | Rol | Ror | Inc | Dec | Tsb | Trb if mode != Mode::Acc => read + 2 + indexed as u32,
-        _ => read,
-    }
+    address + modifies as u32
 }
 
 pub fn lift(code: &dyn CodeSource, at: CodeAddr) -> Option<Lifted> {
@@ -567,14 +585,12 @@ pub fn lift(code: &dyn CodeSource, at: CodeAddr) -> Option<Lifted> {
         raw |= (code.fetch8(at.addr + 1 + n as u64)? as u32) << (8 * n);
     }
     let size = 1 + len;
-    // Programs run from the upper banks to use the faster ROM.
-    let unit = if at.addr >= 0x80_0000 { 6 } else { 8 };
-    let mut l = Lifter { b: Builder::new(), code, at, mode: m, unit };
+    let mut l = Lifter { b: Builder::new(), code, at, mode: m };
     let next = l.here((at.addr as u16).wrapping_add(size as u16));
     let after = next.addr as u16;
     let abs = raw as u16;
 
-    l.spend(cycles(op, mode, l.e()));
+    l.spend(size, idle(op, mode));
 
     let condition = match op {
         Op::Bpl => Some((N, false)),
@@ -591,8 +607,9 @@ pub fn lift(code: &dyn CodeSource, at: CodeAddr) -> Option<Lifted> {
         let f = l.flag(flag);
         let cond = if want { f } else { l.b.not(f) };
         let pre = l.b.take();
-        l.spend(1);
         let to = l.here(after.wrapping_add(raw as u8 as i8 as u16));
+        // In emulation mode, leaving the page takes a cycle more.
+        l.spend(0, 1 + (l.e() && (to.addr as u16 ^ after) & 0xff00 != 0) as u32);
         let flow = Flow::Jump(to);
         return Some(Lifted { at, size, pre, cond: Some(cond), body: l.b.take(), flow, tmps: l.b.tmps });
     }
@@ -855,20 +872,14 @@ pub fn lift(code: &dyn CodeSource, at: CodeAddr) -> Option<Lifted> {
         }
         (_, Mode::ImmM | Mode::ImmX) => {
             let ty = if mode == Mode::ImmM { l.ty_m() } else { l.ty_x() };
-            if ty == Ty::I16 {
-                l.spend(1);
-            }
             l.read(op, Val::Const(raw as u64, ty), true);
         }
         _ => {
-            let ea = l.operand(mode, raw);
+            let writes = matches!(op, Sta | Stx | Sty | Stz | Asl | Lsr | Rol | Ror | Inc | Dec | Tsb | Trb);
+            let ea = l.operand(mode, raw, !writes);
             let ty = if matches!(op, Ldx | Ldy | Cpx | Cpy | Stx | Sty) { l.ty_x() } else { l.ty_m() };
-            let wide = ty == Ty::I16;
             match op {
                 Sta | Stx | Sty | Stz => {
-                    if wide {
-                        l.spend(1);
-                    }
                     let v = match op {
                         Sta => l.acc(),
                         Stx => l.index(X),
@@ -878,17 +889,11 @@ pub fn lift(code: &dyn CodeSource, at: CodeAddr) -> Option<Lifted> {
                     l.store(ea, v);
                 }
                 Asl | Lsr | Rol | Ror | Inc | Dec | Tsb | Trb => {
-                    if wide {
-                        l.spend(2);
-                    }
                     let v = l.load(ea, ty);
                     let r = l.modify(op, v);
                     l.store(ea, r);
                 }
                 _ => {
-                    if wide {
-                        l.spend(1);
-                    }
                     let v = l.load(ea, ty);
                     l.read(op, v, false);
                 }

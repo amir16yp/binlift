@@ -42,6 +42,9 @@ pub struct Piece {
     /// because programs copy and checksum their own code.
     pub kind: String,
     pub file: String,
+    /// It belongs with the piece before, which it follows in memory.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub joined: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -77,6 +80,20 @@ fn pieces(l: &Lifted) -> Vec<(Range<u64>, &'static str)> {
     out
 }
 
+/// Write what is at `r` to the data folder, in one file or in several.
+fn write_piece(l: &Lifted, dir: &Path, r: &Range<u64>, kind: &str) -> Result<Vec<DataPiece>> {
+    let bytes = l.image.bytes(r.start, (r.end - r.start) as usize).context("piece outside the image")?;
+    let mut out: Vec<DataPiece> = Vec::new();
+    let mut addr = r.start;
+    for part in lift_llvm::embeddable(bytes) {
+        let file = format!("data/{addr:08x}_{kind}.bin");
+        fs::write(dir.join(&file), part)?;
+        out.push(DataPiece { file, addr, len: part.len(), joined: !out.is_empty() });
+        addr += part.len() as u64;
+    }
+    Ok(out)
+}
+
 /// `runtime` replaces the bundled runtime library.
 pub fn write(l: &Lifted, dir: &Path, runtime: Option<&Path>) -> Result<Manifest> {
     progress::step(format_args!("writing data to {}", dir.display()));
@@ -106,10 +123,9 @@ pub fn write(l: &Lifted, dir: &Path, runtime: Option<&Path>) -> Result<Manifest>
     // A Windows program keeps its data in its own patched executable.
     let windows = l.image.format == "PE" && l.port.is_none();
     for (r, kind) in pieces(l).into_iter().filter(|_| !windows) {
-        let file = format!("data/{:08x}_{kind}.bin", r.start);
-        let bytes = l.image.bytes(r.start, (r.end - r.start) as usize).context("piece outside the image")?;
-        fs::write(dir.join(&file), bytes)?;
-        m.pieces.push(Piece { addr: r.start, size: bytes.len(), kind: kind.into(), file });
+        for p in write_piece(l, dir, &r, kind)? {
+            m.pieces.push(Piece { addr: p.addr, size: p.len, kind: kind.into(), file: p.file, joined: p.joined });
+        }
     }
     let mut strings = String::new();
     for a in &l.assets {
@@ -168,7 +184,7 @@ pub fn write(l: &Lifted, dir: &Path, runtime: Option<&Path>) -> Result<Manifest>
         update(code.join(format!("{n:03}.ll")), text)?;
     }
     fs::write(dir.join("manifest.json"), serde_json::to_string_pretty(&m)?)?;
-    let piece = |p: &Piece| DataPiece { file: p.file.clone(), addr: p.addr, len: p.size };
+    let piece = |p: &Piece| DataPiece { file: p.file.clone(), addr: p.addr, len: p.size, joined: p.joined };
     if !windows {
         update(dir.join("data.c"), lift_llvm::data(&m.pieces.iter().map(piece).collect::<Vec<_>>()))?;
     }
@@ -219,10 +235,7 @@ fn write_library(l: &Lifted, dir: &Path) -> Result<()> {
     }
     let mut data = Vec::new();
     for (r, kind) in pieces(l) {
-        let file = format!("data/{:08x}_{kind}.bin", r.start);
-        let bytes = l.image.bytes(r.start, (r.end - r.start) as usize).context("piece outside the image")?;
-        fs::write(dir.join(&file), bytes)?;
-        data.push(DataPiece { file, addr: r.start, len: bytes.len() });
+        data.extend(write_piece(l, dir, &r, kind)?);
     }
     fs::write(dir.join("data.c"), lift_llvm::data(&data))?;
     let modules = l.llvm();

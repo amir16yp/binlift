@@ -140,6 +140,11 @@ pub trait Architecture: Sync {
     fn bus_address(&self, addr: u64, ty: Ty) -> u64 {
         addr & !(ty.bytes() as u64 - 1)
     }
+    /// Whether the runtime counts the time of every load, so that not even one
+    /// of a constant may be left out.
+    fn loads_take_time(&self) -> bool {
+        false
+    }
     /// Interpret a data word as a code pointer.
     fn code_pointer(&self, value: u64) -> CodeAddr;
     /// An address the instruction computes without using it, which may be that

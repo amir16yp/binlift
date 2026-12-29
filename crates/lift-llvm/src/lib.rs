@@ -861,6 +861,34 @@ pub struct DataPiece {
     pub file: String,
     pub addr: u64,
     pub len: usize,
+    /// It goes on where the one before ends, and has to follow it in memory.
+    pub joined: bool,
+}
+
+/// How clang tells the encoding of a text that it cannot read.
+const ENCODINGS: [&[u8]; 9] = [
+    b"\xfe\xff",
+    b"\xff\xfe",
+    b"\0\0\xfe\xff",
+    b"+/v",
+    b"\xf7dL",
+    b"\xddsfs",
+    b"\x0e\xfe\xff",
+    b"\xfb\xee(",
+    b"\x841\x953",
+];
+
+/// Cut a piece of data into parts that clang embeds. It refuses a file that
+/// starts like text in certain encodings, so such bytes get files of their own.
+pub fn embeddable(mut bytes: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    while ENCODINGS.iter().any(|e| bytes.starts_with(e)) {
+        let (first, rest) = bytes.split_at(1);
+        out.push(first);
+        bytes = rest;
+    }
+    out.push(bytes);
+    out
 }
 
 /// Emit the embedded data as a C23 source file. It includes the pieces by
@@ -874,17 +902,37 @@ struct piece { unsigned long long addr, len; const unsigned char *bytes; };
 ",
     );
     let mut rows = String::new();
-    for (n, p) in pieces.iter().enumerate() {
-        let (file, len) = (&p.file, p.len);
-        let _ = writeln!(out, "\n_Alignas(4) static const unsigned char d{n}[] = {{\n#embed \"{file}\"\n}};");
-        let _ = writeln!(out, "_Static_assert(sizeof d{n} == {len}, \"{file} must stay {len} bytes long\");");
-        let _ = writeln!(rows, "    {{{:#010x}, {len}, d{n}}},", p.addr);
+    let whole: Vec<&[DataPiece]> = pieces.chunk_by(|_, next| next.joined).collect();
+    for (n, parts) in whole.iter().enumerate() {
+        let len: usize = parts.iter().map(|p| p.len).sum();
+        let embedded: Vec<String> = parts.iter().map(|p| format!("#embed \"{}\"\n", p.file)).collect();
+        let file = &parts[parts.len() - 1].file;
+        let _ = writeln!(out, "\n_Alignas(4) static const unsigned char d{n}[] = {{\n{}}};", embedded.join(",\n"));
+        let _ = writeln!(out, "_Static_assert(sizeof d{n} == {len}, \"{file} must stay {} bytes long\");", parts[parts.len() - 1].len);
+        let _ = writeln!(rows, "    {{{:#010x}, {len}, d{n}}},", parts[0].addr);
     }
     let _ = writeln!(out, "\nstatic const struct piece pieces[] = {{\n{rows}}};");
     let _ = writeln!(
         out,
         "const struct {{ unsigned long long count; const struct piece *pieces; }} bl_data = {{{}, pieces}};",
-        pieces.len()
+        whole.len()
     );
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_that_looks_like_text_is_cut() {
+        assert_eq!(embeddable(&[1, 2]), [&[1, 2][..]]);
+        assert_eq!(embeddable(&[]), [&[][..]]);
+        assert_eq!(embeddable(&[0xff, 0xfe, 3]), [&[0xff][..], &[0xfe, 3]]);
+        assert_eq!(embeddable(&[0xfe, 0xff, 0xfe, 3]), [&[0xfe][..], &[0xff], &[0xfe, 3]]);
+        let piece = |file: &str, addr, len, joined| DataPiece { file: file.into(), addr, len, joined };
+        let text = data(&[piece("a", 0x10, 1, false), piece("b", 0x11, 7, true), piece("c", 0x20, 4, false)]);
+        assert!(text.contains("#embed \"a\"\n,\n#embed \"b\"\n};"), "{text}");
+        assert!(text.contains("{0x00000010, 8, d0}") && text.contains("{0x00000020, 4, d1}") && text.contains("{2, pieces}"), "{text}");
+    }
 }

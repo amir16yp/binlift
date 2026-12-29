@@ -16,7 +16,7 @@ pub struct Spc {
     n: bool,
     v: bool,
     /// Direct page at `$0100`.
-    p: bool,
+    pub p: bool,
     b: bool,
     h: bool,
     i: bool,

@@ -3,6 +3,7 @@
 //!
 //! No image of its boot ROM is needed: the program that receives the game's
 //! code is replaced by one of ours in Rust, which follows the same protocol.
+//! So where that ROM shows, only its reset vector is what the hardware has.
 
 use crate::dsp::Dsp;
 use crate::spc700::{Memory, Spc};
@@ -13,6 +14,10 @@ const CLOCK: u64 = 1_024_000;
 const BOOT: u16 = 0xffc0;
 /// How long the boot program takes to react to a port.
 const REACTION: u64 = 24;
+/// The test register as it is after a reset: timers run, memory can be written.
+const TEST: u8 = 0x0a;
+/// Cycles that the test register can add to each access.
+const WAITS: [u64; 4] = [0, 1, 4, 9];
 
 #[derive(Clone, Copy)]
 enum Boot {
@@ -30,16 +35,33 @@ struct Unit {
     from_cpu: [u8; 4],
     to_cpu: [u8; 4],
     control: u8,
+    /// The test register, which games leave alone, and whether it can be
+    /// written: not while the direct page is the second.
+    test: u8,
+    guarded: bool,
+    /// Accesses to memory in this instruction.
+    accesses: u64,
     targets: [u8; 3],
     stages: [u8; 3],
     counters: [u8; 3],
 }
 
 impl Unit {
+    /// Whether the boot ROM hides the memory at `a`. Writes go to the memory.
+    fn shows_boot(&self, a: u16) -> bool {
+        a >= BOOT && self.control & 0x80 != 0
+    }
+
+    /// Cycles the test register adds to an instruction of `cycles`.
+    fn waits(&mut self, cycles: u64) -> u64 {
+        let memory = std::mem::take(&mut self.accesses).min(cycles);
+        memory * WAITS[(self.test >> 4 & 3) as usize] + (cycles - memory) * WAITS[(self.test >> 6) as usize]
+    }
+
     fn timers(&mut self, before: u64, after: u64) {
         for (n, period) in [128, 128, 16].into_iter().enumerate() {
             for _ in before / period..after / period {
-                if self.control >> n & 1 != 0 {
+                if self.control >> n & 1 != 0 && self.test & 9 == 8 {
                     self.stages[n] = self.stages[n].wrapping_add(1);
                     if self.stages[n] == self.targets[n] {
                         self.stages[n] = 0;
@@ -53,17 +75,29 @@ impl Unit {
 
 impl Memory for Unit {
     fn read(&mut self, a: u16) -> u8 {
+        if !(0xf0..=0xff).contains(&a) && !self.shows_boot(a) {
+            self.accesses += 1;
+        }
         match a {
             0xf2 => self.dsp_address,
             0xf3 => self.dsp.regs[(self.dsp_address & 127) as usize],
             0xf4..=0xf7 => self.from_cpu[(a - 0xf4) as usize],
             0xfd..=0xff => std::mem::take(&mut self.counters[(a - 0xfd) as usize]),
             0xf0 | 0xf1 | 0xfa..=0xfc => 0,
+            _ if self.shows_boot(a) => match a {
+                0xfffe | 0xffff => BOOT.to_le_bytes()[(a & 1) as usize],
+                _ => 0,
+            },
             _ => self.ram[a as usize],
         }
     }
     fn write(&mut self, a: u16, v: u8) {
+        if !(0xf0..=0xff).contains(&a) {
+            self.accesses += 1;
+        }
         match a {
+            0xf0 if !self.guarded => self.test = v,
+            0xf0 => {}
             0xf1 => {
                 for n in 0..3 {
                     if v >> n & 1 != 0 && self.control >> n & 1 == 0 {
@@ -82,7 +116,8 @@ impl Memory for Unit {
             0xf3 => self.dsp.write(self.dsp_address, v),
             0xf4..=0xf7 => self.to_cpu[(a - 0xf4) as usize] = v,
             0xfa..=0xfc => self.targets[(a - 0xfa) as usize] = v,
-            _ => self.ram[a as usize] = v,
+            _ if self.test & 2 != 0 => self.ram[a as usize] = v,
+            _ => {}
         }
     }
 }
@@ -113,6 +148,9 @@ impl Apu {
             from_cpu: [0; 4],
             to_cpu: [0; 4],
             control: 0x80,
+            test: TEST,
+            guarded: false,
+            accesses: 0,
             targets: [0; 3],
             stages: [0; 3],
             counters: [0; 3],
@@ -171,7 +209,7 @@ impl Apu {
         let until = (now as u128 * CLOCK as u128 / self.master as u128) as u64;
         while self.cycles < until {
             // A program may start over by jumping back to the boot ROM.
-            if self.boot.is_none() && self.cpu.pc == BOOT && self.unit.control & 0x80 != 0 {
+            if self.boot.is_none() && self.unit.shows_boot(self.cpu.pc) {
                 self.boot = Some(Boot::Ready);
                 self.cpu.sp = 0xef;
                 self.unit.ram[..0xf0].fill(0);
@@ -180,8 +218,13 @@ impl Apu {
             let spent = if self.boot.is_some() {
                 self.boot_step();
                 4
+            } else if self.unit.test & 4 != 0 {
+                // The test register can stop the CPU for good.
+                4
             } else {
-                self.cpu.step(&mut self.unit) as u64
+                self.unit.guarded = self.cpu.p;
+                let cycles = self.cpu.step(&mut self.unit) as u64;
+                cycles + self.unit.waits(cycles)
             };
             self.unit.timers(self.cycles, self.cycles + spent);
             self.cycles += spent;
@@ -257,5 +300,18 @@ mod tests {
         apu.write_port(0, 0x5a, now + 200);
         apu.run(now + 400);
         assert_eq!(apu.read_port(1, now + 400), 0x5a);
+    }
+
+    #[test]
+    fn the_boot_rom_hides_memory() {
+        let mut unit = Apu::new(1_024_000).unit;
+        unit.write(0xfffe, 0x12);
+        assert_eq!(unit.read(0xfffe), 0xc0);
+        unit.write(0xf1, 0);
+        assert_eq!(unit.read(0xfffe), 0x12);
+        // Without its bit in the test register, memory cannot be written.
+        unit.write(0xf0, 0x08);
+        unit.write(0xfffe, 0x34);
+        assert_eq!(unit.read(0xfffe), 0x12);
     }
 }
