@@ -176,12 +176,29 @@ pub extern "C" fn x_DirectSoundCreate8(_device: u32, to: u32, _outer: u32) -> i3
     write(to, device());
     0
 }
-/// A new device, with which the first time the page begins to mix.
-pub fn device() -> u32 {
+/// Have the page mix, if it does not yet.
+fn begin_mixing() {
     if !std::mem::replace(&mut sound().mixing, true) {
         unsafe { host::blw_audio(std::ptr::addr_of!(TABLE).cast(), VOICES) };
     }
+}
+/// A new device.
+pub fn device() -> u32 {
+    begin_mixing();
     com::create("IDirectSound8")
+}
+/// A voice of the runtime's own that plays a ring of 16-bit sound for ever.
+pub fn ring(rate: u32, channels: u32, length: u32) -> Option<usize> {
+    begin_mixing();
+    let i = unused()?;
+    let v = voice(i);
+    *v = Voice { data: alloc(length), length, rate, channels, looping: 1, seek: v.seek, ..SILENT };
+    v.playing = 1;
+    Some(i)
+}
+/// Where its data is, and how far it is heard.
+pub fn ring_at(i: usize) -> (u32, u32) {
+    (voice(i).data, unsafe { std::ptr::read_volatile(&voice(i).position) })
 }
 //= i32 IDirectSound8_Compact(ptr) => 0
 //= i32 IDirectSound8_Initialize(ptr, ptr) => 0

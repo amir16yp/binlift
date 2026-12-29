@@ -154,6 +154,56 @@ fn windows_functions() {
     assert_eq!(fs::read(shop.0.join("written/made.txt")).unwrap(), b"0123xy6789");
 }
 
+/// OpenGL's functions are found by name and say of their state what those of
+/// Windows say. What the program draws takes a browser with WebGPU to see.
+#[test]
+fn opengl() {
+    if let Some(why) = missing() {
+        return eprintln!("skipped: {why}");
+    }
+    let shop = Shop::new("opengl");
+    shop.link("opengl.exe", &shop.compile("opengl/opengl.cpp"), &["kernel32", "user32", "gdi32"], &[]);
+    let log = shop.play("opengl.exe", &[]);
+    let expected = "window formats 1\nset 1\ncurrent 1\n0 200 0 0 -300 0 0 0 0 0 400 0 100 200 300 100 \n\
+        matrix mode 5888\nviewport 1\nbound 1\nwidth of a level 16\nblending 0\nerror 0\n";
+    assert_eq!(shop.report(), expected, "{log}");
+}
+
+/// Lists, evaluators, selection, pixels and what else few programs use: what
+/// needs no picture is as Windows says it.
+#[test]
+fn rest_of_opengl() {
+    if let Some(why) = missing() {
+        return eprintln!("skipped: {why}");
+    }
+    let shop = Shop::new("rest");
+    shop.link("rest.exe", &shop.compile("opengl/rest.cpp"), &["kernel32", "user32", "gdi32"], &[]);
+    let log = shop.play("rest.exe", &[]);
+    let expected = fs::read_to_string(guest("opengl/rest.txt")).unwrap().replace("\r\n", "\n");
+    assert_eq!(shop.report(), expected, "{log}");
+}
+
+/// Timers, messages to threads, files of chunks, converters of sound and streams
+/// of notes.
+#[test]
+fn media() {
+    if let Some(why) = missing() {
+        return eprintln!("skipped: {why}");
+    }
+    let shop = Shop::new("media");
+    shop.link("media.exe", &shop.compile("winweb/media.cpp"), &["kernel32", "user32"], &[]);
+    let expected = fs::read_to_string(guest("winweb/media.txt")).unwrap().replace("\r\n", "\n");
+    if cfg!(windows) {
+        run(Command::new(shop.0.join("game/media.exe")).current_dir(shop.0.join("game")));
+        let native = fs::read_to_string(shop.0.join("game/report.txt")).unwrap();
+        // Not every Windows has something to play notes with.
+        let same = if native.contains("\nmidi ") { &expected[..] } else { expected.split("midi ").next().unwrap() };
+        assert_eq!(native, same, "on Windows");
+    }
+    let log = shop.play("media.exe", &[]);
+    assert_eq!(shop.report(), expected, "{log}");
+}
+
 /// Every call of the picture test succeeds, and its shaders can be translated.
 /// What it draws takes a browser with WebGPU to see.
 #[test]

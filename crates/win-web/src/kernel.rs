@@ -309,9 +309,9 @@ pub extern "C" fn x_GetModuleFileNameA(module: i64, to: u32, capacity: u32) -> i
 /// The libraries of Windows that a program may load: their handles are numbers
 /// that are never memory.
 /// `dpnhpast` is DirectPlay's, by which programs know a complete DirectX.
-const LIBRARIES: [&str; 14] = [
+const LIBRARIES: [&str; 16] = [
     "kernel32", "user32", "gdi32", "advapi32", "d3d8", "dsound", "dinput8", "winmm", "d3d9", "shell32", "ole32", "ws2_32",
-    "ddraw", "dpnhpast",
+    "ddraw", "dpnhpast", "opengl32", "msacm32",
 ];
 const LIBRARY: u32 = 0x7fff_0000;
 
@@ -411,6 +411,18 @@ fn system_time(to: u32, seconds: f64) {
     for (i, v) in parts.iter().enumerate() {
         write(to + 2 * i as u32, *v as u16);
     }
+}
+//= i32 FileTimeToSystemTime(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_FileTimeToSystemTime(from: u32, to: u32) -> i32 {
+    system_time(to, read::<u64>(from) as f64 / 1e7 - 11_644_473_600.0);
+    1
+}
+//= i32 FileTimeToLocalFileTime(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_FileTimeToLocalFileTime(from: u32, to: u32) -> i32 {
+    write(to, read::<i64>(from) + unsafe { host::blw_zone() } as i64 * 600_000_000);
+    1
 }
 //= void GetSystemTime(ptr)
 #[no_mangle]
@@ -568,6 +580,11 @@ pub extern "C" fn x_CreateThread(_sa: u32, _stack: u32, start: u32, parameter: u
     let id = spawn(start, parameter, flags & 4 != 0);
     put(id_to, id);
     add(Object::Thread(id))
+}
+//= void ExitThread(i32)
+#[no_mangle]
+pub extern "C" fn x_ExitThread(code: u32) {
+    exit_thread(code);
 }
 fn thread_of(handle: i64) -> Option<&'static mut Thread> {
     let id = match kernel().objects.get(&handle) {
@@ -869,6 +886,23 @@ pub extern "C" fn x_FatalAppExitA(_action: u32, text: u32) {
 pub extern "C" fn x_LocalAlloc(flags: u32, size: u32) -> u32 {
     x_HeapAlloc(0, if flags & 0x40 != 0 { 8 } else { 0 }, size)
 }
+//= ptr LocalReAlloc|GlobalReAlloc(ptr, i32, i32) = x_LocalReAlloc
+#[no_mangle]
+pub extern "C" fn x_LocalReAlloc(p: u32, size: u32, flags: u32) -> u32 {
+    x_HeapReAlloc(0, if flags & 0x40 != 0 { 8 } else { 0 }, p, size)
+}
+// Handles of memory are the memory.
+//= ptr LocalLock|GlobalLock|GlobalHandle(ptr) = x_GlobalLock
+#[no_mangle]
+pub extern "C" fn x_GlobalLock(p: u32) -> u32 {
+    p
+}
+//= i32 LocalUnlock|GlobalUnlock(ptr) => 1
+//= i32 GlobalSize(ptr)
+#[no_mangle]
+pub extern "C" fn x_GlobalSize(p: u32) -> i32 {
+    memory().size(p) as i32
+}
 //= ptr LocalFree|GlobalFree(ptr) = x_LocalFree
 #[no_mangle]
 pub extern "C" fn x_LocalFree(p: u32) -> u32 {
@@ -1035,4 +1069,90 @@ pub extern "C" fn x_SizeofResource(_module: u32, entry: u32) -> i32 {
     } else {
         read(entry + 4)
     }
+}
+
+// ---- What is asked for but not there ---------------------------------------------
+
+//= i32 DisableThreadLibraryCalls(i64) => 1
+//= i32 SetThreadExecutionState(i32) => -2147483648
+//= i32 SetEnvironmentVariableW(ptr, ptr) => 1
+// There are no other processes, and no lists of them.
+//= i64 OpenProcess(i32, i32, i32) => 0
+//= i64 CreateToolhelp32Snapshot(i32, i32) => -1
+//= i32 Module32First|Module32Next|Process32First|Process32Next(i64, ptr) => 0
+//= i32 CreateProcessA(ptr, ptr, ptr, ptr, i32, i32, ptr, ptr, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_CreateProcessA(
+    file: u32,
+    line: u32,
+    _pa: u32,
+    _ta: u32,
+    _inherit: i32,
+    _flags: u32,
+    _environment: u32,
+    _folder: u32,
+    _startup: u32,
+    _information: u32,
+) -> i32 {
+    let what = if line != 0 { line } else { file };
+    log(&format!("binlift: the program wanted to start {}", String::from_utf8_lossy(cstr(what))));
+    set_error(2);
+    0
+}
+//= i32 DuplicateHandle(i64, i64, i64, ptr, i32, i32, i32)
+#[no_mangle]
+pub extern "C" fn x_DuplicateHandle(
+    _from: i64,
+    handle: i64,
+    _to: i64,
+    out: u32,
+    _access: u32,
+    _inherit: i32,
+    _options: u32,
+) -> i32 {
+    // This thread's own handle becomes one that others can use.
+    let copy = match handle {
+        -2 => add(Object::Thread(current().id)),
+        h => h,
+    };
+    put(out, copy as u32);
+    1
+}
+//= i32 MulDiv(i32, i32, i32)
+#[no_mangle]
+pub extern "C" fn x_MulDiv(a: i32, b: i32, c: i32) -> i32 {
+    if c == 0 {
+        return -1;
+    }
+    let (n, d) = (a as i64 * b as i64, c as i64);
+    let half = if (n < 0) == (d < 0) { d / 2 } else { -d / 2 };
+    i32::try_from((n + half) / d).unwrap_or(-1)
+}
+//= i32 GetProfileStringA(ptr, ptr, ptr, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_GetProfileStringA(_section: u32, _key: u32, default: u32, to: u32, capacity: u32) -> i32 {
+    let text = if default == 0 { &[][..] } else { cstr(default) };
+    put_str(to, capacity, text);
+    text.len().min(capacity.saturating_sub(1) as usize) as i32
+}
+//= i32 FormatMessageA(i32, ptr, i32, i32, ptr, i32, ptr)
+#[no_mangle]
+pub extern "C" fn x_FormatMessageA(
+    flags: u32,
+    source: u32,
+    code: u32,
+    _language: u32,
+    to: u32,
+    capacity: u32,
+    _arguments: u32,
+) -> i32 {
+    let text = if flags & 0x400 != 0 { cstr(source).to_vec() } else { format!("Error {code}.\r\n").into_bytes() };
+    if flags & 0x100 != 0 {
+        let at = alloc(text.len() as u32 + 1);
+        put_str(at, text.len() as u32 + 1, &text);
+        write(to, at);
+    } else {
+        put_str(to, capacity, &text);
+    }
+    text.len() as i32
 }

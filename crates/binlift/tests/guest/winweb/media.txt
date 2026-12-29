@@ -1,0 +1,104 @@
+left 0 77 0 0
+posted 1 1 1 0
+received 2 2051 12 14
+quit with 9 0 0 0
+to nobody 0 1444 0 0
+spelled 39 -1665848242 0 0
+periodic 1 1 0 1234
+told 1 0 97 0
+once 1 5 0 0
+from itself 3 0 0 0
+an event 0 1 258 0
+events 0 0 0 0
+none 0 0 0 0
+no file 0 257 0 0
+created 0 0 16 0
+a list 0 0 0 0
+data 0 0 8 68
+its end 76 76 80 0
+another type 265 76 0 0
+riff 265 68 8 76
+data 265 0 0 76
+read 0 0 0 0
+ascended 0 0 0 0
+not there 265 0 0 0
+the first 0 1 16 0
+then 0 36 0 0
+list 0 16 44 48
+in it 0 3 3 109871
+closed 0 1 0 0
+by the buffer 0 76 1755115564 0
+where it is 76 8192 0 0
+in memory 0 6 0 515425582
+its end 14 12 -1 0
+too much -1 10 22 0
+again 0 6 0 0
+created 0 0 16 0
+a list 0 0 0 0
+data 0 0 8 68
+its end 76 76 80 0
+another type 265 76 0 0
+riff 265 68 8 76
+data 265 0 0 76
+read 0 0 0 0
+ascended 0 0 0 0
+not there 265 0 0 0
+the first 0 1 16 0
+then 0 36 0 0
+list 0 16 44 48
+in it 0 3 3 109871
+sought 36 0 0 0
+a procedure 0 76 1755115564 0
+that will not 0 259 0 0
+names 538993249 1145258561 0 0
+suggested for pcm 0 1 0 0
+for ima 0: 1 1 22050 44100 2 16 0 0
+for ms 0: 1 2 22050 88200 4 16 0 0
+as pcm 0: 1 1 22050 44100 2 16 0 0
+for mu-law 0: 1 1 8000 16000 2 16 0 0
+ima 0: 17 1 22050 11100 512 4 2 1017
+ms 0: 2 2 44100 44359 2048 4 32 2036
+unknown 512 0 0 0
+possible 0 512 512 0
+size of ms 0 8096 0 2048
+unprepared 514 0 131072 0
+closed 0 0 0 0
+at once 11 11 0 0
+by itself 512 512 0 0
+opened 0 0 0 0
+size twice 0 8000 0 4000
+mu-law 0 256 512 -1407406207
+to mu-law 0 512 256 -759102433
+a-law 0 256 512 1851806624
+to a-law 0 512 256 452919424
+to 8 bits 0 4096 2048 1777766375
+to 16 bits 0 2048 4096 151945597
+to stereo 0 2048 4096 -528934426
+to mono 0 4096 2048 -936814076
+ima 0 1024 4068 -23707887
+ima of two 0 2048 8136 2029507278
+ms 0 2048 8096 351569512
+a part 0 1024 4048 0
+to ms 0 8096 2048 8096
+and back 1 1 0 0
+to ima 0 8136 2048 8136
+and back 1 1 0 0
+faster 0 4000 8000 0
+it is 1 1 0 0
+slower 0 8000 4000 0
+it is 1 1 0 0
+midi 0 1 42 0
+messages 0 0 0 0
+shut 0 1 5 0
+stream 0 2 43 0
+properties 0 0 500000 0
+unprepared 64 0 0 2
+queued 0 0 0 4
+restarted 0 0 0 0
+played 2 2 12 1
+headers 3 3 0 0
+position 0 32 1 0
+tempo now 250000 0 0 0
+waiting 0 2 0 0
+stopped 3 3 0 0
+closed 0 2 0 0

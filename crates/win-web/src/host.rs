@@ -19,6 +19,8 @@ extern "C" {
     pub fn blw_alert(text: *const u8, len: usize);
     /// The program has ended. Does not return.
     pub fn blw_exit(code: i32);
+    /// End this worker, whose thread is over. Does not return.
+    pub fn blw_halt();
     /// Run the guest thread `id` in a worker of its own.
     pub fn blw_spawn(id: u32, stack_top: *mut u8);
     /// The next input event, four words, if there is one.
@@ -36,8 +38,10 @@ extern "C" {
     /// Commands for the graphics card, in words; see `gpu.js`.
     pub fn blw_gpu(words: *const u32, count: usize);
     /// Copy what was drawn to the memory at `to`, as pixels of `format`, and wait
-    /// for it. `part` is the level and, from the ninth bit, the face.
-    pub fn blw_gpu_read(id: u32, part: u32, width: u32, height: u32, format: u32, to: u32, pitch: u32);
+    /// for it. `part` is the level and, from the ninth bit, the face or slice.
+    /// Of a depth buffer, it is 0 for depth as floats and 1 for stencil as bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blw_gpu_read(id: u32, part: u32, x: u32, y: u32, width: u32, height: u32, format: u32, to: u32, pitch: u32);
     /// Show what was drawn, and wait until the page keeps up.
     pub fn blw_present();
     /// The words that describe the sound voices, which the audio thread reads.

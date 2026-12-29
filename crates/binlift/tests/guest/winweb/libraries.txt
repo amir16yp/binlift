@@ -9,3 +9,5 @@ ole32 CoCreateInstance@20 CoInitialize@4
 dinput8 DirectInput8Create@20
 d3d9 Direct3DCreate9@4
 ws2_32 htons@4#9 inet_addr@4#11 WSAStartup@8#115
+user32 GetDC@4
+gdi32 ChoosePixelFormat@8 DescribePixelFormat@16 SetPixelFormat@12 SwapBuffers@4

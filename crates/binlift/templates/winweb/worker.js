@@ -70,6 +70,10 @@ onmessage = ({ data: { module, memory, control, files, left, began, thread } }) 
       postMessage({ type: "exit", code });
       throw "exit";
     },
+    // The same, but only for this thread.
+    blw_halt: () => {
+      throw "exit";
+    },
     blw_spawn: (thread, top) => postMessage({ type: "spawn", thread: { id: thread, top } }),
     blw_event: (to) => {
       const tail = Atomics.load(words, TAIL);
@@ -115,9 +119,9 @@ onmessage = ({ data: { module, memory, control, files, left, began, thread } }) 
       postMessage({ type: "gpu", words: copy.buffer }, [copy.buffer]);
     },
     // Only the thread that has the lock reads, so the answer is its own.
-    blw_gpu_read: (id, part, width, height, format, to, pitch) => {
+    blw_gpu_read: (id, part, x, y, width, height, format, to, pitch) => {
       const before = Atomics.load(words, READ);
-      postMessage({ type: "read", id: id >>> 0, part, width, height, format, to: to >>> 0, pitch });
+      postMessage({ type: "read", id: id >>> 0, part, x, y, width, height, format, to: to >>> 0, pitch });
       while (Atomics.load(words, READ) === before) Atomics.wait(words, READ, before, 100);
     },
     blw_present: () => {

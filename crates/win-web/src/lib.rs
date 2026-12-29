@@ -15,6 +15,7 @@
 // are the program's.
 #![allow(clippy::missing_safety_doc, clippy::not_unsafe_ptr_arg_deref, clippy::too_many_arguments)]
 
+mod acm;
 mod com;
 pub mod core;
 mod d3d8;
@@ -23,11 +24,15 @@ mod ddraw;
 mod dinput;
 mod dsound;
 mod files;
+mod gl;
 mod host;
 mod kernel;
+mod midi;
+mod mmio;
 mod net;
 mod quartz;
 mod text;
 mod user;
+mod winmm;
 
 pub use crate::core::GUEST_END;

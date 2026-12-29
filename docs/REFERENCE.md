@@ -91,9 +91,9 @@ and `--link` and PC Engine CDs do not work. A program that uses the
 ### Windows programs in a browser
 
 A 32-bit Windows program is built with its Windows calls answered by a runtime
-of its own, `win-web`, with Direct3D 8 and 9 drawn by WebGPU and DirectSound
-played by Web Audio. It has been tried with two games, so expect another to stop at a
-function that is not written yet; the page names it.
+of its own, `win-web`, with Direct3D 8 and 9 and OpenGL drawn by WebGPU, and
+DirectSound played by Web Audio. It has been tried with few games, so expect
+another to stop at a function that is not written yet; the page names it.
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -137,12 +137,25 @@ and multisampling. `d3dx9_NN.dll` has no replacement; most programs of its time
 have D3DX built in. Direct3D 8 has no pixel shaders, and its released textures
 and vertex buffers are not freed.
 
-Not there otherwise: DirectDraw but for asking about memory, GDI drawing, dialog
-boxes, game controllers and the network. Exceptions that a program raises end
-it. DirectShow says at once that a video is over.
+OpenGL is version 1.3 with four texture units, S3TC, cube maps and the texture
+environments of `ARB_texture_env_combine` and `ARB_texture_env_dot3`, with all
+that 1.3 has: display lists, evaluators, selection and feedback, stipples, 3D
+textures, accumulation and reading depths and stencils. There are no vertex or
+fragment programs and no vertex buffers. Smooth points and lines are drawn with
+hard edges, polygon offset moves filled polygons only, and the front and back
+buffers are one picture. `wglUseFontBitmaps`, `wglUseFontOutlines` and
+`wglSwapMultipleBuffers` are not there.
 
-`cargo test -p binlift --test windows_web` rebuilds two test programs and runs
-them in Node; on Windows it also compares one with what Windows itself does. It
+MIDI, also in streams, is played by a small synthesizer, so its instruments only
+resemble those of Windows. The converters of `msacm32` are those for PCM, A-law,
+mu-law and both kinds of ADPCM.
+
+Not there otherwise: `waveOut` and recording, DirectDraw but for asking about
+memory, GDI drawing, dialog boxes, game controllers and the network. Exceptions
+that a program raises end it. DirectShow says at once that a video is over.
+
+`cargo test -p binlift --test windows_web` rebuilds five test programs and runs
+them in Node; on Windows it also compares two with what Windows itself does. It
 is skipped where clang, LLVM's tools, Node or a built `win-web` are missing.
 
 ## Output folder

@@ -764,7 +764,7 @@ class Gpu {
     if (lighting) {
       lines.push(`var normal = vec3f(0.0);`);
       if (have.normal) {
-        lines.push(`let n = (u.view * (u.world * vec4f(${have.normal}.xyz, 0.0))).xyz; if (dot(n, n) > 0.0) { normal = normalize(n); }`);
+        lines.push(`let n = (u.view * (u.world * vec4f(${have.normal}.xyz, 0.0))).xyz; ${state(300) && !state(143) ? "normal = n;" : "if (dot(n, n) > 0.0) { normal = normalize(n); }"}`);
       }
       lines.push(`let md = ${from(145, "u.diffuse")}; let ms = ${from(146, "u.specular")};
         let ma = ${from(147, "u.ambient")}; let me = ${from(148, "u.emissive")};
@@ -785,14 +785,14 @@ class Gpu {
               let aim = normalize((u.view * vec4f(light.direction.xyz, 0.0)).xyz);
               let rho = dot(-to, aim);
               let cone = clamp((rho - light.spot.y) / max(light.spot.x - light.spot.y, 1e-6), 0.0, 1.0);
-              fade *= pow(cone, max(light.direction.w, 1e-6));
+              ${state(300) ? "if (rho < light.spot.y) { fade = 0.0; } else { fade *= pow(max(rho, 1e-6), light.direction.w); }" : "fade *= pow(cone, max(light.direction.w, 1e-6));"}
             }
           }
           ambient += light.ambient.rgb * fade;
           let facing = dot(normal, to);
           if (facing > 0.0) {
             diffuse += light.diffuse.rgb * facing * fade;
-            let half = normalize(to - normalize(eye + vec3f(0.0, 0.0, 1e-6)));
+            let half = normalize(to - ${state(300) ? "vec3f(0.0, 0.0, -1.0)" : "normalize(eye + vec3f(0.0, 0.0, 1e-6))"});
             shine += light.specular.rgb * pow(max(dot(normal, half), 0.0), max(u.misc.y, 1e-6)) * fade;
           }
         }

@@ -1016,7 +1016,7 @@ fn upload(p: &Piece, from: [u32; 6], target: &Piece, at: [u32; 3]) {
     flush_much();
 }
 
-fn flush_much() {
+pub fn flush_much() {
     if crate::d3d8::waiting() > 1 << 20 {
         flush();
     }
@@ -1027,7 +1027,7 @@ fn read_into(from: &Piece, to: &mut Piece) {
     let data = to.bytes();
     let (width, height) = (from.width.min(to.width), from.height.min(to.height));
     flush();
-    unsafe { host::blw_gpu_read(from.id, from.part(), width, height, to.format, data, to.pitch()) };
+    unsafe { host::blw_gpu_read(from.id, from.part(), 0, 0, width, height, to.format, data, to.pitch()) };
 }
 fn read_back(from: u32, to: u32) -> i32 {
     let (Some(a), Some(b)) = (piece(from).copied(), piece(to)) else { return INVALID };

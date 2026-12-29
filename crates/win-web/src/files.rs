@@ -177,6 +177,10 @@ fn open(path: &[u8], access: u32, disposition: u32) -> i64 {
     f.deleted.remove(&name);
     f.next += 4;
     file.written = access & 0x4000_0000 != 0 && (!exists || matches!(disposition, 2 | 5));
+    if file.written {
+        // It is there from now on, though what is in it is seen once it is closed.
+        f.saved.insert(name, Vec::new());
+    }
     f.open.insert(f.next, file);
     set_error(if exists && matches!(disposition, 2 | 4) { 183 } else { 0 });
     f.next
@@ -583,4 +587,87 @@ pub extern "C" fn x_GetDiskFreeSpaceA(_root: u32, per_cluster: u32, per_sector: 
     put(free, 1u32 << 21);
     put(all, 1u32 << 22);
     1
+}
+
+/// Put a file somewhere else, and with `leave`, not take it from where it was.
+fn place(from: u32, to: u32, fail: bool, leave: bool) -> i32 {
+    let (a, b) = (key(cstr(from)), key(cstr(to)));
+    let Some(mut file) = load(&a) else {
+        set_error(2);
+        return 0;
+    };
+    if fail && size(&b).is_some() {
+        set_error(183);
+        return 0;
+    }
+    if a == b {
+        return 1;
+    }
+    file.own();
+    file.name = b.clone();
+    files().deleted.remove(&b);
+    save(&file);
+    if !leave {
+        x_unlink(from);
+    }
+    1
+}
+//= i32 MoveFileA(path, path)
+#[no_mangle]
+pub extern "C" fn x_MoveFileA(from: u32, to: u32) -> i32 {
+    place(from, to, true, false)
+}
+//= i32 CopyFileA(path, path, i32)
+#[no_mangle]
+pub extern "C" fn x_CopyFileA(from: u32, to: u32, fail: i32) -> i32 {
+    place(from, to, fail != 0, true)
+}
+//= i32 SetFileAttributesA(path, i32) => 1
+
+//= i32 GetTempPathA(i32, ptr)
+#[no_mangle]
+pub extern "C" fn x_GetTempPathA(capacity: u32, to: u32) -> i32 {
+    let path = b"C:\\Users\\Player\\AppData\\Local\\Temp\\";
+    put_str(to, capacity, path);
+    path.len() as i32
+}
+//= i32 GetTempFileNameA(ptr, ptr, i32, ptr)
+#[no_mangle]
+pub extern "C" fn x_GetTempFileNameA(folder: u32, prefix: u32, number: u32, to: u32) -> i32 {
+    let folder = String::from_utf8_lossy(cstr(folder)).trim_end_matches('\\').to_string();
+    let prefix: String = String::from_utf8_lossy(cstr(prefix)).chars().take(3).collect();
+    let mut n = number & 0xffff;
+    loop {
+        let name = format!("{folder}\\{prefix}{:x}.tmp", if number == 0 { n + 1 } else { n });
+        if number != 0 || size(&key(name.as_bytes())).is_none() {
+            put_str(to, 260, name.as_bytes());
+            if number == 0 {
+                // It is there from now on, so that nobody else takes it.
+                files_saved(&key(name.as_bytes()), &[]);
+                n += 1;
+            }
+            return n as i32;
+        }
+        n += 1;
+    }
+}
+//= i32 OpenFile(ptr, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_OpenFile(path: u32, about: u32, how: u32) -> i32 {
+    let (access, disposition) = match (how & 3, how & 0x1000) {
+        (0, 0) => (0x8000_0000, 3),
+        (_, 0) => (0xc000_0000, 3),
+        _ => (0xc000_0000, 2),
+    };
+    let handle = open(cstr(path), access, disposition);
+    if about != 0 {
+        bytes(about, 136).fill(0);
+        write(about, 136u8);
+        write(about + 1, 1u8);
+        if handle == INVALID {
+            write(about + 2, last_error() as u16);
+        }
+        put_str(about + 8, 128, cstr(path));
+    }
+    handle as i32
 }

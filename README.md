@@ -81,8 +81,8 @@ later, Vulkan and networking are not there. The
 ### Windows programs in a browser
 
 `--web` turns a 32-bit Windows program into a page: the program becomes
-WebAssembly, Direct3D 8 and 9 are drawn with WebGPU and DirectSound is played
-with Web Audio.
+WebAssembly, Direct3D 8 and 9 and OpenGL are drawn with WebGPU, and DirectSound
+is played with Web Audio.
 
 ```bash
 rustup target add wasm32-unknown-unknown

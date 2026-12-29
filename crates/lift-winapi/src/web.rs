@@ -31,10 +31,22 @@ pub static WEB32: System = System {
         "win32-com", "com.rs", "COM's reference counts";
         "win32-d3d8", "d3d8.rs", "Direct3D 8 to WebGPU";
         "win32-d3d9", "d3d9.rs", "Direct3D 9 to WebGPU";
+        "win32-opengl", "gl.rs", "OpenGL 1.3 to WebGPU";
+        "win32-opengl-ask", "gl/ask.rs", "what OpenGL is asked of its state";
+        "win32-opengl-choose", "gl/choose.rs", "OpenGL's selection and feedback";
+        "win32-opengl-evaluate", "gl/evaluate.rs", "OpenGL's evaluators";
+        "win32-opengl-forms", "gl/forms.rs", "OpenGL's functions in the other types";
+        "win32-opengl-lists", "gl/lists.rs", "OpenGL's display lists";
+        "win32-opengl-pixels", "gl/pixels.rs", "OpenGL's pixels in the program's memory";
+        "win32-opengl-raster", "gl/raster.rs", "OpenGL's pictures without vertices";
         "win32-dsound", "dsound.rs", "DirectSound 8 to Web Audio";
         "win32-dinput", "dinput.rs", "DirectInput 8 in a browser";
         "win32-quartz", "quartz.rs", "COM's classes, and DirectShow that passes videos over";
         "win32-ddraw", "ddraw.rs", "DirectDraw 7 without pictures";
+        "win32-winmm", "winmm.rs", "winmm's timers";
+        "win32-mmio", "mmio.rs", "winmm's files of chunks";
+        "win32-midi", "midi.rs", "winmm's notes, by a synthesizer";
+        "win32-acm", "acm.rs", "msacm32's converters";
         "win32-net", "net.rs", "Sockets that reach nobody";
     },
     support: &[],

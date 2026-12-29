@@ -107,6 +107,8 @@ pub struct Thread {
     pub done: bool,
     pub code: u32,
     pub suspended: i32,
+    /// Whether the program made it, which ends with the last of these.
+    pub own: bool,
     /// The stack of the runtime's own code in this thread.
     stack: Vec<u8>,
 }
@@ -597,6 +599,7 @@ fn new_thread(start: u32, parameter: u32, suspended: bool) -> Thread {
         done: false,
         code: 259,
         suspended: suspended as i32,
+        own: true,
         stack: Vec::new(),
     }
 }
@@ -627,11 +630,27 @@ pub extern "C" fn bl_thread_main(id: u32) {
         tell_modules(2);
         let (start, parameter) = (current().start, current().parameter);
         let code = callback(cpu, start, &[parameter]);
-        tell_modules(3);
-        tls_callbacks(cpu, 3);
-        end_thread(code);
+        let _ = cpu;
+        finish(code);
     }
     leave();
+}
+
+/// Tell the program that this thread ends, and end it.
+fn finish(code: u32) {
+    tell_modules(3);
+    tls_callbacks(current().cpu, 3);
+    end_thread(code);
+    // The program ends with its last thread.
+    if core().threads.iter().all(|t| t.done || !t.own) {
+        crate::kernel::x_ExitProcess(code as i32);
+    }
+}
+/// The same from inside of it. Does not return.
+pub fn exit_thread(code: u32) {
+    finish(code);
+    leave();
+    unsafe { host::blw_halt() }
 }
 
 pub fn end_thread(code: u32) {

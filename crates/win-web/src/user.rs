@@ -24,6 +24,8 @@ struct Message {
     l: u32,
     time: u32,
     at: (i32, i32),
+    /// The thread that it is for if it is for no window.
+    thread: u32,
 }
 
 #[derive(Default)]
@@ -58,7 +60,7 @@ fn ticks() -> u32 {
 
 fn post(window: u32, message: u32, w: u32, l: u32) {
     let u = user();
-    let m = Message { window, message, w, l, time: ticks(), at: u.cursor };
+    let m = Message { window, message, w, l, time: ticks(), at: u.cursor, thread: 0 };
     // Only the newest movement of the mouse matters.
     if message == 0x200 {
         if let Some(last) = u.queue.back_mut().filter(|x| x.message == 0x200) {
@@ -465,7 +467,7 @@ fn take(to: u32, window: u32, first: u32, last: u32, remove: bool) -> bool {
     let thread = current().id;
     let u = user();
     let wanted = |m: &Message| {
-        let owner = u.windows.get(&m.window).map_or(thread, |w| w.thread);
+        let owner = if m.thread != 0 { m.thread } else { u.windows.get(&m.window).map_or(thread, |w| w.thread) };
         owner == thread
             && (window == 0 || m.window == window)
             && (first == 0 && last == 0 || (first..=last).contains(&m.message))
@@ -482,7 +484,7 @@ fn take(to: u32, window: u32, first: u32, last: u32, remove: bool) -> bool {
         if remove {
             u.quit = None;
         }
-        give(to, Message { window: 0, message: 0x12, w: code, l: 0, time: ticks(), at: u.cursor });
+        give(to, Message { window: 0, message: 0x12, w: code, l: 0, time: ticks(), at: u.cursor, thread });
         return true;
     }
     false
@@ -528,6 +530,18 @@ pub extern "C" fn x_SendMessageA(window: u32, message: u32, w: u32, l: u32) -> i
 #[no_mangle]
 pub extern "C" fn x_PostMessageA(window: u32, message: u32, w: u32, l: u32) -> i32 {
     post(window, message, w, l);
+    1
+}
+//= i32 PostThreadMessageA|PostThreadMessageW(i32, i32, i32, i32) = x_PostThreadMessageA
+#[no_mangle]
+pub extern "C" fn x_PostThreadMessageA(thread: u32, message: u32, w: u32, l: u32) -> i32 {
+    if !crate::core::core().threads.iter().any(|t| t.id == thread && !t.done) {
+        set_error(1444);
+        return 0;
+    }
+    let u = user();
+    u.queue.push_back(Message { window: 0, message, w, l, time: ticks(), at: u.cursor, thread });
+    changed();
     1
 }
 //= void PostQuitMessage(i32)
@@ -671,6 +685,94 @@ fn message_box(text: String, caption: String) -> i32 {
     unsafe { host::blw_alert(all.as_ptr(), all.len()) };
     1
 }
+//= i32 GetForegroundWindow|GetActiveWindow|GetFocus() = x_GetForegroundWindow
+#[no_mangle]
+pub extern "C" fn x_GetForegroundWindow() -> i32 {
+    main_window() as i32
+}
+//= i32 GetTopWindow(i32) => 0
+//= i32 GetWindow(i32, i32) => 0
+//= i32 IsWindow(i32)
+#[no_mangle]
+pub extern "C" fn x_IsWindow(window: u32) -> i32 {
+    user().windows.contains_key(&window) as i32
+}
+//= i32 GetWindowThreadProcessId(i32, ptr)
+#[no_mangle]
+pub extern "C" fn x_GetWindowThreadProcessId(window: u32, process: u32) -> i32 {
+    put(process, crate::kernel::x_GetCurrentProcessId());
+    user().windows.get(&window).map_or(0, |w| w.thread as i32)
+}
+//= i32 GetWindowTextA(i32, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_GetWindowTextA(_window: u32, to: u32, capacity: u32) -> i32 {
+    put_str(to, capacity, b"");
+    0
+}
+//= i32 CallWindowProcA(i32, i32, i32, i32, i32)
+#[no_mangle]
+pub extern "C" fn x_CallWindowProcA(procedure: u32, window: u32, message: u32, w: u32, l: u32) -> i32 {
+    if procedure == 0 {
+        return x_DefWindowProcA(window, message, w, l);
+    }
+    call(procedure, &[window, message, w, l]) as i32
+}
+//= i32 CloseWindow(i32) => 1
+//= i32 InvalidateRect(i32, ptr, i32) => 1
+//= i32 RegisterHotKey(i32, i32, i32, i32) => 1
+//= i32 UnregisterHotKey(i32, i32) => 1
+//= i32 LoadImageA(ptr, ptr, i32, i32, i32, i32) => 0
+// The clipboard is empty.
+//= i32 OpenClipboard(i32) => 0
+//= i32 CloseClipboard() => 1
+//= i32 GetClipboardData(i32) => 0
+//= i32 RegisterClipboardFormatA(ptr) => 49152
+
+//= i32 SetTextColor(i32, i32) => 0
+//= i32 SetBkColor(i32, i32) => 16777215
+//= i32 CreateSolidBrush(i32) => 1
+//= i32 CreateFontA(i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, ptr) => 1
+//= i32 GetDeviceCaps(i32, i32)
+#[no_mangle]
+pub extern "C" fn x_GetDeviceCaps(_dc: u32, what: u32) -> i32 {
+    match what {
+        8 => SCREEN.0,
+        10 => SCREEN.1,
+        12 => 32,
+        14 => 1,
+        24 => -1,
+        88 | 90 => 96,
+        116 => 60,
+        _ => 0,
+    }
+}
+
+/// The sizes of the screen that programs may ask for, with 16 and 32 bits.
+const SIZES: [(u32, u32); 8] =
+    [(640, 480), (800, 600), (1024, 768), (1152, 864), (1280, 720), (1280, 960), (1280, 1024), (1600, 1200)];
+//= i32 EnumDisplaySettingsA(ptr, i32, ptr)
+#[no_mangle]
+pub extern "C" fn x_EnumDisplaySettingsA(_device: u32, n: u32, to: u32) -> i32 {
+    // The last two are the mode that is set and the one that is kept.
+    let ((width, height), bits) = match n {
+        0xffff_fffe.. => ((SCREEN.0 as u32, SCREEN.1 as u32), 32),
+        n => match SIZES.get(n as usize / 2) {
+            Some(size) => (*size, if n % 2 == 0 { 16 } else { 32 }),
+            None => return 0,
+        },
+    };
+    bytes(to, 124).fill(0);
+    put_str(to, 32, b"WebGPU");
+    write(to + 32, 0x401u16);
+    write(to + 36, 156u16);
+    write(to + 40, 0x5c_0000u32);
+    for (at, v) in [(104, bits), (108, width), (112, height), (120, 60)] {
+        write(to + at, v);
+    }
+    1
+}
+//= i32 ChangeDisplaySettingsA(ptr, i32) => 0
+
 //= i32 MessageBoxA(i32, ptr, ptr, i32)
 #[no_mangle]
 pub extern "C" fn x_MessageBoxA(_window: u32, text: u32, caption: u32, _kind: u32) -> i32 {
@@ -838,4 +940,18 @@ pub extern "C" fn x_SHGetPathFromIDListW(list: u32, to: u32) -> i32 {
         write(to + 2 * i as u32, *c as u16);
     }
     1
+}
+//= i32 GetUserNameA(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_GetUserNameA(to: u32, size: u32) -> i32 {
+    put_str(to, read(size), b"Player");
+    write(size, 7u32);
+    1
+}
+//= i32 ShellExecuteA(i32, ptr, ptr, ptr, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_ShellExecuteA(_window: u32, _how: u32, file: u32, _with: u32, _folder: u32, _show: i32) -> i32 {
+    log(&format!("binlift: the program wanted to open {}", String::from_utf8_lossy(cstr(file))));
+    // No program is there for it.
+    31
 }

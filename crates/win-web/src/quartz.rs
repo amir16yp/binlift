@@ -91,20 +91,31 @@ pub extern "C" fn x_CoCreateInstance(class: u32, _outer: u32, _context: u32, iid
 pub extern "C" fn x_CoTaskMemFree(p: u32) {
     free(p);
 }
-//= i32 StringFromCLSID(ptr, ptr)
-#[no_mangle]
-pub extern "C" fn x_StringFromCLSID(id: u32, to: u32) -> i32 {
+/// The name of a number as wide characters, with the zero.
+fn spelled(id: u32) -> Vec<u16> {
     let b = bytes(id + 8, 8).to_vec();
     let text = format!(
         "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
         read::<u32>(id), read::<u16>(id + 4), read::<u16>(id + 6), b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]
     );
+    text.bytes().map(u16::from).chain([0]).collect()
+}
+//= i32 StringFromCLSID(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_StringFromCLSID(id: u32, to: u32) -> i32 {
     let out = alloc(78);
-    for (i, c) in text.bytes().enumerate() {
-        write(out + 2 * i as u32, c as u16);
-    }
+    spelled(id).into_iter().enumerate().for_each(|(i, c)| write(out + 2 * i as u32, c));
     write(to, out);
     0
+}
+//= i32 StringFromGUID2(ptr, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_StringFromGUID2(id: u32, to: u32, room: i32) -> i32 {
+    if room < 39 {
+        return 0;
+    }
+    spelled(id).into_iter().enumerate().for_each(|(i, c)| write(to + 2 * i as u32, c));
+    39
 }
 
 // ---- What a graph does ---------------------------------------------------------

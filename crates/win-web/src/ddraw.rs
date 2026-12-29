@@ -40,3 +40,15 @@ pub extern "C" fn x_IDirectDraw7_GetCaps(_this: u32, driver: u32, emulated: u32)
     }
     0
 }
+//= i32 DirectDrawEnumerateExA(i32, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_DirectDrawEnumerateExA(callback: u32, context: u32, _flags: u32) -> i32 {
+    // The one device: no identity, a description, a name, the context and no monitor.
+    let (description, name) = (alloc(24), alloc(8));
+    put_str(description, 24, b"Primary Display Driver");
+    put_str(name, 8, b"display");
+    call(callback, &[0, description, name, context, 0]);
+    free(description);
+    free(name);
+    0
+}
