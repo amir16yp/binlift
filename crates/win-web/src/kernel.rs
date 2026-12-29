@@ -81,6 +81,11 @@ pub extern "C" fn x_HeapFree(_heap: i64, _flags: u32, p: u32) -> i32 {
 #[no_mangle]
 pub extern "C" fn x_HeapReAlloc(_heap: i64, flags: u32, p: u32, size: u32) -> u32 {
     let old = if p == 0 { 0 } else { memory().size(p) };
+    // HEAP_REALLOC_IN_PLACE_ONLY: the caller goes on with the address it has.
+    if flags & 0x10 != 0 && (p == 0 || !memory().resize(p, size)) {
+        set_error(8);
+        return 0;
+    }
     let new = memory().realloc(p, size);
     if new != 0 && flags & 8 != 0 && size > old {
         bytes(new + old, size - old).fill(0);
@@ -94,9 +99,11 @@ pub extern "C" fn x_HeapSize(_heap: i64, _flags: u32, p: u32) -> i32 {
 }
 //= ptr VirtualAlloc(ptr, i32, i32, i32)
 #[no_mangle]
-pub extern "C" fn x_VirtualAlloc(at: u32, size: u32, _kind: u32, _protection: u32) -> u32 {
-    // Committing what was reserved gives the same address back.
+pub extern "C" fn x_VirtualAlloc(at: u32, size: u32, kind: u32, _protection: u32) -> u32 {
+    // Committing what was reserved gives the same address back, but it cannot
+    // be reserved a second time.
     if at != 0
+        && kind & 0x2000 == 0
         && memory().region(at).is_some_and(|(base, length)| at as u64 + size as u64 <= base as u64 + length as u64)
     {
         return at & !0xfff;
@@ -109,9 +116,19 @@ pub extern "C" fn x_VirtualAlloc(at: u32, size: u32, _kind: u32, _protection: u3
 }
 //= i32 VirtualFree(ptr, i32, i32)
 #[no_mangle]
-pub extern "C" fn x_VirtualFree(at: u32, _size: u32, kind: u32) -> i32 {
-    // Decommitting keeps the region.
-    (kind & 0x8000 == 0 || memory().release(at)) as i32
+pub extern "C" fn x_VirtualFree(at: u32, size: u32, kind: u32) -> i32 {
+    if kind & 0x8000 != 0 {
+        return memory().release(at) as i32;
+    }
+    // Decommitting keeps the region, but what is committed again is zero.
+    let Some((base, length)) = memory().region(at) else { return 0 };
+    let (from, to) = if size == 0 {
+        (base, base + length)
+    } else {
+        (at & !0xfff, (at.saturating_add(size).saturating_add(0xfff) & !0xfff).min(base + length))
+    };
+    bytes(from, to - from).fill(0);
+    1
 }
 //= i32 VirtualProtect(ptr, i32, i32, ptr)
 #[no_mangle]

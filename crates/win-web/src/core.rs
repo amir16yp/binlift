@@ -341,14 +341,23 @@ impl Memory {
         read(p - 4)
     }
 
+    /// Give the block at `p` another size without moving it, if there is room.
+    pub fn resize(&mut self, p: u32, size: u32) -> bool {
+        let class = read::<u32>(p - 8);
+        let room = if class < 11 { 32 << class } else { self.region(p - 8).map_or(0, |r| r.1) };
+        let fits = size as u64 + 8 <= room as u64;
+        if fits {
+            write(p - 4, size);
+        }
+        fits
+    }
+
     pub fn realloc(&mut self, p: u32, size: u32) -> u32 {
         if p == 0 {
             return self.malloc(size);
         }
-        let (class, old) = (read::<u32>(p - 8), self.size(p));
-        let room = if class < 11 { 32 << class } else { self.region(p - 8).map_or(0, |r| r.1) };
-        if size as u64 + 8 <= room as u64 {
-            write(p - 4, size);
+        let old = self.size(p);
+        if self.resize(p, size) {
             return p;
         }
         let new = self.malloc(size);
@@ -540,7 +549,11 @@ fn tls_callbacks(cpu: *mut State, reason: u32) {
 fn start_thread(index: usize) -> *mut State {
     let cpu = lift_x86::helpers::x86_state_new(0);
     let base = core().image_base;
-    let stack = memory().pages(0, 0x10_0000);
+    // The first thread has as much as the program's header asks for: games keep
+    // whole files on their stacks. Others get less, as each takes it at once.
+    let asked = read::<u32>(base + read::<u32>(base + 0x3c) + 24 + 72);
+    let size = if index == 0 { asked.clamp(0x10_0000, 0x200_0000).next_multiple_of(0x1_0000) } else { 0x10_0000 };
+    let stack = memory().pages(0, size);
     let teb = memory().pages(0, 0x10000);
     if stack == 0 || teb == 0 {
         die("binlift: no memory for a thread");
@@ -554,7 +567,7 @@ fn start_thread(index: usize) -> *mut State {
     };
     let id = core().threads[index].id;
     let s = unsafe { &mut *cpu };
-    s.gpr[4] = (stack + 0x10_0000 - 256) as u64;
+    s.gpr[4] = (stack + size - 256) as u64;
     s.budget = BUDGET;
     s.base[4] = teb as u64;
     // Windows programs have no part in descriptor tables: theirs is empty.
@@ -562,7 +575,7 @@ fn start_thread(index: usize) -> *mut State {
     s.sel = [0x23, 0x1b, 0x23, 0x23, 0x3b, 0];
     let peb = teb + 0x1000;
     write(teb, u32::MAX);
-    write(teb + 4, stack + 0x10_0000);
+    write(teb + 4, stack + size);
     write(teb + 8, stack);
     write(teb + 0x18, teb);
     write(teb + 0x20, 8u32);
