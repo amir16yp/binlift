@@ -716,6 +716,13 @@ pub fn module_list() -> Vec<(String, u32, u32)> {
 }
 
 /// The file name of the DLL that is at `handle`.
+/// The program or DLL that `at` is in: where it starts, and its size.
+pub fn image_of(at: u32) -> Option<(u32, u32)> {
+    let c = core();
+    let own = (c.image_base, c.image_size);
+    std::iter::once(own).chain(modules().iter().map(|m| (m.base, m.size))).find(|&(base, size)| at.wrapping_sub(base) < size)
+}
+
 pub fn module_file(handle: u32) -> Option<String> {
     let m = &modules()[module_at(handle)?];
     Some(String::from_utf8_lossy(cstr(m.name as usize as u32)).into_owned())

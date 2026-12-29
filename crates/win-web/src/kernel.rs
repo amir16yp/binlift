@@ -119,6 +119,29 @@ pub extern "C" fn x_VirtualProtect(_at: u32, _size: u32, _new: u32, old: u32) ->
     put(old, 4u32);
     1
 }
+/// Where the part of an image around `offset` ends, and how it is protected.
+fn section_of(image: u32, image_size: u32, offset: u32) -> (u32, u32) {
+    let headers = image + read::<u32>(image + 0x3c);
+    let first = headers + 24 + read::<u16>(headers + 20) as u32;
+    for i in 0..read::<u16>(headers + 6) as u32 {
+        let section = first + 40 * i;
+        let (size, start): (u32, u32) = (read(section + 8), read(section + 12));
+        let end = (start + size + 0xfff) & !0xfff;
+        if (start..end).contains(&offset) {
+            let flags: u32 = read(section + 36);
+            let protect = match (flags & 0x2000_0000 != 0, flags & 0x8000_0000 != 0) {
+                (false, false) => 2,
+                (false, true) => 4,
+                (true, false) => 0x20,
+                (true, true) => 0x40,
+            };
+            return (end, protect);
+        }
+    }
+    // The headers, or between sections.
+    (if offset < 0x1000 { 0x1000 } else { image_size }, 2)
+}
+
 //= i32 VirtualQuery(ptr, ptr, i32)
 #[no_mangle]
 pub extern "C" fn x_VirtualQuery(at: u32, to: u32, length: u32) -> i32 {
@@ -127,7 +150,15 @@ pub extern "C" fn x_VirtualQuery(at: u32, to: u32, length: u32) -> i32 {
         Some((base, size)) => (base, base + size - page, 0x1000u32),
         None => (0, 0x10000, 0x10000),
     };
-    let info = [page, base, 4, size, state, 4, 0x20000];
+    // The C library checks that the tables of `__try` are in an image.
+    let info = match rt::image_of(at) {
+        Some((image, image_size)) => {
+            let (end, protect) = section_of(image, image_size, page - image);
+            // PAGE_EXECUTE_WRITECOPY, as images are mapped, and MEM_IMAGE.
+            [page, image, 0x80, image + end - page, 0x1000, protect, 0x100_0000]
+        }
+        None => [page, base, 4, size, state, 4, 0x20000],
+    };
     for (i, v) in info.iter().enumerate().take(length as usize / 4) {
         write(to + 4 * i as u32, *v);
     }
