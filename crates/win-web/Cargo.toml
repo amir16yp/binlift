@@ -1,0 +1,15 @@
+[package]
+name = "win-web"
+description = "The Windows calls of a lifted 32-bit program, in a browser"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+
+# Empty on other targets, so the workspace builds everywhere.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+lift-x86.workspace = true
+
+[lints]
+workspace = true

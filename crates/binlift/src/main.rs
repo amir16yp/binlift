@@ -75,9 +75,14 @@ struct LiftArgs {
     #[arg(long, value_name = "FILE")]
     disc: Option<PathBuf>,
     /// Also make the program buildable for browsers, as WebAssembly (2D
-    /// consoles). `build` then builds that, into a folder
+    /// consoles and 32-bit Windows programs). `build` then builds that, into a
+    /// folder
     #[arg(long)]
     web: bool,
+    /// With --web, for a Windows program: a file, folder or pattern to bundle
+    /// besides those that the program names. Repeatable
+    #[arg(long, value_name = "PATH")]
+    include: Vec<String>,
     /// What a recompiled 2D or 3D console program shows its picture with; only
     /// this is built into it [default: wgpu]
     #[arg(long, value_enum, value_name = "NAME")]
@@ -87,7 +92,7 @@ struct LiftArgs {
     runtime: Option<PathBuf>,
     /// System that a Windows program is rebuilt for: `windows` keeps its calls,
     /// `macos` turns them into calls of macOS [default: this system]
-    #[arg(long, value_name = "SYSTEM", value_parser = ["windows", "macos"], default_value = if cfg!(target_os = "macos") { "macos" } else { "windows" }, hide_default_value = true)]
+    #[arg(long, value_name = "SYSTEM", value_parser = ["windows", "macos", "web"], default_value = if cfg!(target_os = "macos") { "macos" } else { "windows" }, hide_default_value = true)]
     to: String,
     /// Windows functions to turn into calls of that system: `all` or a
     /// comma-separated list of families (see `detect`). The program ends when it
@@ -147,7 +152,9 @@ fn add_firmware(path: &Path, bytes: &mut Vec<u8>) {
 fn run_lift(file: &Path, dir: &Path, name: &Path, args: &LiftArgs) -> Result<()> {
     let mut bytes = unpack::if_packed(read(file)?);
     let mut image = registry::load(&bytes)?;
-    let system = lift_winapi::system(&args.to).filter(|_| image.format == "PE");
+    // For a Windows program, --web is --to web.
+    let to = if args.web { "web" } else { &args.to };
+    let system = lift_winapi::system(to).filter(|_| image.format == "PE");
     if let Some(system) = system {
         bytes = binlift::rebase(bytes, system)?;
         image = registry::load(&bytes)?;
@@ -178,6 +185,7 @@ fn run_lift(file: &Path, dir: &Path, name: &Path, args: &LiftArgs) -> Result<()>
             Some(narrow) if l.image.isa == lift_core::Isa::X86 => narrow,
             _ => system,
         };
+        anyhow::ensure!(!(system.wide && system.prebuilt), "only 32-bit programs can be built for the web");
         if system.wide {
         l.lift_libraries(file, system, &options, &transforms)?;
         }
@@ -188,7 +196,10 @@ fn run_lift(file: &Path, dir: &Path, name: &Path, args: &LiftArgs) -> Result<()>
     l.backend = args.backend.unwrap_or_default();
     let named = database.as_ref().map(|d| d.apply(&mut l));
     let m = output::write(&l, dir, args.runtime.as_deref())?;
-    if args.web {
+    if l.port.as_ref().is_some_and(|p| p.system.prebuilt) {
+        binlift::bundle::collect(file, &bytes, &args.include, dir)?;
+    } else if args.web {
+        anyhow::ensure!(args.include.is_empty(), "--include is for Windows programs");
         let name = m.runtime.as_deref().context("this program has no runtime, so it cannot be built for the web")?;
         binlift::build::install_web(dir, name, &output::program_name(&m.title))?;
     }

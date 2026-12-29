@@ -1,0 +1,741 @@
+//! Memory, threads, computed calls, traps and the start of the program.
+
+use crate::host::{self, log};
+use lift_x86::state::State;
+
+/// The end of the program's memory, where the runtime's begins. The link must
+/// say the same (`--global-base`).
+pub const GUEST_END: u32 = 0x2000_0000;
+
+/// The replaced functions are at these addresses, sixteen bytes apart.
+pub const APIS: u32 = 0xfe00_0000;
+/// Methods of interfaces that are not written: interface and number.
+pub const MISSING: u32 = 0xfd00_0000;
+/// Callbacks return here.
+const RETURN: u32 = 0xffff_0000;
+const BUDGET: i32 = 200_000;
+
+pub type Lifted = unsafe extern "C" fn(*mut State);
+
+#[repr(C)]
+pub struct Api {
+    f: Option<Lifted>,
+    name: *const u8,
+}
+#[repr(C)]
+struct Entry {
+    key: u64,
+    f: Lifted,
+}
+#[repr(C)]
+struct DataRow {
+    to: u64,
+    length: u64,
+    bytes: *const u8,
+}
+#[repr(C)]
+struct Data {
+    count: u64,
+    rows: *const DataRow,
+}
+#[repr(C)]
+pub struct Program {
+    abi: u32,
+    zero: u32,
+    entry: u64,
+    table: *const Entry,
+    count: u64,
+    data: *const Data,
+}
+#[repr(C)]
+struct Import {
+    slot: u64,
+    value: *const u8,
+}
+
+extern "C" {
+    #[link_name = "bl.apis"]
+    static APIS_TABLE: [Api; 0];
+    #[link_name = "bl.api_count"]
+    static API_COUNT: u64;
+    #[link_name = "bl.imports"]
+    static IMPORTS: [Import; 0];
+    #[link_name = "bl.import_count"]
+    static IMPORT_COUNT: u64;
+    #[link_name = "bl.code"]
+    static CODE: [[u64; 2]; 0];
+    #[link_name = "bl.code_count"]
+    static CODE_COUNT: u64;
+    /// Where the image is, its size and its TLS directory.
+    #[link_name = "bl.image"]
+    static IMAGE: [u64; 3];
+}
+
+/// A thread of the program.
+pub struct Thread {
+    pub id: u32,
+    pub cpu: *mut State,
+    teb: u32,
+    pub start: u32,
+    pub parameter: u32,
+    pub done: bool,
+    pub code: u32,
+    pub suspended: i32,
+    /// The stack of the runtime's own code in this thread.
+    stack: Vec<u8>,
+}
+
+impl Thread {
+    /// Where the thread block is.
+    pub fn teb(&self) -> u32 {
+        self.teb
+    }
+}
+
+pub struct Core {
+    program: *const Program,
+    memory: Memory,
+    pub threads: Vec<Thread>,
+    current: usize,
+    pub image_base: u32,
+    pub image_size: u32,
+}
+
+/// The state of the runtime, which only the thread with the lock touches. No
+/// reference to it may be kept over a call into the program or a wait.
+macro_rules! global {
+    ($name:ident: $type:ty = $value:expr) => {{
+        static mut $name: Option<$type> = None;
+        #[allow(static_mut_refs, clippy::macro_metavars_in_unsafe)]
+        unsafe {
+            $name.get_or_insert_with(|| $value)
+        }
+    }};
+}
+pub(crate) use global;
+
+pub fn core() -> &'static mut Core {
+    global!(CORE: Core = Core {
+        program: std::ptr::null(),
+        memory: Memory::new(),
+        threads: Vec::new(),
+        current: 0,
+        image_base: 0,
+        image_size: 0,
+    })
+}
+
+pub fn die(message: &str) -> ! {
+    log(message);
+    unsafe {
+        host::blw_alert(message.as_ptr(), message.len());
+        host::blw_exit(70);
+    }
+    ::core::arch::wasm32::unreachable()
+}
+
+// ---- Guest memory ------------------------------------------------------------
+
+pub fn read<T: Copy>(a: u32) -> T {
+    assert!(a != 0, "the program passed a null pointer");
+    unsafe { std::ptr::read_unaligned(a as usize as *const T) }
+}
+
+pub fn write<T>(a: u32, v: T) {
+    assert!(a != 0, "the program passed a null pointer");
+    unsafe { std::ptr::write_unaligned(a as usize as *mut T, v) }
+}
+
+/// Write unless the program gave no place for it.
+pub fn put<T>(a: u32, v: T) {
+    if a != 0 {
+        write(a, v);
+    }
+}
+
+pub fn bytes<'a>(a: u32, len: u32) -> &'a mut [u8] {
+    if len == 0 {
+        return &mut [];
+    }
+    assert!(a != 0, "the program passed a null pointer");
+    unsafe { std::slice::from_raw_parts_mut(a as usize as *mut u8, len as usize) }
+}
+
+/// A zero-terminated string.
+pub fn cstr<'a>(a: u32) -> &'a [u8] {
+    if a == 0 {
+        return &[];
+    }
+    let mut n = 0;
+    while read::<u8>(a + n) != 0 {
+        n += 1;
+    }
+    bytes(a, n)
+}
+
+/// Write a string with its zero into a buffer of `capacity`, cut if need be.
+pub fn put_str(to: u32, capacity: u32, s: &[u8]) {
+    if to == 0 || capacity == 0 {
+        return;
+    }
+    let n = s.len().min(capacity as usize - 1);
+    bytes(to, n as u32).copy_from_slice(&s[..n]);
+    write(to + n as u32, 0u8);
+}
+
+/// Pages come in units of 64 KiB, as `VirtualAlloc` gives them out, and small
+/// blocks in sizes of powers of two, each with its size in the eight bytes
+/// before it.
+pub struct Memory {
+    /// For each unit, how many the region that begins there has, -1 inside one.
+    units: Vec<i32>,
+    freed: [Vec<u32>; 12],
+    chunk: u32,
+    chunk_end: u32,
+}
+
+const UNIT: u32 = 0x10000;
+
+impl Memory {
+    fn new() -> Memory {
+        let mut units = vec![0; (GUEST_END / UNIT) as usize];
+        units[0] = 1;
+        Memory { units, freed: Default::default(), chunk: 0, chunk_end: 0 }
+    }
+
+    /// Pages at `at`, or anywhere from the top if 0. Zeroed. 0 if there are none.
+    pub fn pages(&mut self, at: u32, size: u32) -> u32 {
+        let n = (size as u64 + (at % UNIT) as u64).div_ceil(UNIT as u64) as usize;
+        if n == 0 || n > self.units.len() {
+            return 0;
+        }
+        let from = if at != 0 {
+            let from = (at / UNIT) as usize;
+            if (from..from + n).any(|i| i >= self.units.len() || self.units[i] != 0) {
+                return 0;
+            }
+            from
+        } else {
+            let (mut run, mut i) = (0, self.units.len());
+            while run < n {
+                if i == 1 {
+                    return 0;
+                }
+                i -= 1;
+                run = if self.units[i] != 0 { 0 } else { run + 1 };
+            }
+            i
+        };
+        self.units[from] = n as i32;
+        self.units[from + 1..from + n].fill(-1);
+        let address = from as u32 * UNIT;
+        bytes(address, n as u32 * UNIT).fill(0);
+        address
+    }
+
+    pub fn release(&mut self, a: u32) -> bool {
+        let i = (a / UNIT) as usize;
+        if i == 0 || i >= self.units.len() || self.units[i] <= 0 {
+            return false;
+        }
+        let n = self.units[i] as usize;
+        self.units[i..i + n].fill(0);
+        true
+    }
+
+    /// The region that holds `a`: its start and size.
+    pub fn region(&self, a: u32) -> Option<(u32, u32)> {
+        let mut i = (a / UNIT) as usize;
+        if i == 0 || i >= self.units.len() || self.units[i] == 0 {
+            return None;
+        }
+        while self.units[i] < 0 {
+            i -= 1;
+        }
+        Some((i as u32 * UNIT, self.units[i] as u32 * UNIT))
+    }
+
+    pub fn malloc(&mut self, size: u32) -> u32 {
+        if size > GUEST_END {
+            return 0;
+        }
+        let class = (0..11).find(|&c| (32 << c) >= size + 8).unwrap_or(11);
+        let header = if class == 11 {
+            self.pages(0, size + 8)
+        } else if let Some(h) = self.freed[class as usize].pop() {
+            h
+        } else {
+            let block = 32 << class;
+            if self.chunk_end - self.chunk < block {
+                self.chunk = self.pages(0, 1 << 20);
+                self.chunk_end = if self.chunk == 0 { 0 } else { self.chunk + (1 << 20) };
+                if self.chunk == 0 {
+                    return 0;
+                }
+            }
+            self.chunk += block;
+            self.chunk - block
+        };
+        if header == 0 {
+            return 0;
+        }
+        write(header, class);
+        write(header + 4, size);
+        header + 8
+    }
+
+    pub fn free(&mut self, p: u32) {
+        if !(UNIT..GUEST_END).contains(&p) {
+            return;
+        }
+        match read::<u32>(p - 8) {
+            11 => {
+                self.release(p - 8);
+            }
+            class if class < 11 => self.freed[class as usize].push(p - 8),
+            _ => log(&format!("binlift: freeing {p:#x}, which was not allocated")),
+        }
+    }
+
+    pub fn size(&self, p: u32) -> u32 {
+        read(p - 4)
+    }
+
+    pub fn realloc(&mut self, p: u32, size: u32) -> u32 {
+        if p == 0 {
+            return self.malloc(size);
+        }
+        let (class, old) = (read::<u32>(p - 8), self.size(p));
+        let room = if class < 11 { 32 << class } else { self.region(p - 8).map_or(0, |r| r.1) };
+        if size as u64 + 8 <= room as u64 {
+            write(p - 4, size);
+            return p;
+        }
+        let new = self.malloc(size);
+        if new != 0 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(p as usize as *const u8, new as usize as *mut u8, old.min(size) as usize)
+            };
+            self.free(p);
+        }
+        new
+    }
+}
+
+/// Zeroed memory that the program may be given.
+pub fn alloc(size: u32) -> u32 {
+    let p = core().memory.malloc(size.max(1));
+    if p == 0 {
+        die("binlift: the program's memory is full");
+    }
+    bytes(p, size).fill(0);
+    p
+}
+
+pub fn free(p: u32) {
+    core().memory.free(p);
+}
+
+pub fn memory() -> &'static mut Memory {
+    &mut core().memory
+}
+
+// ---- What the lifted code and the marshalling call ----------------------------
+
+fn api_table() -> &'static [Api] {
+    unsafe { std::slice::from_raw_parts(std::ptr::addr_of!(APIS_TABLE).cast(), API_COUNT as usize) }
+}
+
+fn api_name(n: usize) -> &'static str {
+    let p = api_table()[n].name as usize as u32;
+    std::str::from_utf8(cstr(p)).unwrap_or("?")
+}
+
+/// The address of a replaced function by name, as the program may call it.
+pub fn named(name: &str) -> u32 {
+    let found = api_table().iter().enumerate().position(|(n, a)| a.f.is_some() && api_name(n) == name);
+    found.map_or(0, |n| APIS + 16 * n as u32)
+}
+
+#[export_name = "bl32.host"]
+pub extern "C" fn host_of(a: u32) -> u32 {
+    a
+}
+
+#[export_name = "bl32.guest"]
+pub extern "C" fn guest_of(p: u32) -> u32 {
+    let table = api_table().as_ptr() as usize as u32;
+    let index = p.wrapping_sub(table) / std::mem::size_of::<Api>() as u32;
+    if p >= table && (index as usize) < api_table().len() {
+        APIS + 16 * index
+    } else {
+        p
+    }
+}
+
+#[export_name = "bl.result"]
+pub extern "C" fn result(r: i32) -> i32 {
+    if r != 0 {
+        set_error(31);
+    }
+    (r == 0) as i32
+}
+
+#[export_name = "bl.free"]
+pub extern "C" fn free_converted(p: u32) {
+    free(p);
+}
+
+fn narrow_wide(a: u32) -> u32 {
+    if a < 0x10000 {
+        return a;
+    }
+    let units: Vec<u16> = (0..).map(|i| read::<u16>(a + 2 * i)).take_while(|&c| c != 0).collect();
+    let s = String::from_utf16_lossy(&units);
+    let p = alloc(s.len() as u32 + 1);
+    bytes(p, s.len() as u32).copy_from_slice(s.as_bytes());
+    p
+}
+
+#[export_name = "bl.narrow"]
+pub extern "C" fn narrow(a: u32) -> u32 {
+    narrow_wide(a)
+}
+
+#[export_name = "bl.wpath"]
+pub extern "C" fn wide_path(a: u32) -> u32 {
+    narrow_wide(a)
+}
+
+/// Paths stay as Windows writes them: the files are the runtime's own.
+#[export_name = "bl.path"]
+pub extern "C" fn path(a: u32) -> u32 {
+    if a < 0x10000 {
+        return a;
+    }
+    let s = cstr(a);
+    let p = alloc(s.len() as u32 + 1);
+    bytes(p, s.len() as u32).copy_from_slice(s);
+    p
+}
+
+pub fn set_error(code: u32) {
+    let teb = current().teb;
+    write(teb + 0x34, code);
+}
+
+pub fn last_error() -> u32 {
+    read(current().teb + 0x34)
+}
+
+// ---- Threads -----------------------------------------------------------------
+
+pub fn current() -> &'static mut Thread {
+    let c = core();
+    &mut c.threads[c.current]
+}
+
+fn now_running(id: u32) {
+    let c = core();
+    if let Some(i) = c.threads.iter().position(|t| t.id == id) {
+        c.current = i;
+    }
+}
+
+#[export_name = "bl.enter"]
+pub extern "C" fn enter() {
+    let id = unsafe { host::blw_lock() };
+    now_running(id);
+}
+
+#[export_name = "bl.leave"]
+pub extern "C" fn leave() {
+    unsafe { host::blw_unlock() }
+}
+
+/// Let others run until something changes, or for `milliseconds` (for ever if
+/// negative).
+pub fn wait(milliseconds: f64) {
+    let id = unsafe { host::blw_wait(milliseconds) };
+    now_running(id);
+}
+
+pub fn changed() {
+    unsafe { host::blw_signal() }
+}
+
+pub fn yield_now() {
+    if core().threads.iter().filter(|t| !t.done).count() > 1 {
+        leave();
+        enter();
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn blrt_tick(cpu: *mut State) {
+    (*cpu).budget = BUDGET;
+    yield_now();
+}
+
+fn tls() -> Option<[u32; 6]> {
+    let at = unsafe { IMAGE[2] } as u32;
+    (at != 0).then(|| read(at))
+}
+
+/// Reason 1: process start, 2: thread start, 3: its end.
+fn tls_callbacks(cpu: *mut State, reason: u32) {
+    let Some(d) = tls().filter(|d| d[3] != 0) else { return };
+    let base = core().image_base;
+    for i in 0.. {
+        let f = read::<u32>(d[3] + 4 * i);
+        if f == 0 {
+            break;
+        }
+        callback(cpu, f, &[base, reason, 0]);
+    }
+}
+
+/// The CPU state, stack, thread block and thread-local variables of the thread
+/// that is about to run, at `index`.
+fn start_thread(index: usize) -> *mut State {
+    let cpu = lift_x86::helpers::x86_state_new(0);
+    let base = core().image_base;
+    let stack = memory().pages(0, 0x10_0000);
+    let teb = memory().pages(0, 0x10000);
+    if stack == 0 || teb == 0 {
+        die("binlift: no memory for a thread");
+    }
+    static mut NO_DESCRIPTORS: u32 = 0;
+    let descriptors = unsafe {
+        if NO_DESCRIPTORS == 0 {
+            NO_DESCRIPTORS = memory().pages(0, 0x10000);
+        }
+        NO_DESCRIPTORS
+    };
+    let id = core().threads[index].id;
+    let s = unsafe { &mut *cpu };
+    s.gpr[4] = (stack + 0x10_0000 - 256) as u64;
+    s.budget = BUDGET;
+    s.base[4] = teb as u64;
+    // Windows programs have no part in descriptor tables: theirs is empty.
+    s.system.gdtr.base = descriptors as u64;
+    s.sel = [0x23, 0x1b, 0x23, 0x23, 0x3b, 0];
+    let peb = teb + 0x1000;
+    write(teb, u32::MAX);
+    write(teb + 4, stack + 0x10_0000);
+    write(teb + 8, stack);
+    write(teb + 0x18, teb);
+    write(teb + 0x20, 8u32);
+    write(teb + 0x24, id);
+    write(teb + 0x30, peb);
+    write(peb + 8, base);
+    if let Some(d) = tls() {
+        write(d[2], 0u32);
+        let length = d[1] - d[0];
+        let block = alloc(length + d[4] + 16);
+        bytes(block, length).copy_from_slice(bytes(d[0], length));
+        let array = alloc(256);
+        write(array, block);
+        write(teb + 0x2c, array);
+    }
+    let t = &mut core().threads[index];
+    t.cpu = cpu;
+    t.teb = teb;
+    cpu
+}
+
+fn new_thread(start: u32, parameter: u32, suspended: bool) -> Thread {
+    static mut NEXT: u32 = 4;
+    let id = unsafe {
+        NEXT += 4;
+        NEXT - 4
+    };
+    Thread {
+        id,
+        cpu: std::ptr::null_mut(),
+        teb: 0,
+        start,
+        parameter,
+        done: false,
+        code: 259,
+        suspended: suspended as i32,
+        stack: Vec::new(),
+    }
+}
+
+/// Start a thread of the program; returns its id.
+pub fn spawn(start: u32, parameter: u32, suspended: bool) -> u32 {
+    let mut t = new_thread(start, parameter, suspended);
+    t.stack = vec![0; 1 << 20];
+    let top = (t.stack.as_mut_ptr() as usize + t.stack.len()) & !15;
+    let id = t.id;
+    core().threads.push(t);
+    unsafe { host::blw_spawn(id, top as *mut u8) };
+    id
+}
+
+/// What a new worker calls, on the stack that was made for it.
+#[no_mangle]
+pub extern "C" fn bl_thread_main(id: u32) {
+    enter();
+    now_running(id);
+    while current().suspended > 0 && !current().done {
+        wait(-1.0);
+    }
+    if !current().done {
+        let index = core().current;
+        let cpu = start_thread(index);
+        tls_callbacks(cpu, 2);
+        let (start, parameter) = (current().start, current().parameter);
+        let code = callback(cpu, start, &[parameter]);
+        tls_callbacks(cpu, 3);
+        end_thread(code);
+    }
+    leave();
+}
+
+pub fn end_thread(code: u32) {
+    let t = current();
+    t.done = true;
+    t.code = code;
+    changed();
+}
+
+// ---- Running -----------------------------------------------------------------
+
+fn find(at: u32) -> Option<Lifted> {
+    let p = unsafe { &*core().program };
+    let table = unsafe { std::slice::from_raw_parts(p.table, p.count as usize) };
+    table.binary_search_by_key(&(at as u64), |e| e.key).ok().map(|i| table[i].f)
+}
+
+/// Run from the program counter until it is `until`. The lifted code calls this
+/// for computed calls.
+#[no_mangle]
+pub unsafe extern "C" fn blrt_call_indirect(cpu: *mut State, until: u64) {
+    loop {
+        let at = (*cpu).rip as u32;
+        if at == until as u32 {
+            return;
+        }
+        let n = at.wrapping_sub(APIS) / 16;
+        if at >= APIS && (n as usize) < api_table().len() {
+            match api_table()[n as usize].f {
+                Some(f) => f(cpu),
+                None => die(&format!(
+                    "binlift: the program called {}, which is not written for the web",
+                    api_name(n as usize)
+                )),
+            }
+            continue;
+        }
+        if (MISSING..APIS).contains(&at) {
+            die(&crate::com::missing(at - MISSING));
+        }
+        match find(at) {
+            Some(f) => f(cpu),
+            None => {
+                let code = std::slice::from_raw_parts(std::ptr::addr_of!(CODE).cast::<[u64; 2]>(), CODE_COUNT as usize);
+                let missed = code.iter().any(|r| (r[0]..r[1]).contains(&(at as u64)));
+                let esp = (*cpu).gpr[4] as u32;
+                let back = if esp != 0 { read::<u32>(esp) } else { 0 };
+                die(&if missed {
+                    format!("binlift: the lifter missed the code at {at:#x} (called from before {back:#x})")
+                } else {
+                    format!("binlift: the program jumped to {at:#x}, where nothing is (called from before {back:#x})")
+                });
+            }
+        }
+    }
+}
+
+/// Call a `stdcall` function of the program.
+pub fn callback(cpu: *mut State, f: u32, arguments: &[u32]) -> u32 {
+    let s = unsafe { &mut *cpu };
+    let (esp, eip, depth) = (s.gpr[4] as u32, s.rip, s.depth);
+    s.depth = 0;
+    let top = ((esp - 64) & !15) - 32;
+    write(top, RETURN);
+    for (i, a) in arguments.iter().enumerate() {
+        write(top + 4 + 4 * i as u32, *a);
+    }
+    s.gpr[4] = top as u64;
+    s.rip = f as u64;
+    unsafe { blrt_call_indirect(cpu, RETURN as u64) };
+    s.gpr[4] = esp as u64;
+    s.rip = eip;
+    s.depth = depth;
+    s.gpr[0] as u32
+}
+
+/// Call a function of the program in this thread.
+pub fn call(f: u32, arguments: &[u32]) -> u32 {
+    callback(current().cpu, f, arguments)
+}
+
+// ---- Traps -------------------------------------------------------------------
+
+fn trapped(cpu: *mut State, what: &str, n: i32) -> ! {
+    die(&format!("binlift: {what} {n:#x} at {:#x}", unsafe { (*cpu).rip }))
+}
+
+macro_rules! traps {
+    ($($name:ident $what:literal;)*) => {$(
+        #[no_mangle]
+        pub extern "C" fn $name(cpu: *mut State, n: i32) {
+            trapped(cpu, $what, n)
+        }
+    )*};
+}
+traps! {
+    x86_int "unhandled interrupt";
+    x86_fault "unhandled CPU fault";
+    x86_undefined "undefined instruction";
+    x86_halt "HLT";
+    x86_syscall "direct system call";
+    x86_vmx "virtualization instruction";
+}
+
+#[no_mangle]
+pub extern "C" fn x86_in(cpu: *mut State, port: i32, _bytes: i32) -> u64 {
+    trapped(cpu, "port access", port)
+}
+
+#[no_mangle]
+pub extern "C" fn x86_out(cpu: *mut State, port: i32, _bytes: i32, _value: i32) {
+    trapped(cpu, "port access", port)
+}
+
+// ---- Start -------------------------------------------------------------------
+
+#[no_mangle]
+pub unsafe extern "C" fn blrt_main(program: *const Program, _argc: i32, _argv: u32) -> i32 {
+    std::panic::set_hook(Box::new(|p| {
+        let message = format!("binlift: {p}");
+        log(&message);
+        host::blw_alert(message.as_ptr(), message.len());
+    }));
+    // The lock is the thread's before there is a state to guard.
+    host::blw_lock();
+    let c = core();
+    c.program = program;
+    c.image_base = IMAGE[0] as u32;
+    c.image_size = IMAGE[1] as u32;
+    if c.image_base as u64 + c.image_size as u64 > GUEST_END as u64 || c.memory.pages(c.image_base, c.image_size) == 0 {
+        die(&format!("binlift: the program cannot be at {:#x}", c.image_base));
+    }
+    let data = &*(*program).data;
+    for row in std::slice::from_raw_parts(data.rows, data.count as usize) {
+        std::ptr::copy(row.bytes, row.to as u32 as usize as *mut u8, row.length as usize);
+    }
+    let imports = std::slice::from_raw_parts(std::ptr::addr_of!(IMPORTS).cast::<Import>(), IMPORT_COUNT as usize);
+    for i in imports {
+        write(i.slot as u32, guest_of(i.value as usize as u32));
+    }
+    c.threads.push(new_thread(0, 0, false));
+    let cpu = start_thread(0);
+    tls_callbacks(cpu, 1);
+    let code = callback(cpu, (*program).entry as u32, &[]);
+    host::blw_exit(code as i32);
+    0
+}

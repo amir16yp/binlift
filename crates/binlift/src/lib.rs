@@ -1,6 +1,7 @@
 //! The pipeline: detect, load, observe if necessary, discover, optionally transform, emit, build.
 
 pub mod build;
+pub mod bundle;
 pub mod disc;
 mod facts;
 mod interpret;

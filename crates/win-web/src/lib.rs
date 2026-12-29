@@ -1,0 +1,29 @@
+//! What a lifted 32-bit Windows program needs in a browser: the program's
+//! memory, a CPU state and a stack per thread, computed calls, and the Windows
+//! functions it imports.
+//!
+//! A guest address is an address of the WebAssembly memory. The program has the
+//! first [`GUEST_END`] bytes; the runtime's own data, stack and heap are above,
+//! where the link puts them. The page and its workers are in
+//! `binlift/templates/winweb/`.
+//!
+//! One thread at a time runs lifted code, as on macOS, so the runtime's state
+//! needs no locks of its own. Each guest thread is a web worker with its own
+//! instance of the module on the same memory.
+#![cfg(target_arch = "wasm32")]
+// These are what lifted code calls: the signatures are Windows', and addresses
+// are the program's.
+#![allow(clippy::missing_safety_doc, clippy::not_unsafe_ptr_arg_deref, clippy::too_many_arguments)]
+
+mod com;
+pub mod core;
+mod d3d8;
+mod dinput;
+mod dsound;
+mod files;
+mod host;
+mod kernel;
+mod text;
+mod user;
+
+pub use crate::core::GUEST_END;

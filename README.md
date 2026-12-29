@@ -28,7 +28,9 @@ years rewriting the program by hand. binlift automates a middle way:
   use function and variable names from published disassemblies.
 - **Change it.** Edit the lifted code or the extracted data, and rebuild.
 - **Move it.** The same lifted game can be built for the desktop or, for 2D
-  consoles, for the browser. Windows programs can be rebuilt for macOS.
+  consoles, for the browser. Windows programs can be rebuilt for macOS, and,
+  experimentally, 32-bit ones that use Direct3D 8
+  [for the browser](docs/REFERENCE.md#windows-programs-in-a-browser).
 
 ## What works
 

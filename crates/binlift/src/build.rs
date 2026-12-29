@@ -339,6 +339,39 @@ cp "$root"/page/* "$output"/"#
     write_shell(&dir.join("build-web.sh"), &script.fill(&template, &fixed))
 }
 
+/// The page that runs a Windows program in a browser.
+const WINWEB_PAGE: [(&str, &str); 6] = [
+    ("index.html", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/templates/winweb/index.html"))),
+    ("page.js", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/templates/winweb/page.js"))),
+    ("worker.js", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/templates/winweb/worker.js"))),
+    ("audio.js", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/templates/winweb/audio.js"))),
+    ("gpu.js", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/templates/winweb/gpu.js"))),
+    ("sw.js", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/templates/winweb/sw.js"))),
+];
+const WINWEB_SH: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/templates/winweb/build-web.sh"));
+
+/// The runtime, the page and the script that build a Windows program for the
+/// browser.
+pub fn install_web_port(dir: &Path, program: &str, custom: Option<&Path>) -> Result<()> {
+    const TARGET: &str = "wasm32-unknown-unknown";
+    const FILE: &str = "libwin_web.a";
+    let from = match custom {
+        Some(p) => p.to_path_buf(),
+        None => ["release", "debug"]
+            .iter()
+            .find_map(|profile| find_runtime(&format!("{TARGET}/{profile}/{FILE}")).ok())
+            .with_context(|| {
+                format!("the {TARGET} {FILE} is not built; run `cargo build --release -p win-web --target {TARGET}`")
+            })?,
+    };
+    add_runtime(dir, &from, "", &format!("web-{FILE}"))?;
+    fs::create_dir_all(dir.join("page"))?;
+    for (file, text) in WINWEB_PAGE {
+        fs::write(dir.join("page").join(file), text.replace("@NAME@", program))?;
+    }
+    write_shell(&dir.join("build-web.sh"), WINWEB_SH)
+}
+
 /// Add the runtime library `name` and the build scripts for every system.
 /// `program` names the executable to build; `custom` replaces the bundled runtime.
 pub fn install(dir: &Path, name: &str, program: &str, custom: Option<&Path>, backend: Backend) -> Result<()> {

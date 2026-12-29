@@ -20,6 +20,7 @@
 pub mod identity;
 mod marshal;
 pub mod macos;
+pub mod web;
 
 use lift_analysis::transform::Context;
 use lift_analysis::Transform;
@@ -34,6 +35,9 @@ pub struct System {
     /// process's: what is declared there has been written for them.
     pub narrow: Option<&'static System>,
     pub wide: bool,
+    /// Whether the functions come in a library that is built already, so that
+    /// nothing is put beside the lifted code.
+    pub prebuilt: bool,
     /// Families that others are written on: compiled, but the program cannot
     /// call them.
     support: &'static [Family],
@@ -49,7 +53,7 @@ pub struct System {
     substitutions: fn(&str) -> &'static [(&'static str, &'static str)],
 }
 
-pub static SYSTEMS: [&System; 1] = [&macos::MACOS];
+pub static SYSTEMS: [&System; 2] = [&macos::MACOS, &web::WEB];
 
 pub fn system(name: &str) -> Option<&'static System> {
     SYSTEMS.iter().copied().find(|s| s.name == name)
@@ -485,6 +489,9 @@ impl Port {
 
     /// Modules to put beside the lifted code: file name and text.
     pub fn support(&self) -> Vec<(String, String)> {
+        if self.system.prebuilt {
+            return Vec::new();
+        }
         let core = if self.system.wide {
             vec![("core", "ll", self.system.core.to_string())]
         } else {
@@ -531,7 +538,7 @@ impl Port {
     /// Fit the emitted modules, the first of which has the entry point.
     pub fn adapt(&self, image: &Image, modules: &mut [String]) {
         let apis: Vec<Api> = self.families.iter().flat_map(|f| f.apis()).collect();
-        modules[0] += &tables(image, &self.libraries, apis.clone(), &self.identity, self.system.wide);
+        modules[0] += &tables(image, &self.libraries, apis.clone(), &self.identity, self.system);
         let take = if self.system.wide { marshal::take_arguments } else { marshal::take_arguments32 };
         let apis: BTreeMap<String, Api> = apis.into_iter().map(|a| (a.symbol(), a)).collect();
         for m in &mut modules[1..] {
@@ -585,7 +592,8 @@ impl Port {
 
 /// What the core needs to know about the program: where its code was, what goes
 /// into the import table, and every function by name.
-fn tables(image: &Image, libraries: &[Library], apis: Vec<Api>, identity: &str, wide: bool) -> String {
+fn tables(image: &Image, libraries: &[Library], apis: Vec<Api>, identity: &str, system: &System) -> String {
+    let wide = system.wide;
     let mut externs = BTreeMap::new();
     let mut out = String::from("\n; The functions that replace those of Windows.\n");
     let mut strings = String::new();
@@ -648,7 +656,7 @@ fn tables(image: &Image, libraries: &[Library], apis: Vec<Api>, identity: &str, 
     let limit = headers.as_ref().map_or(u64::MAX, |pe| base + pe.size_of_image as u64);
     let end = image.segments.iter().filter(|s| s.addr < limit).map(|s| s.range().end).max().unwrap_or(base);
     // Where the process has the image: for 32 bits, inside the guest's window.
-    let window = if wide { 0 } else { macos::WINDOW };
+    let window = if wide { 0 } else { system.base };
     let tls = headers.and_then(|pe| pe.directory(pe::directory::TLS)).map_or(0, |d| window + base + d.0 as u64);
     let _ = write!(
         out,

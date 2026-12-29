@@ -1,0 +1,56 @@
+//! The browser: what 32-bit programs import is in the runtime library `win-web`,
+//! whose sources declare it as the families of other systems do.
+
+use crate::{Family, System};
+
+macro_rules! families {
+    ($($name:literal, $file:literal, $what:literal;)*) => {
+        &[$(Family {
+            name: $name,
+            what: $what,
+            source: include_str!(concat!("../../win-web/src/", $file)),
+            shares: "",
+            links: "",
+            group: "",
+        },)*]
+    };
+}
+
+pub static WEB32: System = System {
+    name: "web",
+    narrow: None,
+    wide: false,
+    prebuilt: true,
+    core: "",
+    header: ("", ""),
+    families: families! {
+        "win32-kernel", "kernel.rs", "kernel32 in a browser";
+        "win32-files", "files.rs", "files in a browser";
+        "win32-text", "text.rs", "text in a browser";
+        "win32-user", "user.rs", "user32, gdi32, shell32 and advapi32 in a browser";
+        "win32-com", "com.rs", "COM's reference counts";
+        "win32-d3d8", "d3d8.rs", "Direct3D 8 to WebGPU";
+        "win32-dsound", "dsound.rs", "DirectSound 8 to Web Audio";
+        "win32-dinput", "dinput.rs", "DirectInput 8 in a browser";
+    },
+    support: &[],
+    // A guest address is an address of the WebAssembly memory.
+    base: 0,
+    links: "",
+    substitutions: |_| &[],
+};
+
+/// What `--to web` names: there are 32-bit programs only.
+pub static WEB: System = System {
+    name: "web",
+    narrow: Some(&WEB32),
+    wide: true,
+    prebuilt: true,
+    core: "",
+    header: ("", ""),
+    families: &[],
+    support: &[],
+    base: 0,
+    links: "",
+    substitutions: |_| &[],
+};

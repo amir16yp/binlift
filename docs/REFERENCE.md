@@ -62,8 +62,9 @@ needs, into `target/backends/`, so this takes the source of `binlift` and Rust.
 
 ## In a browser
 
-The 2D consoles (all but PlayStation, PlayStation 2 and Nintendo 64, and not
-Windows programs) can also be built as WebAssembly. That needs the runtimes for
+The 2D consoles (all but PlayStation, PlayStation 2 and Nintendo 64) and some
+[32-bit Windows programs](#windows-programs-in-a-browser) can also be built as
+WebAssembly. For consoles, that needs the runtimes for
 `wasm32` once, and `wasm-ld`, which comes with LLVM:
 
 ```powershell
@@ -85,6 +86,40 @@ Keys and gamepad buttons are the defaults below; there is no settings menu, and
 key press. Saved data is kept in the browser's local storage. Options go in the
 address, as in `?args=--mute%20--verbose`. Pictures are drawn by the processor,
 and `--link` and PC Engine CDs do not work.
+
+### Windows programs in a browser
+
+A 32-bit Windows program is built with its Windows calls answered by a runtime
+of its own, `win-web`, with Direct3D 8 drawn by WebGPU and DirectSound played by
+Web Audio. It has been tried with one game, so expect another to stop at a
+function that is not written yet; the page names it.
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo build --release --target wasm32-unknown-unknown -p win-web
+target/release/binlift build game.exe --web -o game-web
+python3 -m http.server -d game-web              # then open http://localhost:8000
+```
+
+It needs a clang that can compile for `wasm32` (Apple's cannot; set `$CLANG` if
+the one to use is not found) and `wasm-ld`, which Rust ships. The build script
+is `build-web.sh` only, so not yet on Windows.
+
+The files that go along are those of the program's folder that the program
+names: by name, by a pattern such as `data_%02d.pak`, or by extension. They are
+listed in `files.txt` in the output of `lift`. Add others with `--include PATH`,
+which takes a file, a folder or a pattern and can be given more than once. When
+the program asks for a file of its folder that was left out, the browser's
+console says which. The page's icon is the program's.
+
+The folder holds the program and its files, so putting it on a public server
+gives them away.
+
+The browser needs WebGPU. A click on Play starts the program, as sound needs
+one. What the program saves is kept in local storage. Not there: DirectDraw, GDI
+drawing, Direct3D 9, pixel shaders, reading back what was drawn, dialog boxes,
+DirectInput devices and the network. Released textures and vertex buffers are
+not freed.
 
 ## Output folder
 

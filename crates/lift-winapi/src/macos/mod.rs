@@ -27,6 +27,7 @@ pub static MACOS32: System = System {
     name: "macos",
     narrow: None,
     wide: false,
+    prebuilt: false,
     core: include_str!("core.ll"),
     header: ("windows_api.h", include_str!("windows_api.h")),
     families: families! {
@@ -81,6 +82,7 @@ pub static MACOS: System = System {
     name: "macos",
     narrow: Some(&MACOS32),
     wide: true,
+    prebuilt: false,
     support: &[],
     core: include_str!("core.ll"),
     header: ("windows_api.h", include_str!("windows_api.h")),

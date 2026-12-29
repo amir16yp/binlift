@@ -141,7 +141,7 @@ pub fn write(l: &Lifted, dir: &Path, runtime: Option<&Path>) -> Result<Manifest>
             *m = if port.system.wide {
                 rebuild::with_memory(m)
             } else {
-                rebuild::with_window(m, lift_winapi::macos::WINDOW)
+                rebuild::with_window(m, port.system.base)
             };
             if l.fast_memory {
                 *m = rebuild::without_volatile(m);
@@ -156,7 +156,11 @@ pub fn write(l: &Lifted, dir: &Path, runtime: Option<&Path>) -> Result<Manifest>
         for (stem, (_, library)) in libraries.iter().zip(&l.libraries) {
             write_library(library, &dir.join("libs").join(stem))?;
         }
-        build::install_port(dir, &program_name(&m.title), &port.links(), !l.libraries.is_empty(), runtime)?;
+        if port.system.prebuilt {
+            build::install_web_port(dir, &program_name(&m.title), runtime)?;
+        } else {
+            build::install_port(dir, &program_name(&m.title), &port.links(), !l.libraries.is_empty(), runtime)?;
+        }
     }
     progress::step(format_args!("writing {} LLVM modules", modules.len()));
     update(dir.join("main.ll"), &modules[0])?;
