@@ -117,12 +117,14 @@ Many have only been tried by test programs.
 
 ### Games tried
 
+The games tried get in-game, but some might crash at certain points.
+
 | Program | macOS | Browser |
 | --- | --- | --- |
-| Call of Duty (2003), single player | Works | Reaches the main menu; no level played yet |
-| Tank-O-Box | Works | Gets into the first level and plays |
-| Grand Theft Auto: San Andreas | Not listed | Loads a new game; not played further |
-| 3D Pinball for Windows, with its installer | Works | The game plays in a short test; installer not tried |
+| Call of Duty (2003), single player | Works | Gets in-game |
+| Tank-O-Box | Works | Gets in-game |
+| Grand Theft Auto: San Andreas | Not listed | Gets in-game |
+| 3D Pinball for Windows, with its installer | Works | Gets in-game; installer not tried |
 | [LiberNT](https://github.com/LiberNT/LiberNT)'s default programs, such as Paint, Notepad and Calculator | Work | Not listed |
 
 "Not listed" means that no result is recorded here, not that it fails.
