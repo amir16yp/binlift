@@ -339,3 +339,85 @@ pub extern "C" fn x_SDL_GetPrefPath(organisation: u32, application: u32) -> u32 
 //= i32 SDL_HapticRumbleInit(ptr) => -1
 //= i32 SDL_HapticRumblePlay(ptr, float, i32) => -1
 //= i32 SDL_HapticRumbleStop(ptr) => -1
+
+// ---- Later additions ---------------------------------------------------------
+
+//= q64 SDL_GetTicks64()
+#[no_mangle]
+pub extern "C" fn x_SDL_GetTicks64() -> i64 {
+    unsafe { crate::host::blw_now() as i64 }
+}
+
+//= i32 SDL_HasARMSIMD() => 0
+//= i32 SDL_HasLSX() => 0
+//= i32 SDL_HasLASX() => 0
+
+// Memory that vector instructions can use: aligned to 16 bytes, with what was
+// allocated and how much of it before it.
+//= i32 SDL_SIMDGetAlignment() => 16
+//= ptr SDL_SIMDAlloc(i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_SIMDAlloc(length: u32) -> u32 {
+    let from = alloc(length.saturating_add(32));
+    let to = (from + 8 + 15) & !15;
+    write(to - 4, from);
+    write(to - 8, length);
+    to
+}
+//= void SDL_SIMDFree(ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_SIMDFree(at: u32) {
+    if at != 0 {
+        free(read(at - 4));
+    }
+}
+//= ptr SDL_SIMDRealloc(ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_SIMDRealloc(at: u32, length: u32) -> u32 {
+    let new = x_SDL_SIMDAlloc(length);
+    if at != 0 {
+        let n = read::<u32>(at - 8).min(length);
+        bytes(new, n).copy_from_slice(bytes(at, n));
+        x_SDL_SIMDFree(at);
+    }
+    new
+}
+
+//= ptr SDL_GetPreferredLocales()
+#[no_mangle]
+pub extern "C" fn x_SDL_GetPreferredLocales() -> u32 {
+    // Pairs of language and country, ended by an empty one.
+    let all = alloc(16);
+    write(all, constant("en"));
+    write(all + 4, constant("US"));
+    all
+}
+//= i32 SDL_OpenURL(ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_OpenURL(_url: u32) -> i32 {
+    super::unsupported("opening a page from a program")
+}
+//= ptr SDL_GetErrorMsg(ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_GetErrorMsg(to: u32, room: u32) -> u32 {
+    put_str(to, room, cstr(super::x_SDL_GetError()));
+    to
+}
+//= i32 SDL_ResetHint(ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_ResetHint(name: u32) -> i32 {
+    match system().hints.remove(cstr(name)) {
+        Some(value) => {
+            free(value);
+            1
+        }
+        None => 0,
+    }
+}
+//= void SDL_ResetHints()
+#[no_mangle]
+pub extern "C" fn x_SDL_ResetHints() {
+    for (_, value) in std::mem::take(&mut system().hints) {
+        free(value);
+    }
+}

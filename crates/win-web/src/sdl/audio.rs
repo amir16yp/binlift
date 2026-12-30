@@ -798,3 +798,33 @@ pub extern "C" fn x_SDL_FreeWAV(buffer: u32) {
         free(buffer);
     }
 }
+
+// ---- Later additions ---------------------------------------------------------
+
+/// The `SDL_AudioSpec` of what is played without conversion.
+fn native(spec: u32) {
+    bytes(spec, 24).fill(0);
+    write(spec, 48000u32);
+    write(spec + 4, S16);
+    write(spec + 6, 2u8);
+    write(spec + 8, 1024u16);
+}
+//= i32 SDL_GetAudioDeviceSpec(i32, i32, ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_GetAudioDeviceSpec(index: i32, capture: i32, spec: u32) -> i32 {
+    if index != 0 || capture != 0 || spec == 0 {
+        return fail("there is no such audio device");
+    }
+    native(spec);
+    0
+}
+//= i32 SDL_GetDefaultAudioInfo(ptr, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_GetDefaultAudioInfo(name: u32, spec: u32, capture: i32) -> i32 {
+    if capture != 0 || spec == 0 {
+        return super::unsupported("recording");
+    }
+    put(name, super::copy(b"Browser"));
+    native(spec);
+    0
+}

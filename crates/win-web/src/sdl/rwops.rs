@@ -324,3 +324,64 @@ pub extern "C" fn x_SDL_WriteLE64(rw: u32, v: u64) -> i32 {
 pub extern "C" fn x_SDL_WriteBE64(rw: u32, v: u64) -> i32 {
     put_number(rw, v, 8, true)
 }
+
+// ---- A stream's functions, by name -------------------------------------------
+
+/// What a stream's function says, where -1 is a failure.
+fn signed(v: u32) -> i64 {
+    if v == u32::MAX {
+        -1
+    } else {
+        v as i64
+    }
+}
+//= q64 SDL_RWsize(ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_RWsize(rw: u32) -> i64 {
+    signed(call(read(rw + SIZE), &[rw]))
+}
+//= q64 SDL_RWseek(ptr, q64, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_RWseek(rw: u32, offset: i64, whence: u32) -> i64 {
+    signed(call(read(rw + SEEK), &[rw, offset as u32, (offset >> 32) as u32, whence]))
+}
+//= q64 SDL_RWtell(ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_RWtell(rw: u32) -> i64 {
+    x_SDL_RWseek(rw, 0, 1)
+}
+//= i32 SDL_RWread(ptr, ptr, i32, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_RWread(rw: u32, to: u32, size: u32, count: u32) -> i32 {
+    call(read(rw + READ), &[rw, to, size, count]) as i32
+}
+//= i32 SDL_RWwrite(ptr, ptr, i32, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_RWwrite(rw: u32, from: u32, size: u32, count: u32) -> i32 {
+    call(read(rw + WRITE), &[rw, from, size, count]) as i32
+}
+//= i32 SDL_RWclose(ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_RWclose(rw: u32) -> i32 {
+    call(read(rw + CLOSE), &[rw]) as i32
+}
+
+//= ptr SDL_LoadFile_RW(ptr, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_LoadFile_RW(rw: u32, length: u32, close: i32) -> u32 {
+    if rw == 0 {
+        return 0;
+    }
+    let data = rest(rw);
+    if close != 0 {
+        rw_close(rw);
+    }
+    put(length, data.len() as u32);
+    super::copy(&data)
+}
+//= ptr SDL_LoadFile(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_LoadFile(path: u32, length: u32) -> u32 {
+    let rw = x_SDL_RWFromFile(path, super::constant("rb"));
+    x_SDL_LoadFile_RW(rw, length, 1)
+}

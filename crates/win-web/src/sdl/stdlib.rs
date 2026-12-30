@@ -714,3 +714,270 @@ pub extern "C" fn x_SDL_iconv(handle: u32, from: u32, left: u32, to: u32, room: 
     }
     converted
 }
+// ---- Later additions ---------------------------------------------------------
+
+macro_rules! floats {
+    ($($host:ident $kind:ty => $method:ident;)*) => {$(
+        #[no_mangle]
+        pub extern "C" fn $host(v: $kind) -> $kind {
+            v.$method()
+        }
+    )*};
+}
+//= float SDL_acosf(float)
+//= float SDL_asinf(float)
+//= float SDL_atanf(float)
+//= float SDL_ceilf(float)
+//= float SDL_fabsf(float)
+//= float SDL_floorf(float)
+//= float SDL_logf(float)
+//= double SDL_log10(double)
+//= float SDL_log10f(float)
+//= double SDL_exp(double)
+//= float SDL_expf(float)
+//= double SDL_trunc(double)
+//= float SDL_truncf(float)
+//= double SDL_round(double)
+//= float SDL_roundf(float)
+floats! {
+    x_SDL_acosf f32 => acos;
+    x_SDL_asinf f32 => asin;
+    x_SDL_atanf f32 => atan;
+    x_SDL_ceilf f32 => ceil;
+    x_SDL_fabsf f32 => abs;
+    x_SDL_floorf f32 => floor;
+    x_SDL_logf f32 => ln;
+    x_SDL_log10 f64 => log10;
+    x_SDL_log10f f32 => log10;
+    x_SDL_exp f64 => exp;
+    x_SDL_expf f32 => exp;
+    x_SDL_trunc f64 => trunc;
+    x_SDL_truncf f32 => trunc;
+    x_SDL_round f64 => round;
+    x_SDL_roundf f32 => round;
+}
+//= i32 SDL_lround(double)
+#[no_mangle]
+pub extern "C" fn x_SDL_lround(v: f64) -> i32 {
+    v.round() as i32
+}
+//= i32 SDL_lroundf(float)
+#[no_mangle]
+pub extern "C" fn x_SDL_lroundf(v: f32) -> i32 {
+    v.round() as i32
+}
+//= float SDL_atan2f(float, float)
+#[no_mangle]
+pub extern "C" fn x_SDL_atan2f(y: f32, x: f32) -> f32 {
+    y.atan2(x)
+}
+//= float SDL_powf(float, float)
+#[no_mangle]
+pub extern "C" fn x_SDL_powf(a: f32, b: f32) -> f32 {
+    a.powf(b)
+}
+//= float SDL_copysignf(float, float)
+#[no_mangle]
+pub extern "C" fn x_SDL_copysignf(a: f32, b: f32) -> f32 {
+    a.copysign(b)
+}
+//= double SDL_fmod(double, double)
+#[no_mangle]
+pub extern "C" fn x_SDL_fmod(a: f64, b: f64) -> f64 {
+    a % b
+}
+//= float SDL_fmodf(float, float)
+#[no_mangle]
+pub extern "C" fn x_SDL_fmodf(a: f32, b: f32) -> f32 {
+    a % b
+}
+//= float SDL_scalbnf(float, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_scalbnf(a: f32, n: i32) -> f32 {
+    a * 2f32.powi(n)
+}
+
+macro_rules! classes {
+    ($($host:ident $test:expr;)*) => {$(
+        #[no_mangle]
+        pub extern "C" fn $host(c: i32) -> i32 {
+            let test: fn(u8) -> bool = $test;
+            u8::try_from(c).is_ok_and(test) as i32
+        }
+    )*};
+}
+//= i32 SDL_isalpha(i32)
+//= i32 SDL_isalnum(i32)
+//= i32 SDL_isblank(i32)
+//= i32 SDL_iscntrl(i32)
+//= i32 SDL_isxdigit(i32)
+//= i32 SDL_ispunct(i32)
+//= i32 SDL_isprint(i32)
+//= i32 SDL_isgraph(i32)
+//= i32 SDL_isupper(i32)
+//= i32 SDL_islower(i32)
+classes! {
+    x_SDL_isalpha |c| c.is_ascii_alphabetic();
+    x_SDL_isalnum |c| c.is_ascii_alphanumeric();
+    x_SDL_isblank |c| c == b' ' || c == b'\t';
+    x_SDL_iscntrl |c| c.is_ascii_control();
+    x_SDL_isxdigit |c| c.is_ascii_hexdigit();
+    x_SDL_ispunct |c| c.is_ascii_punctuation();
+    x_SDL_isprint |c| (32..127).contains(&c);
+    x_SDL_isgraph |c| c.is_ascii_graphic();
+    x_SDL_isupper |c| c.is_ascii_uppercase();
+    x_SDL_islower |c| c.is_ascii_lowercase();
+}
+
+/// The characters that begin in the first `length` bytes.
+fn characters(s: &[u8], length: usize) -> i32 {
+    s.iter().take(length).filter(|&&b| b & 0xc0 != 0x80).count() as i32
+}
+//= i32 SDL_utf8strlen(ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_utf8strlen(s: u32) -> i32 {
+    characters(cstr(s), usize::MAX)
+}
+//= i32 SDL_utf8strnlen(ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_utf8strnlen(s: u32, length: u32) -> i32 {
+    characters(cstr(s), length as usize)
+}
+
+//= ptr SDL_strtokr(ptr, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_strtokr(s: u32, delimiters: u32, saved: u32) -> u32 {
+    let mut at = if s != 0 { s } else { read(saved) };
+    if at == 0 {
+        return 0;
+    }
+    let delimiters = cstr(delimiters);
+    while read::<u8>(at) != 0 && delimiters.contains(&read::<u8>(at)) {
+        at += 1;
+    }
+    if read::<u8>(at) == 0 {
+        write(saved, at);
+        return 0;
+    }
+    let mut end = at;
+    while read::<u8>(end) != 0 && !delimiters.contains(&read::<u8>(end)) {
+        end += 1;
+    }
+    if read::<u8>(end) != 0 {
+        write(end, 0u8);
+        end += 1;
+    }
+    write(saved, end);
+    at
+}
+//= ptr SDL_strcasestr(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_strcasestr(s: u32, part: u32) -> u32 {
+    let (all, part) = (cstr(s), cstr(part));
+    let found = if part.is_empty() {
+        Some(0)
+    } else {
+        all.windows(part.len()).position(|w| w.eq_ignore_ascii_case(part))
+    };
+    found.map_or(0, |i| s + i as u32)
+}
+
+fn wide(s: u32) -> Vec<u16> {
+    (0..wide_length(s)).map(|i| read(s + 2 * i)).collect()
+}
+fn compare_wide(a: u32, b: u32, length: usize, fold: bool) -> i32 {
+    let cut = |s: u32| {
+        let low = |c: u16| if fold && (65..=90).contains(&c) { c + 32 } else { c };
+        wide(s).into_iter().take(length).map(low).collect::<Vec<_>>()
+    };
+    cut(a).cmp(&cut(b)) as i32
+}
+//= i32 SDL_wcscmp(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_wcscmp(a: u32, b: u32) -> i32 {
+    compare_wide(a, b, usize::MAX, false)
+}
+//= i32 SDL_wcsncmp(ptr, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_wcsncmp(a: u32, b: u32, n: u32) -> i32 {
+    compare_wide(a, b, n as usize, false)
+}
+//= i32 SDL_wcscasecmp(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_wcscasecmp(a: u32, b: u32) -> i32 {
+    compare_wide(a, b, usize::MAX, true)
+}
+//= i32 SDL_wcsncasecmp(ptr, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_wcsncasecmp(a: u32, b: u32, n: u32) -> i32 {
+    compare_wide(a, b, n as usize, true)
+}
+//= ptr SDL_wcsdup(ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_wcsdup(s: u32) -> u32 {
+    let length = 2 * wide_length(s) + 2;
+    let copy = alloc(length);
+    bytes(copy, length).copy_from_slice(bytes(s, length));
+    copy
+}
+//= ptr SDL_wcsstr(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_wcsstr(s: u32, part: u32) -> u32 {
+    let (all, part) = (wide(s), wide(part));
+    let found = if part.is_empty() { Some(0) } else { all.windows(part.len()).position(|w| w == part) };
+    found.map_or(0, |i| s + 2 * i as u32)
+}
+
+//= i32 SDL_crc32(i32, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_crc32(start: u32, data: u32, length: u32) -> u32 {
+    !bytes(data, length).iter().fold(!start, |crc, &b| {
+        (0..8).fold(crc ^ b as u32, |c, _| c >> 1 ^ 0xedb8_8320 & 0u32.wrapping_sub(c & 1))
+    })
+}
+//= i32 SDL_crc16(i32, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_crc16(start: u32, data: u32, length: u32) -> u32 {
+    bytes(data, length).iter().fold(start as u16, |crc, &b| {
+        (0..8).fold(crc ^ b as u16, |c, _| c >> 1 ^ 0xa001 & 0u16.wrapping_sub(c & 1))
+    }) as u32
+}
+
+//= ptr SDL_bsearch(ptr, ptr, i32, i32, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_bsearch(key: u32, at: u32, count: u32, size: u32, compare: u32) -> u32 {
+    let (mut low, mut high) = (0, count);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        let element = at + middle * size;
+        match (call(compare, &[key, element]) as i32).signum() {
+            0 => return element,
+            1 => low = middle + 1,
+            _ => high = middle,
+        }
+    }
+    0
+}
+
+//= i32 SDL_asprintf(ptr, ptr, va)
+//= i32 SDL_vasprintf(ptr, ptr, ptr) = x_SDL_asprintf
+#[no_mangle]
+pub extern "C" fn x_SDL_asprintf(to: u32, format: u32, arguments: u32) -> i32 {
+    let text = crate::text::format(cstr(format), arguments);
+    write(to, super::copy(&text));
+    text.len() as i32
+}
+
+// ---- Who allocates -----------------------------------------------------------
+
+//= void SDL_GetMemoryFunctions(ptr, ptr, ptr, ptr)
+//= void SDL_GetOriginalMemoryFunctions(ptr, ptr, ptr, ptr) = x_SDL_GetMemoryFunctions
+#[no_mangle]
+pub extern "C" fn x_SDL_GetMemoryFunctions(a: u32, b: u32, c: u32, d: u32) {
+    for (to, name) in [a, b, c, d].into_iter().zip(["SDL_malloc", "SDL_calloc", "SDL_realloc", "SDL_free"]) {
+        put(to, named(name));
+    }
+}
+// SDL allocates with its own, whatever the program's are.
+//= i32 SDL_SetMemoryFunctions(i32, i32, i32, i32) => -1
+//= i32 SDL_GetNumAllocations() => -1

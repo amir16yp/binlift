@@ -708,3 +708,144 @@ pub extern "C" fn x_SDL_DXGIGetOutputInfo(_display: i32, _adapter: u32, _output:
 }
 //= i32 SDL_RegisterApp(ptr, i32, ptr) => 0
 //= void SDL_UnregisterApp() => 0
+
+// ---- Later additions ---------------------------------------------------------
+
+fn opacity() -> &'static mut Option<f32> {
+    global!(OPACITY: Option<f32> = None)
+}
+fn mouse_area() -> &'static mut u32 {
+    global!(MOUSE_AREA: u32 = 0)
+}
+
+//= i32 SDL_GetDisplayDPI(i32, ptr, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_GetDisplayDPI(_display: i32, diagonal: u32, across: u32, down: u32) -> i32 {
+    for to in [diagonal, across, down] {
+        put(to, 96.0f32);
+    }
+    0
+}
+//= i32 SDL_GetDisplayUsableBounds(i32, ptr) = x_SDL_GetDisplayBounds
+// Landscape.
+//= i32 SDL_GetDisplayOrientation(i32) => 1
+//= i32 SDL_GetPointDisplayIndex(ptr) => 0
+//= i32 SDL_GetRectDisplayIndex(ptr) => 0
+//= i32 SDL_IsTablet() => 0
+
+//= i32 SDL_GetWindowBordersSize(ptr, ptr, ptr, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_GetWindowBordersSize(_window: u32, top: u32, left: u32, bottom: u32, right: u32) -> i32 {
+    for to in [top, left, bottom, right] {
+        put(to, 0i32);
+    }
+    0
+}
+//= i32 SDL_SetWindowOpacity(ptr, float)
+#[no_mangle]
+pub extern "C" fn x_SDL_SetWindowOpacity(_window: u32, value: f32) -> i32 {
+    *opacity() = Some(value.clamp(0.0, 1.0));
+    0
+}
+//= i32 SDL_GetWindowOpacity(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_GetWindowOpacity(_window: u32, to: u32) -> i32 {
+    put(to, opacity().unwrap_or(1.0));
+    0
+}
+//= i32 SDL_SetWindowInputFocus(ptr) => 0
+//= i32 SDL_SetWindowModalFor(ptr, ptr) => 0
+//= i32 SDL_FlashWindow(ptr, i32) => 0
+//= ptr SDL_GetWindowICCProfile(ptr, ptr) => 0
+
+//= void SDL_SetWindowResizable(ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_SetWindowResizable(_window: u32, on: i32) {
+    flag(if on != 0 { 0x20 } else { 0 }, 0x20);
+}
+//= void SDL_SetWindowAlwaysOnTop(ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_SetWindowAlwaysOnTop(_window: u32, on: i32) {
+    flag(if on != 0 { 0x8000 } else { 0 }, 0x8000);
+}
+//= void SDL_SetWindowKeyboardGrab(ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_SetWindowKeyboardGrab(_window: u32, on: i32) {
+    flag(if on != 0 { 0x10_0000 } else { 0 }, 0x10_0000);
+}
+//= i32 SDL_GetWindowKeyboardGrab(ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_GetWindowKeyboardGrab(_window: u32) -> i32 {
+    (video().flags & 0x10_0000 != 0) as i32
+}
+//= void SDL_SetWindowMouseGrab(ptr, i32) = x_SDL_SetWindowGrab
+//= i32 SDL_GetWindowMouseGrab(ptr) = x_SDL_GetWindowGrab
+
+//= i32 SDL_SetWindowMouseRect(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_SetWindowMouseRect(_window: u32, area: u32) -> i32 {
+    if area == 0 {
+        free(std::mem::take(mouse_area()));
+        return 0;
+    }
+    if *mouse_area() == 0 {
+        *mouse_area() = alloc(16);
+    }
+    surface::copy_bytes(*mouse_area(), area, 16);
+    0
+}
+//= ptr SDL_GetWindowMouseRect(ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_GetWindowMouseRect(_window: u32) -> u32 {
+    *mouse_area()
+}
+//= void SDL_GetWindowSizeInPixels(ptr, ptr, ptr) = x_SDL_GetWindowSize
+//= i32 SDL_HasWindowSurface(ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_HasWindowSurface(_window: u32) -> i32 {
+    (video().surface != 0) as i32
+}
+//= i32 SDL_DestroyWindowSurface(ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_DestroyWindowSurface(_window: u32) -> i32 {
+    surface::x_SDL_FreeSurface(std::mem::take(&mut video().surface));
+    0
+}
+
+// ---- Vulkan and Metal, of which there are none -------------------------------
+
+//= i32 SDL_Vulkan_LoadLibrary(ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_Vulkan_LoadLibrary(_path: u32) -> i32 {
+    unsupported("Vulkan")
+}
+//= void SDL_Vulkan_UnloadLibrary() => 0
+//= ptr SDL_Vulkan_GetVkGetInstanceProcAddr() => 0
+//= i32 SDL_Vulkan_GetInstanceExtensions(ptr, ptr, ptr) => 0
+//= i32 SDL_Vulkan_CreateSurface(ptr, ptr, ptr) => 0
+//= void SDL_Vulkan_GetDrawableSize(ptr, ptr, ptr) = x_SDL_GetWindowSize
+//= ptr SDL_Metal_CreateView(ptr) => 0
+//= void SDL_Metal_DestroyView(ptr) => 0
+//= ptr SDL_Metal_GetLayer(ptr) => 0
+//= void SDL_Metal_GetDrawableSize(ptr, ptr, ptr) = x_SDL_GetWindowSize
+
+// The primary selection is the program's own, like the clipboard.
+fn selection() -> &'static mut Vec<u8> {
+    global!(SELECTION: Vec<u8> = Vec::new())
+}
+//= i32 SDL_SetPrimarySelectionText(ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_SetPrimarySelectionText(text: u32) -> i32 {
+    *selection() = cstr(text).to_vec();
+    0
+}
+//= ptr SDL_GetPrimarySelectionText()
+#[no_mangle]
+pub extern "C" fn x_SDL_GetPrimarySelectionText() -> u32 {
+    super::copy(selection())
+}
+//= i32 SDL_HasPrimarySelectionText()
+#[no_mangle]
+pub extern "C" fn x_SDL_HasPrimarySelectionText() -> i32 {
+    !selection().is_empty() as i32
+}

@@ -607,3 +607,15 @@ pub extern "C" fn x_SDL_ShowCursor(toggle: i32) -> i32 {
 //= i32 SDL_LoadDollarTemplates(q64, ptr) => -1
 //= i32 SDL_SaveAllDollarTemplates(ptr) => 0
 //= i32 SDL_SaveDollarTemplate(q64, ptr) => 0
+// ---- Later additions ---------------------------------------------------------
+
+//= void SDL_ResetKeyboard()
+#[no_mangle]
+pub extern "C" fn x_SDL_ResetKeyboard() {
+    bytes(keyboard(), 512).fill(0);
+    input().modifiers = 0;
+}
+//= void SDL_ClearComposition() => 0
+//= i32 SDL_IsTextInputShown() => 0
+//= i32 SDL_GetTouchDeviceType(q64) => -1
+//= ptr SDL_GetTouchName(i32) => 0

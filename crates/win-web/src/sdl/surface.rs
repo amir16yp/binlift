@@ -119,12 +119,16 @@ pub fn blend(source: u32, under: u32, mode: u32) -> u32 {
     if mode == 0 {
         return source;
     }
+    if mode > 8 {
+        return custom(source, under, mode);
+    }
     let a = source >> 24;
     let each = |shift: u32| {
         let (s, d) = (source >> shift & 255, under >> shift & 255);
         match mode {
             1 => (s * a + d * (255 - a)) / 255,
             2 => (s * a / 255 + d).min(255),
+            8 => (s * d / 255 + d * (255 - a) / 255).min(255),
             _ => s * d / 255,
         }
     };
@@ -1094,4 +1098,249 @@ pub extern "C" fn x_SDL_SaveBMP_RW(surface: u32, rw: u32, close: i32) -> i32 {
     } else {
         fail("the file could not be written")
     }
+}
+
+/// A blend mode that `SDL_ComposeCustomBlendMode` made: an operation and two
+/// factors for the color, and the same for alpha.
+fn custom(source: u32, under: u32, mode: u32) -> u32 {
+    let (sa, da) = (source >> 24, under >> 24);
+    let each = |shift: u32| {
+        let (s, d) = (source >> shift & 255, under >> shift & 255);
+        let at = if shift == 24 { 16 } else { 0 };
+        let factor = |n: u32| match n {
+            2 => 255,
+            3 => s,
+            4 => 255 - s,
+            5 => sa,
+            6 => 255 - sa,
+            7 => d,
+            8 => 255 - d,
+            9 => da,
+            10 => 255 - da,
+            _ => 0,
+        };
+        let part = mode >> at;
+        let a = (s * factor(part >> 4 & 15) / 255) as i32;
+        let b = (d * factor(part >> 8 & 15) / 255) as i32;
+        let v = match part & 15 {
+            2 => a - b,
+            3 => b - a,
+            4 => s.min(d) as i32,
+            5 => s.max(d) as i32,
+            _ => a + b,
+        };
+        v.clamp(0, 255) as u32
+    };
+    each(24) << 24 | each(16) << 16 | each(8) << 8 | each(0)
+}
+
+//= i32 SDL_ComposeCustomBlendMode(i32, i32, i32, i32, i32, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_ComposeCustomBlendMode(
+    source: u32,
+    under: u32,
+    operation: u32,
+    source_alpha: u32,
+    under_alpha: u32,
+    alpha_operation: u32,
+) -> u32 {
+    operation | source << 4 | under << 8 | alpha_operation << 16 | source_alpha << 20 | under_alpha << 24
+}
+
+// ---- Later additions ---------------------------------------------------------
+
+//= ptr SDL_CreateRGBSurfaceWithFormat(i32, i32, i32, i32, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_CreateRGBSurfaceWithFormat(_flags: u32, width: i32, height: i32, _depth: i32, format: u32) -> u32 {
+    make(width, height, format)
+}
+//= ptr SDL_CreateRGBSurfaceWithFormatFrom(ptr, i32, i32, i32, i32, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_CreateRGBSurfaceWithFormatFrom(
+    pixels: u32,
+    width: i32,
+    height: i32,
+    _depth: i32,
+    pitch: i32,
+    format: u32,
+) -> u32 {
+    Layout::of(format).map_or(0, |l| create(width, height, l, Some((pixels, pitch))))
+}
+
+//= ptr SDL_DuplicateSurface(ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_DuplicateSurface(from: u32) -> u32 {
+    if from == 0 {
+        fail("that is no surface");
+        return 0;
+    }
+    let s = shape(from);
+    let Some(layout) = Layout::of(read(s.format)) else { return 0 };
+    let new = create(s.width, s.height, layout, None);
+    if new == 0 {
+        return 0;
+    }
+    let d = shape(new);
+    for y in 0..s.height {
+        copy_bytes(d.pixels + (y * d.pitch) as u32, s.pixels.wrapping_add((y * s.pitch) as u32), d.pitch.min(s.pitch) as u32);
+    }
+    let (palette, own): (u32, u32) = (read(s.format + 4), read(d.format + 4));
+    if palette != 0 && own != 0 {
+        x_SDL_SetPaletteColors(own, read(palette + 4), 0, read(palette));
+    }
+    let old = extra(from);
+    set_extra(new, |e| *e = old);
+    write(new + 36, s.clip);
+    new
+}
+
+//= i32 SDL_HasColorKey(ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_HasColorKey(surface: u32) -> i32 {
+    extra(surface).key.is_some() as i32
+}
+//= i32 SDL_HasSurfaceRLE(ptr) => 0
+
+//= i32 SDL_SoftStretchLinear(ptr, ptr, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_SoftStretchLinear(source: u32, from: u32, target: u32, to: u32) -> i32 {
+    let (s, d) = (shape(source), shape(target));
+    let [sx, sy, sw, sh] = rect(from).unwrap_or([0, 0, s.width, s.height]);
+    let [dx, dy, dw, dh] = rect(to).unwrap_or([0, 0, d.width, d.height]);
+    if sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 {
+        return 0;
+    }
+    let area = intersect([dx, dy, dw, dh], d.clip);
+    for y in area[1]..area[1] + area[3] {
+        let v = ((y - dy) as f32 + 0.5) * sh as f32 / dh as f32 - 0.5;
+        for x in area[0]..area[0] + area[2] {
+            let u = ((x - dx) as f32 + 0.5) * sw as f32 / dw as f32 - 0.5;
+            let (i, j, fx, fy) = (u.floor() as i32, v.floor() as i32, u - u.floor(), v - v.floor());
+            let at = |i: i32, j: i32| s.get(sx + i.clamp(0, sw - 1), sy + j.clamp(0, sh - 1));
+            let four = [at(i, j), at(i + 1, j), at(i, j + 1), at(i + 1, j + 1)];
+            let weights = [(1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy];
+            let mix = |shift: u32| {
+                let sum: f32 = four.iter().zip(weights).map(|(p, w)| (p >> shift & 255) as f32 * w).sum();
+                (sum + 0.5).min(255.0) as u32
+            };
+            d.set(x, y, mix(24) << 24 | mix(16) << 16 | mix(8) << 8 | mix(0));
+        }
+    }
+    0
+}
+
+//= i32 SDL_PremultiplyAlpha(i32, i32, i32, ptr, i32, i32, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_PremultiplyAlpha(
+    width: i32,
+    height: i32,
+    from_format: u32,
+    from: u32,
+    from_pitch: i32,
+    to_format: u32,
+    to: u32,
+    to_pitch: i32,
+) -> i32 {
+    let (Some(a), Some(b)) = (Layout::of(from_format), Layout::of(to_format)) else {
+        return fail("those pixel formats cannot be converted");
+    };
+    for y in 0..height {
+        for x in 0..width {
+            let p = a.argb(read_pixel(from.wrapping_add((y * from_pitch + x * a.bytes as i32) as u32), a.bytes));
+            let alpha = p >> 24;
+            let part = |shift: u32| (p >> shift & 255) * alpha / 255;
+            let new = alpha << 24 | part(16) << 16 | part(8) << 8 | part(0);
+            write_pixel(to.wrapping_add((y * to_pitch + x * b.bytes as i32) as u32), b.bytes, b.pixel(new));
+        }
+    }
+    0
+}
+
+// ---- Rectangles and points of fractions --------------------------------------
+
+fn frect(at: u32) -> Option<[f32; 4]> {
+    (at != 0).then(|| read(at))
+}
+fn overlap(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let (x, y) = (a[0].max(b[0]), a[1].max(b[1]));
+    [x, y, ((a[0] + a[2]).min(b[0] + b[2]) - x).max(0.0), ((a[1] + a[3]).min(b[1] + b[3]) - y).max(0.0)]
+}
+//= i32 SDL_HasIntersectionF(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_HasIntersectionF(a: u32, b: u32) -> i32 {
+    match (frect(a), frect(b)) {
+        (Some(a), Some(b)) => {
+            let o = overlap(a, b);
+            (o[2] > 0.0 && o[3] > 0.0) as i32
+        }
+        _ => 0,
+    }
+}
+//= i32 SDL_IntersectFRect(ptr, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_IntersectFRect(a: u32, b: u32, to: u32) -> i32 {
+    let (Some(a), Some(b)) = (frect(a), frect(b)) else { return 0 };
+    let o = overlap(a, b);
+    put(to, o);
+    (o[2] > 0.0 && o[3] > 0.0) as i32
+}
+//= void SDL_UnionFRect(ptr, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_UnionFRect(a: u32, b: u32, to: u32) {
+    let (Some(a), Some(b)) = (frect(a), frect(b)) else { return };
+    let none = |r: [f32; 4]| r[2] <= 0.0 || r[3] <= 0.0;
+    let all = if none(a) {
+        b
+    } else if none(b) {
+        a
+    } else {
+        let (x, y) = (a[0].min(b[0]), a[1].min(b[1]));
+        [x, y, (a[0] + a[2]).max(b[0] + b[2]) - x, (a[1] + a[3]).max(b[1] + b[3]) - y]
+    };
+    put(to, all);
+}
+//= i32 SDL_EncloseFPoints(ptr, i32, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_EncloseFPoints(points: u32, count: i32, clip: u32, to: u32) -> i32 {
+    let clip = frect(clip);
+    let mut all = (0..count.max(0) as u32)
+        .map(|i| read::<[f32; 2]>(points + 8 * i))
+        .filter(|p| clip.is_none_or(|c| p[0] >= c[0] && p[0] < c[0] + c[2] && p[1] >= c[1] && p[1] < c[1] + c[3]));
+    let Some(first) = all.next() else { return 0 };
+    let (mut low, mut high) = (first, first);
+    for p in all {
+        for i in 0..2 {
+            low[i] = low[i].min(p[i]);
+            high[i] = high[i].max(p[i]);
+        }
+    }
+    put(to, [low[0], low[1], high[0] - low[0] + 1.0, high[1] - low[1] + 1.0]);
+    1
+}
+//= i32 SDL_IntersectFRectAndLine(ptr, ptr, ptr, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_IntersectFRectAndLine(area: u32, x1: u32, y1: u32, x2: u32, y2: u32) -> i32 {
+    let Some(r) = frect(area).filter(|r| r[2] > 0.0 && r[3] > 0.0) else { return 0 };
+    let (ax, ay, bx, by): (f32, f32, f32, f32) = (read(x1), read(y1), read(x2), read(y2));
+    let (dx, dy) = (bx - ax, by - ay);
+    let (mut from, mut to) = (0.0f32, 1.0f32);
+    for (p, q) in [(-dx, ax - r[0]), (dx, r[0] + r[2] - ax), (-dy, ay - r[1]), (dy, r[1] + r[3] - ay)] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return 0;
+            }
+        } else if p < 0.0 {
+            from = from.max(q / p);
+        } else {
+            to = to.min(q / p);
+        }
+    }
+    if from > to {
+        return 0;
+    }
+    write(x1, ax + from * dx);
+    write(y1, ay + from * dy);
+    write(x2, ax + to * dx);
+    write(y2, ay + to * dy);
+    1
 }

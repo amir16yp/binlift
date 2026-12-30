@@ -304,3 +304,191 @@ pub extern "C" fn x_SDL_GameControllerGetBindForButton(to: u32, _controller: u32
         bind(to, 0, 0)
     }
 }
+// ---- Later additions ---------------------------------------------------------
+
+fn player() -> &'static mut i32 {
+    global!(PLAYER: i32 = 0)
+}
+
+// The browser says nothing of who made a gamepad.
+//= i32 SDL_JoystickGetDeviceVendor(i32) => 0
+//= i32 SDL_JoystickGetDeviceProduct(i32) => 0
+//= i32 SDL_JoystickGetDeviceProductVersion(i32) => 0
+//= i32 SDL_JoystickGetVendor(ptr) => 0
+//= i32 SDL_JoystickGetProduct(ptr) => 0
+//= i32 SDL_JoystickGetProductVersion(ptr) => 0
+//= i32 SDL_GameControllerGetVendor(ptr) => 0
+//= i32 SDL_GameControllerGetProduct(ptr) => 0
+//= i32 SDL_GameControllerGetProductVersion(ptr) => 0
+//= i32 SDL_JoystickGetFirmwareVersion(ptr) => 0
+//= i32 SDL_GameControllerGetFirmwareVersion(ptr) => 0
+//= ptr SDL_JoystickGetSerial(ptr) => 0
+//= ptr SDL_GameControllerGetSerial(ptr) => 0
+//= ptr SDL_JoystickPathForIndex(i32) => 0
+//= ptr SDL_JoystickPath(ptr) => 0
+//= ptr SDL_GameControllerPathForIndex(i32) => 0
+//= ptr SDL_GameControllerPath(ptr) => 0
+//= q64 SDL_GameControllerGetSteamHandle(ptr) => 0
+//= ptr SDL_GameControllerGetAppleSFSymbolsNameForButton(ptr, i32) => 0
+//= ptr SDL_GameControllerGetAppleSFSymbolsNameForAxis(ptr, i32) => 0
+//= void SDL_LockJoysticks() => 0
+//= void SDL_UnlockJoysticks() => 0
+
+// A joystick that is a game controller.
+//= i32 SDL_JoystickGetDeviceType(i32) => 1
+//= i32 SDL_JoystickGetType(ptr) => 1
+//= i32 SDL_JoystickGetDeviceInstanceID(i32) => 0
+// Of the kind of the Xbox 360's, whose layout the browser's is.
+//= i32 SDL_GameControllerTypeForIndex(i32) => 1
+//= i32 SDL_GameControllerGetType(ptr) => 1
+
+//= i32 SDL_JoystickGetAxisInitialState(ptr, i32, ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_JoystickGetAxisInitialState(_joystick: u32, axis: i32, to: u32) -> i32 {
+    put(to, 0u16);
+    (0..6).contains(&axis) as i32
+}
+//= ptr SDL_GameControllerMappingForDeviceIndex(i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_GameControllerMappingForDeviceIndex(index: i32) -> u32 {
+    if x_SDL_IsGameController(index) == 0 {
+        0
+    } else {
+        x_SDL_GameControllerMapping(0)
+    }
+}
+//= i32 SDL_JoystickGetDevicePlayerIndex(i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_JoystickGetDevicePlayerIndex(_index: i32) -> i32 {
+    *player()
+}
+//= i32 SDL_JoystickGetPlayerIndex(ptr)
+//= i32 SDL_GameControllerGetPlayerIndex(ptr) = x_SDL_JoystickGetPlayerIndex
+#[no_mangle]
+pub extern "C" fn x_SDL_JoystickGetPlayerIndex(_joystick: u32) -> i32 {
+    *player()
+}
+//= void SDL_JoystickSetPlayerIndex(ptr, i32)
+//= void SDL_GameControllerSetPlayerIndex(ptr, i32) = x_SDL_JoystickSetPlayerIndex
+#[no_mangle]
+pub extern "C" fn x_SDL_JoystickSetPlayerIndex(_joystick: u32, index: i32) {
+    *player() = index;
+}
+//= ptr SDL_JoystickFromPlayerIndex(i32)
+//= ptr SDL_GameControllerFromPlayerIndex(i32) = x_SDL_JoystickFromPlayerIndex
+#[no_mangle]
+pub extern "C" fn x_SDL_JoystickFromPlayerIndex(index: i32) -> u32 {
+    if index == *player() {
+        pad().handle
+    } else {
+        0
+    }
+}
+//= i32 SDL_GameControllerHasAxis(ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_GameControllerHasAxis(_controller: u32, axis: i32) -> i32 {
+    (0..6).contains(&axis) as i32
+}
+//= i32 SDL_GameControllerHasButton(ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_GameControllerHasButton(_controller: u32, button: i32) -> i32 {
+    (0..15).contains(&button) as i32
+}
+
+//= ptr SDL_GUIDFromString(ptr, ptr) = x_SDL_JoystickGetGUIDFromString
+//= void SDL_GUIDToString(i32, i32, i32, i32, ptr, i32) = x_SDL_JoystickGetGUIDString
+//= void SDL_GetJoystickGUIDInfo(i32, i32, i32, i32, ptr, ptr, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_GetJoystickGUIDInfo(
+    _a: u32,
+    _b: u32,
+    _c: u32,
+    _d: u32,
+    vendor: u32,
+    product: u32,
+    version: u32,
+    check: u32,
+) {
+    for to in [vendor, product, version, check] {
+        put(to, 0u16);
+    }
+}
+
+// Rumble, lights, touch pads, motion and joysticks that programs make up are
+// not passed to the page.
+//= i32 SDL_JoystickRumble(ptr, i32, i32, i32) => -1
+//= i32 SDL_JoystickRumbleTriggers(ptr, i32, i32, i32) => -1
+//= i32 SDL_GameControllerRumble(ptr, i32, i32, i32) => -1
+//= i32 SDL_GameControllerRumbleTriggers(ptr, i32, i32, i32) => -1
+//= i32 SDL_JoystickHasRumble(ptr) => 0
+//= i32 SDL_JoystickHasRumbleTriggers(ptr) => 0
+//= i32 SDL_GameControllerHasRumble(ptr) => 0
+//= i32 SDL_GameControllerHasRumbleTriggers(ptr) => 0
+//= i32 SDL_JoystickHasLED(ptr) => 0
+//= i32 SDL_JoystickSetLED(ptr, i32, i32, i32) => -1
+//= i32 SDL_GameControllerHasLED(ptr) => 0
+//= i32 SDL_GameControllerSetLED(ptr, i32, i32, i32) => -1
+//= i32 SDL_JoystickSendEffect(ptr, ptr, i32) => -1
+//= i32 SDL_GameControllerSendEffect(ptr, ptr, i32) => -1
+//= i32 SDL_GameControllerGetNumTouchpads(ptr) => 0
+//= i32 SDL_GameControllerGetNumTouchpadFingers(ptr, i32) => 0
+//= i32 SDL_GameControllerGetTouchpadFinger(ptr, i32, i32, ptr, ptr, ptr, ptr) => -1
+//= i32 SDL_GameControllerHasSensor(ptr, i32) => 0
+//= i32 SDL_GameControllerSetSensorEnabled(ptr, i32, i32) => -1
+//= i32 SDL_GameControllerIsSensorEnabled(ptr, i32) => 0
+//= i32 SDL_GameControllerGetSensorData(ptr, i32, ptr, i32) => -1
+//= i32 SDL_GameControllerGetSensorDataWithTimestamp(ptr, i32, ptr, ptr, i32) => -1
+//= float SDL_GameControllerGetSensorDataRate(ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_GameControllerGetSensorDataRate(_controller: u32, _sensor: i32) -> f32 {
+    0.0
+}
+//= i32 SDL_JoystickAttachVirtual(i32, i32, i32, i32) => -1
+//= i32 SDL_JoystickAttachVirtualEx(ptr) => -1
+//= i32 SDL_JoystickDetachVirtual(i32) => -1
+//= i32 SDL_JoystickIsVirtual(i32) => 0
+//= i32 SDL_JoystickSetVirtualAxis(ptr, i32, i32) => -1
+//= i32 SDL_JoystickSetVirtualButton(ptr, i32, i32) => -1
+//= i32 SDL_JoystickSetVirtualHat(ptr, i32, i32) => -1
+
+// ---- Sensors, of which there are none ----------------------------------------
+
+//= i32 SDL_NumSensors() => 0
+//= ptr SDL_SensorGetDeviceName(i32) => 0
+//= i32 SDL_SensorGetDeviceType(i32) => -1
+//= i32 SDL_SensorGetDeviceNonPortableType(i32) => -1
+//= i32 SDL_SensorGetDeviceInstanceID(i32) => -1
+//= ptr SDL_SensorOpen(i32) => 0
+//= ptr SDL_SensorFromInstanceID(i32) => 0
+//= ptr SDL_SensorGetName(ptr) => 0
+//= i32 SDL_SensorGetType(ptr) => -1
+//= i32 SDL_SensorGetNonPortableType(ptr) => -1
+//= i32 SDL_SensorGetInstanceID(ptr) => -1
+//= i32 SDL_SensorGetData(ptr, ptr, i32) => -1
+//= i32 SDL_SensorGetDataWithTimestamp(ptr, ptr, ptr, i32) => -1
+//= void SDL_SensorClose(ptr) => 0
+//= void SDL_SensorUpdate() => 0
+//= void SDL_LockSensors() => 0
+//= void SDL_UnlockSensors() => 0
+
+// ---- HID devices, which a page reaches only if the player picks them ---------
+
+//= i32 SDL_hid_init() => 0
+//= i32 SDL_hid_exit() => 0
+//= i32 SDL_hid_device_change_count() => 0
+//= ptr SDL_hid_enumerate(i32, i32) => 0
+//= void SDL_hid_free_enumeration(ptr) => 0
+//= ptr SDL_hid_open(i32, i32, ptr) => 0
+//= ptr SDL_hid_open_path(ptr, i32) => 0
+//= i32 SDL_hid_write(ptr, ptr, i32) => -1
+//= i32 SDL_hid_read_timeout(ptr, ptr, i32, i32) => -1
+//= i32 SDL_hid_read(ptr, ptr, i32) => -1
+//= i32 SDL_hid_set_nonblocking(ptr, i32) => -1
+//= i32 SDL_hid_send_feature_report(ptr, ptr, i32) => -1
+//= i32 SDL_hid_get_feature_report(ptr, ptr, i32) => -1
+//= void SDL_hid_close(ptr) => 0
+//= i32 SDL_hid_get_manufacturer_string(ptr, ptr, i32) => -1
+//= i32 SDL_hid_get_product_string(ptr, ptr, i32) => -1
+//= i32 SDL_hid_get_serial_number_string(ptr, ptr, i32) => -1
+//= i32 SDL_hid_get_indexed_string(ptr, i32, ptr, i32) => -1
+//= void SDL_hid_ble_scan(i32) => 0

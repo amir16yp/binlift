@@ -393,3 +393,27 @@ pub fn timers() -> f64 {
     }
     threads().timers.values().map(|t| t.due - now()).fold(f64::INFINITY, f64::min)
 }
+
+// ---- Later additions ---------------------------------------------------------
+
+//= ptr SDL_CreateThreadWithStackSize(i32, ptr, i32, i32, i32, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_CreateThreadWithStackSize(
+    function: u32,
+    name: u32,
+    _stack: u32,
+    data: u32,
+    begin: u32,
+    end: u32,
+) -> u32 {
+    x_SDL_CreateThread(function, name, data, begin, end)
+}
+//= void SDL_TLSCleanup()
+#[no_mangle]
+pub extern "C" fn x_SDL_TLSCleanup() {
+    let me = current().id;
+    threads().local.retain(|k, _| k.0 != me);
+}
+// One thread runs at a time, so what is written is seen.
+//= void SDL_MemoryBarrierReleaseFunction() => 0
+//= void SDL_MemoryBarrierAcquireFunction() => 0

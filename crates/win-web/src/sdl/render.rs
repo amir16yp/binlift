@@ -634,9 +634,15 @@ fn yuv(format: u32) -> bool {
 }
 
 fn from_yuv(y: u8, u: u8, v: u8) -> u32 {
-    let (c, d, e) = ((y as i32 - 16) * 298, u as i32 - 128, v as i32 - 128);
+    let (d, e) = (u as i32 - 128, v as i32 - 128);
+    // JPEG's full range, BT.601 and BT.709, in 256ths.
+    let (luma, red, green_u, green_v, blue) = match *yuv_mode() {
+        0 => (y as i32 * 256, 359, 88, 183, 454),
+        2 => ((y as i32 - 16) * 298, 459, 55, 136, 541),
+        _ => ((y as i32 - 16) * 298, 409, 100, 208, 516),
+    };
     let part = |v: i32| ((v + 128) >> 8).clamp(0, 255) as u32;
-    0xff00_0000 | part(c + 409 * e) << 16 | part(c - 100 * d - 208 * e) << 8 | part(c + 516 * d)
+    0xff00_0000 | part(luma + red * e) << 16 | part(luma - green_u * d - green_v * e) << 8 | part(luma + blue * d)
 }
 
 //= ptr SDL_CreateTexture(ptr, i32, i32, i32, i32)
@@ -922,6 +928,9 @@ pub extern "C" fn x_SDL_UnlockTexture(handle: u32) {
         update(t, area, at, pitch);
         free(at);
     }
+    if let Some(s) = kept().remove(&(handle, LOCKED_SURFACE)) {
+        surface::x_SDL_FreeSurface(s);
+    }
 }
 
 /// The renderer's textures are not OpenGL's.
@@ -931,3 +940,349 @@ pub extern "C" fn x_SDL_GL_BindTexture(_texture: u32, _width: u32, _height: u32)
     unsupported("binding a renderer's texture in OpenGL")
 }
 //= i32 SDL_GL_UnbindTexture(ptr) => -1
+
+// ---- Later additions ---------------------------------------------------------
+
+/// What renderers and textures keep for the program, by handle and kind.
+fn kept() -> &'static mut BTreeMap<(u32, u8), u32> {
+    global!(KEPT: BTreeMap<(u32, u8), u32> = BTreeMap::new())
+}
+const LOCKED_SURFACE: u8 = 0;
+const USER_DATA: u8 = 1;
+const SCALE_MODE: u8 = 2;
+const INTEGER_SCALE: u8 = 3;
+
+fn yuv_mode() -> &'static mut u32 {
+    global!(YUV_MODE: u32 = 1)
+}
+//= void SDL_SetYUVConversionMode(i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_SetYUVConversionMode(mode: u32) {
+    *yuv_mode() = mode;
+}
+//= i32 SDL_GetYUVConversionMode()
+#[no_mangle]
+pub extern "C" fn x_SDL_GetYUVConversionMode() -> i32 {
+    *yuv_mode() as i32
+}
+//= i32 SDL_GetYUVConversionModeForResolution(i32, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_GetYUVConversionModeForResolution(_width: i32, height: i32) -> i32 {
+    match *yuv_mode() {
+        3 => 1 + (height > 576) as i32,
+        mode => mode as i32,
+    }
+}
+//= i32 SDL_UpdateNVTexture(ptr, ptr, ptr, i32, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_UpdateNVTexture(handle: u32, area: u32, y_plane: u32, y_pitch: i32, uv_plane: u32, uv_pitch: i32) -> i32 {
+    let area = rect(area);
+    let Some(t) = texture(handle) else { return fail("that is no texture") };
+    if !matches!(t.format, NV12 | NV21) {
+        return fail("that texture has no such planes");
+    }
+    let [x, y, w, h] = area.unwrap_or([0, 0, t.width, t.height]);
+    let at = |base: u32, offset: i32| read::<u8>(base.wrapping_add(offset as u32));
+    let [ax, ay, aw, ah] = surface::intersect([x, y, w, h], [0, 0, t.width, t.height]);
+    for row in ay..ay + ah {
+        for column in ax..ax + aw {
+            let (i, j) = (column - x, row - y);
+            let pair = j / 2 * uv_pitch + i / 2 * 2;
+            let (a, b) = (at(uv_plane, pair), at(uv_plane, pair + 1));
+            let (u, v) = if t.format == NV12 { (a, b) } else { (b, a) };
+            t.pixels[(row * t.width + column) as usize] = from_yuv(at(y_plane, j * y_pitch + i), u, v);
+        }
+    }
+    0
+}
+
+//= i32 SDL_LockTextureToSurface(ptr, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_LockTextureToSurface(handle: u32, area: u32, to: u32) -> i32 {
+    let area_of = rect(area);
+    let Some(t) = texture(handle) else { return fail("that is no texture") };
+    let (format, [_, _, w, h]) = (t.format, area_of.unwrap_or([0, 0, t.width, t.height]));
+    if yuv(format) {
+        return fail("that texture has no surface");
+    }
+    let out = alloc(8);
+    let result = x_SDL_LockTexture(handle, area, out, out + 4);
+    if result == 0 {
+        let made = surface::x_SDL_CreateRGBSurfaceWithFormatFrom(read(out), w, h, 0, read(out + 4), format);
+        kept().insert((handle, LOCKED_SURFACE), made);
+        put(to, made);
+    }
+    free(out);
+    result
+}
+
+//= i32 SDL_SetTextureUserData(ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_SetTextureUserData(handle: u32, data: u32) -> i32 {
+    set(handle, |_| {
+        kept().insert((handle, USER_DATA), data);
+    })
+}
+//= i32 SDL_GetTextureUserData(ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_GetTextureUserData(handle: u32) -> i32 {
+    kept().get(&(handle, USER_DATA)).copied().unwrap_or(0) as i32
+}
+// Pictures are scaled by the nearest pixel, whatever is asked.
+//= i32 SDL_SetTextureScaleMode(ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_SetTextureScaleMode(handle: u32, mode: u32) -> i32 {
+    set(handle, |_| {
+        kept().insert((handle, SCALE_MODE), mode);
+    })
+}
+//= i32 SDL_GetTextureScaleMode(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_GetTextureScaleMode(handle: u32, to: u32) -> i32 {
+    put(to, kept().get(&(handle, SCALE_MODE)).copied().unwrap_or(0));
+    0
+}
+//= i32 SDL_RenderSetIntegerScale(ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_RenderSetIntegerScale(renderer: u32, on: u32) -> i32 {
+    change(renderer, |_| {
+        kept().insert((renderer, INTEGER_SCALE), on);
+    })
+}
+//= i32 SDL_RenderGetIntegerScale(ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_RenderGetIntegerScale(renderer: u32) -> i32 {
+    kept().get(&(renderer, INTEGER_SCALE)).copied().unwrap_or(0) as i32
+}
+
+// Everything is drawn as it is asked for, and the page sets the pace.
+//= i32 SDL_RenderFlush(ptr) => 0
+//= i32 SDL_RenderSetVSync(ptr, i32) => 0
+//= i32 SDL_RenderGetD3D11Device(ptr) => 0
+//= i32 SDL_RenderGetD3D12Device(ptr) => 0
+//= ptr SDL_RenderGetMetalLayer(ptr) => 0
+//= ptr SDL_RenderGetMetalCommandEncoder(ptr) => 0
+
+//= ptr SDL_RenderGetWindow(ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_RenderGetWindow(renderer: u32) -> u32 {
+    let on_screen = state().renderers.get(&renderer).is_some_and(|r| r.surface == 0);
+    if on_screen {
+        video().window
+    } else {
+        0
+    }
+}
+//= void SDL_RenderWindowToLogical(ptr, i32, i32, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_RenderWindowToLogical(renderer: u32, x: i32, y: i32, to_x: u32, to_y: u32) {
+    let (a, b) = state().renderers.get(&renderer).map_or((1.0, 1.0), |r| r.scale);
+    put(to_x, x as f32 / a);
+    put(to_y, y as f32 / b);
+}
+//= void SDL_RenderLogicalToWindow(ptr, float, float, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_RenderLogicalToWindow(renderer: u32, x: f32, y: f32, to_x: u32, to_y: u32) {
+    let (a, b) = state().renderers.get(&renderer).map_or((1.0, 1.0), |r| r.scale);
+    put(to_x, (x * a) as i32);
+    put(to_y, (y * b) as i32);
+}
+
+// ---- In fractions of pixels, which are rounded -------------------------------
+
+/// `count` groups of `size` floats as integers, for as long as `how` runs.
+fn rounded(from: u32, count: i32, size: u32, how: impl FnOnce(u32) -> i32) -> i32 {
+    if from == 0 {
+        return how(0);
+    }
+    let n = count.max(0) as u32 * size;
+    let to = alloc(4 * n.max(1));
+    for i in 0..n {
+        write(to + 4 * i, read::<f32>(from + 4 * i).round() as i32);
+    }
+    let result = how(to);
+    free(to);
+    result
+}
+//= i32 SDL_RenderDrawPointF(ptr, float, float)
+#[no_mangle]
+pub extern "C" fn x_SDL_RenderDrawPointF(renderer: u32, x: f32, y: f32) -> i32 {
+    x_SDL_RenderDrawPoint(renderer, x.round() as i32, y.round() as i32)
+}
+//= i32 SDL_RenderDrawPointsF(ptr, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_RenderDrawPointsF(renderer: u32, points: u32, count: i32) -> i32 {
+    rounded(points, count, 2, |p| x_SDL_RenderDrawPoints(renderer, p, count))
+}
+//= i32 SDL_RenderDrawLineF(ptr, float, float, float, float)
+#[no_mangle]
+pub extern "C" fn x_SDL_RenderDrawLineF(renderer: u32, x1: f32, y1: f32, x2: f32, y2: f32) -> i32 {
+    let r = |v: f32| v.round() as i32;
+    x_SDL_RenderDrawLine(renderer, r(x1), r(y1), r(x2), r(y2))
+}
+//= i32 SDL_RenderDrawLinesF(ptr, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_RenderDrawLinesF(renderer: u32, points: u32, count: i32) -> i32 {
+    rounded(points, count, 2, |p| x_SDL_RenderDrawLines(renderer, p, count))
+}
+//= i32 SDL_RenderDrawRectF(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_RenderDrawRectF(renderer: u32, area: u32) -> i32 {
+    rounded(area, 1, 4, |a| x_SDL_RenderDrawRect(renderer, a))
+}
+//= i32 SDL_RenderDrawRectsF(ptr, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_RenderDrawRectsF(renderer: u32, areas: u32, count: i32) -> i32 {
+    rounded(areas, count, 4, |a| x_SDL_RenderDrawRects(renderer, a, count))
+}
+//= i32 SDL_RenderFillRectF(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_RenderFillRectF(renderer: u32, area: u32) -> i32 {
+    rounded(area, 1, 4, |a| x_SDL_RenderFillRect(renderer, a))
+}
+//= i32 SDL_RenderFillRectsF(ptr, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_RenderFillRectsF(renderer: u32, areas: u32, count: i32) -> i32 {
+    rounded(areas, count, 4, |a| x_SDL_RenderFillRects(renderer, a, count))
+}
+//= i32 SDL_RenderCopyF(ptr, ptr, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_SDL_RenderCopyF(renderer: u32, texture: u32, from: u32, to: u32) -> i32 {
+    rounded(to, 1, 4, |to| copy(renderer, texture, from, to, 0.0, 0, 0))
+}
+//= i32 SDL_RenderCopyExF(ptr, ptr, ptr, ptr, double, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_RenderCopyExF(
+    renderer: u32,
+    texture: u32,
+    from: u32,
+    to: u32,
+    angle: f64,
+    center: u32,
+    flip: u32,
+) -> i32 {
+    rounded(to, 1, 4, |to| rounded(center, 1, 2, |center| copy(renderer, texture, from, to, angle, center, flip)))
+}
+
+// ---- Triangles ---------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct Vertex {
+    at: [f32; 2],
+    color: [u8; 4],
+    texture: [f32; 2],
+}
+
+/// Fill the pixels whose centers are in the triangle. An edge that two share
+/// belongs to one of them.
+fn triangle(c: &mut Canvas, mut v: [Vertex; 3], t: Option<&Texture>, mode: u32) {
+    for p in &mut v {
+        p.at = [c.origin.0 as f32 + p.at[0] * c.scale.0, c.origin.1 as f32 + p.at[1] * c.scale.1];
+    }
+    let edge = |a: [f32; 2], b: [f32; 2], p: [f32; 2]| (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+    let mut area = edge(v[0].at, v[1].at, v[2].at);
+    if area < 0.0 {
+        v.swap(1, 2);
+        area = -area;
+    }
+    if !area.is_finite() || area == 0.0 {
+        return;
+    }
+    let low = |i: usize| v.iter().map(|p| p.at[i]).fold(f32::INFINITY, f32::min).floor() as i32;
+    let high = |i: usize| v.iter().map(|p| p.at[i]).fold(f32::NEG_INFINITY, f32::max).ceil() as i32;
+    let [ax, ay, aw, ah] = surface::intersect([low(0), low(1), high(0) - low(0), high(1) - low(1)], c.clip);
+    for y in ay..ay + ah {
+        for x in ax..ax + aw {
+            let p = [x as f32 + 0.5, y as f32 + 0.5];
+            let mut weights = [0.0f32; 3];
+            let inside = (0..3).all(|i| {
+                let (a, b) = (v[(i + 1) % 3].at, v[(i + 2) % 3].at);
+                let w = edge(a, b, p);
+                weights[i] = w / area;
+                let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                w > 0.0 || w == 0.0 && (dy < 0.0 || dy == 0.0 && dx > 0.0)
+            });
+            if !inside {
+                continue;
+            }
+            let mix = |part: &dyn Fn(&Vertex) -> f32| (0..3).map(|i| weights[i] * part(&v[i])).sum::<f32>();
+            let channel = |n: usize| (mix(&|p| p.color[n] as f32) + 0.5).clamp(0.0, 255.0) as u32;
+            let color = channel(3) << 24 | channel(0) << 16 | channel(1) << 8 | channel(2);
+            let source = match t {
+                Some(t) => {
+                    let along = |n: usize, size: i32| (mix(&|p| p.texture[n]) * size as f32).floor() as i32;
+                    let u = along(0, t.width).clamp(0, t.width - 1);
+                    let w = along(1, t.height).clamp(0, t.height - 1);
+                    modulate(t.pixels[(w * t.width + u) as usize], color)
+                }
+                None => color,
+            };
+            let to = &mut c.pixels[(y * c.width + x) as usize];
+            *to = blend(source, *to, t.map_or(mode, |t| t.blend));
+        }
+    }
+}
+
+/// Draw `count` corners, three to a triangle, in the order that the indices
+/// give if there are some.
+fn geometry(renderer: u32, handle: u32, corner: impl Fn(u32) -> Vertex, count: i32, indices: u32, listed: i32, size: u32) -> i32 {
+    if handle != 0 && (!state().textures.contains_key(&handle) || x_SDL_GetRenderTarget(renderer) == handle) {
+        return fail("that texture cannot be drawn");
+    }
+    let t = state().textures.remove(&handle);
+    let total = if indices != 0 { listed } else { count }.max(0) as u32;
+    let result = draw(renderer, |c, _, mode| {
+        for first in (0..total / 3).map(|n| 3 * n) {
+            let number = |i: u32| {
+                if indices == 0 {
+                    return i;
+                }
+                surface::read_pixel(indices + i * size, size)
+            };
+            let numbers = [number(first), number(first + 1), number(first + 2)];
+            if numbers.iter().all(|&n| n < count.max(0) as u32) {
+                triangle(c, numbers.map(&corner), t.as_ref(), mode);
+            }
+        }
+    });
+    if let Some(t) = t {
+        state().textures.insert(handle, t);
+    }
+    result
+}
+
+//= i32 SDL_RenderGeometry(ptr, ptr, ptr, i32, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_RenderGeometry(renderer: u32, texture: u32, vertices: u32, count: i32, indices: u32, listed: i32) -> i32 {
+    let corner = |i: u32| {
+        let at = vertices + 20 * i;
+        Vertex { at: read(at), color: read(at + 8), texture: read(at + 12) }
+    };
+    geometry(renderer, texture, corner, count, indices, listed, 4)
+}
+//= i32 SDL_RenderGeometryRaw(ptr, ptr, ptr, i32, ptr, i32, ptr, i32, i32, ptr, i32, i32)
+#[no_mangle]
+pub extern "C" fn x_SDL_RenderGeometryRaw(
+    renderer: u32,
+    texture: u32,
+    places: u32,
+    place_stride: u32,
+    colors: u32,
+    color_stride: u32,
+    coordinates: u32,
+    coordinate_stride: u32,
+    count: i32,
+    indices: u32,
+    listed: i32,
+    size: u32,
+) -> i32 {
+    if places == 0 || colors == 0 || indices != 0 && !matches!(size, 1 | 2 | 4) {
+        return fail("those corners cannot be read");
+    }
+    let corner = |i: u32| Vertex {
+        at: read(places + place_stride * i),
+        color: read(colors + color_stride * i),
+        texture: if coordinates == 0 { [0.0; 2] } else { read(coordinates + coordinate_stride * i) },
+    };
+    geometry(renderer, texture, corner, count, indices, listed, size)
+}
