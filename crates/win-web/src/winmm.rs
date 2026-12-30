@@ -67,7 +67,7 @@ pub fn work() {
 #[no_mangle]
 pub extern "C" fn x_binlift_media(_: u32) -> i32 {
     loop {
-        let next = go_off().min(midi::play()).min(waveout::play());
+        let next = go_off().min(midi::play()).min(waveout::play()).min(crate::sdl::audio::play());
         wait(if next.is_finite() { next.max(0.5) } else { -1.0 });
     }
 }

@@ -83,6 +83,11 @@ fn ending(name: &str) -> &str {
 /// whole path for what is elsewhere.
 pub fn key(path: &[u8]) -> String {
     let p = String::from_utf8_lossy(path).replace('\\', "/").to_ascii_lowercase();
+    // A drive's letter without a slash is of where one is on that drive.
+    let p = match p.strip_prefix("c:") {
+        Some(rest) if !rest.starts_with('/') => rest.to_string(),
+        _ => p,
+    };
     let full =
         if p.as_bytes().get(1) == Some(&b':') || p.starts_with('/') { p } else { format!("{}{p}", files().current) };
     let mut parts = Vec::new();
@@ -513,6 +518,10 @@ pub extern "C" fn x_SetCurrentDirectoryA(path: u32) -> i32 {
 #[no_mangle]
 pub extern "C" fn x_GetFullPathNameA(path: u32, capacity: u32, to: u32, file: u32) -> i32 {
     let given = String::from_utf8_lossy(cstr(path)).replace('/', "\\");
+    let given = match given.strip_prefix("C:").or_else(|| given.strip_prefix("c:")) {
+        Some(rest) if !rest.starts_with('\\') => rest.to_string(),
+        _ => given,
+    };
     let whole = if given.as_bytes().get(1) == Some(&b':') {
         given
     } else if given.starts_with('\\') {
@@ -752,3 +761,73 @@ pub extern "C" fn x_SetFilePointerEx(handle: i64, distance: i64, to: u32, from: 
 pub extern "C" fn x_FindFirstFileW(path: u32, to: u32) -> i64 {
     x_FindFirstFileExW(path, 0, to, 0, 0, 0)
 }
+
+//= i32 GetFileAttributesExW(wpath, i32, ptr)
+#[no_mangle]
+pub extern "C" fn x_GetFileAttributesExW(path: u32, _level: u32, to: u32) -> i32 {
+    let attributes = x_GetFileAttributesA(path);
+    if attributes == -1 {
+        return 0;
+    }
+    bytes(to, 36).fill(0);
+    write(to, attributes);
+    write(to + 32, size(&key(cstr(path))).unwrap_or(0));
+    1
+}
+
+//= i32 GetFileInformationByHandle(i64, ptr)
+#[no_mangle]
+pub extern "C" fn x_GetFileInformationByHandle(handle: i64, to: u32) -> i32 {
+    let Some(f) = files().open.get(&handle) else {
+        set_error(6);
+        return 0;
+    };
+    let length = f.length();
+    bytes(to, 52).fill(0);
+    write(to, 0x80u32);
+    write(to + 32, (length >> 32) as u32);
+    write(to + 36, length as u32);
+    write(to + 40, 1u32);
+    1
+}
+
+/// Write a narrow string as a wide one; returns its length, or what it needs.
+fn widen_into(narrow: u32, capacity: u32, to: u32) -> i32 {
+    let wide: Vec<u16> = String::from_utf8_lossy(cstr(narrow)).encode_utf16().collect();
+    if wide.len() as u32 >= capacity {
+        return wide.len() as i32 + 1;
+    }
+    for (i, c) in wide.iter().chain([&0]).enumerate() {
+        write(to + 2 * i as u32, *c);
+    }
+    wide.len() as i32
+}
+
+//= i32 GetCurrentDirectoryW(i32, ptr)
+#[no_mangle]
+pub extern "C" fn x_GetCurrentDirectoryW(capacity: u32, to: u32) -> i32 {
+    let narrow = alloc(1024);
+    x_GetCurrentDirectoryA(1024, narrow);
+    let n = widen_into(narrow, capacity, to);
+    free(narrow);
+    n
+}
+
+//= i32 GetFullPathNameW(wpath, i32, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_GetFullPathNameW(path: u32, capacity: u32, to: u32, file: u32) -> i32 {
+    let narrow = alloc(1024);
+    x_GetFullPathNameA(path, 1024, narrow, 0);
+    let n = widen_into(narrow, capacity, to);
+    free(narrow);
+    if file != 0 && (n as u32) < capacity {
+        let after = (0..n as u32).rev().find(|&i| read::<u16>(to + 2 * i) == b'\\' as u16).map_or(0, |i| i + 1);
+        write(file, if after < n as u32 { to + 2 * after } else { 0 });
+    }
+    n
+}
+
+//= i32 CreateDirectoryW(wpath, ptr) = x_CreateDirectoryA
+//= i32 GetDriveTypeW(wpath) = x_GetDriveTypeA
+//= i32 AreFileApisANSI() => 1
+//= i32 PeekNamedPipe(i64, ptr, i32, ptr, ptr, ptr) => 0

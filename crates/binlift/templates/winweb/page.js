@@ -134,6 +134,8 @@ async function start() {
         sides[1].gain.value = m.right;
       } else if (m.type === "gamma") {
         gamma(m.ramp);
+      } else if (m.type === "cursor") {
+        canvas.style.cursor = m.shown ? "" : "none";
       } else if (m.type === "mouse") {
         hold(m.held);
       } else if (m.type === "file") {

@@ -57,6 +57,17 @@ pub static WEB32: System = System {
         "win32-joystick", "joystick.rs", "winmm's joysticks, from a gamepad";
         "win32-acm", "acm.rs", "msacm32's converters";
         "win32-net", "net.rs", "Sockets that reach nobody";
+        "win32-sdl2", "sdl/mod.rs", "SDL 2: its start, errors, time and messages";
+        "win32-sdl2-stdlib", "sdl/stdlib.rs", "SDL 2's copy of the C library";
+        "win32-sdl2-video", "sdl/video.rs", "SDL 2's window, display and OpenGL";
+        "win32-sdl2-render", "sdl/render.rs", "SDL 2's renderer to WebGPU";
+        "win32-sdl2-surface", "sdl/surface.rs", "SDL 2's pixels, surfaces, rectangles and BMP files";
+        "win32-sdl2-rwops", "sdl/rwops.rs", "SDL 2's streams";
+        "win32-sdl2-thread", "sdl/thread.rs", "SDL 2's threads, locks, atomics and timers";
+        "win32-sdl2-system", "sdl/system.rs", "SDL 2's system queries, log, hints and libraries";
+        "win32-sdl2-events", "sdl/events.rs", "SDL 2's events, keyboard and mouse";
+        "win32-sdl2-pad", "sdl/pad.rs", "SDL 2's joystick and game controller";
+        "win32-sdl2-audio", "sdl/audio.rs", "SDL 2's sound to Web Audio";
     },
     support: &[],
     // A guest address is an address of the WebAssembly memory.

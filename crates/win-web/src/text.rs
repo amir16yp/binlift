@@ -267,8 +267,48 @@ pub extern "C" fn x_lstrcmpiA(a: u32, b: u32) -> i32 {
     x_CompareStringA(0, 1, a, -1, b, -1) - 2
 }
 
-/// `wsprintf`'s formats, which have no decimals, with the arguments at `slot`.
-fn format(f: &[u8], mut slot: u32) -> Vec<u8> {
+/// `printf`'s formats, with the arguments at `slot`; SDL's share them.
+/// A number without a sign as `%f`, `%e` and `%g` of C write it.
+fn float(v: f64, kind: u8, precision: Option<usize>, sharp: bool) -> String {
+    let precision = precision.unwrap_or(6).min(64);
+    let upper = |s: String| if kind.is_ascii_uppercase() { s.to_ascii_uppercase() } else { s };
+    if !v.is_finite() {
+        return upper(if v.is_nan() { "nan" } else { "inf" }.into());
+    }
+    // The digits and the power of ten of `%e`.
+    let parts = |places: usize| {
+        let s = format!("{v:.places$e}");
+        let (digits, power) = s.split_once('e').unwrap_or((s.as_str(), "0"));
+        (digits.to_string(), power.parse::<i32>().unwrap_or(0))
+    };
+    let joined = |digits: &str, power: i32| {
+        format!("{digits}e{}{:02}", if power < 0 { '-' } else { '+' }, power.abs())
+    };
+    upper(match kind.to_ascii_lowercase() {
+        b'f' => format!("{v:.precision$}"),
+        b'e' => {
+            let (digits, power) = parts(precision);
+            joined(&digits, power)
+        }
+        _ => {
+            let shown = precision.max(1) as i32;
+            let (digits, power) = parts(shown as usize - 1);
+            let scientific = power < -4 || power >= shown;
+            let mut s = if scientific { digits } else { format!("{v:.*}", (shown - 1 - power) as usize) };
+            // Zeros at the end say nothing.
+            if !sharp && s.contains('.') {
+                s.truncate(s.trim_end_matches('0').trim_end_matches('.').len());
+            }
+            if scientific {
+                joined(&s, power)
+            } else {
+                s
+            }
+        }
+    })
+}
+
+pub(crate) fn format(f: &[u8], mut slot: u32) -> Vec<u8> {
     let mut out = Vec::new();
     let mut next = || {
         slot += 4;
@@ -284,11 +324,14 @@ fn format(f: &[u8], mut slot: u32) -> Vec<u8> {
         }
         i += 1;
         let (mut left, mut zero, mut sharp) = (false, false, false);
+        let mut plus: &[u8] = b"";
         loop {
             match at(i) {
                 b'-' => left = true,
                 b'0' => zero = true,
                 b'#' => sharp = true,
+                b'+' => plus = b"+",
+                b' ' if plus.is_empty() => plus = b" ",
                 _ => break,
             }
             i += 1;
@@ -313,7 +356,10 @@ fn format(f: &[u8], mut slot: u32) -> Vec<u8> {
         let (mut wide, mut short, mut long) = (false, false, false);
         loop {
             match at(i) {
-                b'l' | b'w' => wide = true,
+                b'l' | b'w' => {
+                    long |= at(i) == b'l' && at(i + 1) == b'l';
+                    wide = true;
+                }
                 b'h' => short = true,
                 b'I' if f[i..].starts_with(b"I64") => {
                     long = true;
@@ -331,9 +377,7 @@ fn format(f: &[u8], mut slot: u32) -> Vec<u8> {
             b'd' | b'i' => {
                 let v = value();
                 let v = if long { v as i64 } else { v as u32 as i32 as i64 };
-                if v < 0 {
-                    sign = b"-";
-                }
+                sign = if v < 0 { b"-" } else { plus };
                 Some(v.unsigned_abs().to_string())
             }
             b'u' => Some(value().to_string()),
@@ -348,10 +392,17 @@ fn format(f: &[u8], mut slot: u32) -> Vec<u8> {
                     _ => format!("{v:08X}"),
                 })
             }
+            b'f' | b'F' | b'e' | b'E' | b'g' | b'G' => {
+                let low = value() as u32 as u64;
+                let v = f64::from_bits(low | (value() as u32 as u64) << 32);
+                sign = if v.is_sign_negative() { b"-" } else { plus };
+                Some(float(v.abs(), kind, precision, sharp))
+            }
             _ => None,
         };
         let is_number = digits.is_some();
         let mut body = match (digits, kind) {
+            (Some(d), b'f' | b'F' | b'e' | b'E' | b'g' | b'G') => d.into_bytes(),
             (Some(d), _) => format!("{d:0>0$}", precision.unwrap_or(1), d = d).into_bytes(),
             (_, b'c' | b'C') => vec![next() as u8],
             (_, b's' | b'S') => {

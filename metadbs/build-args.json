@@ -19,5 +19,9 @@
       "--include", "text",
       "--include", "stream.ini"
     ]
+  },
+  "7ae0f867c543da9107102301a239bbf055cf8170fb495d5c4f9dcf4137ab73ee": {
+    "name": "Postal Classic and Uncut (GOG), Postal.exe",
+    "web": ["--include", "res"]
   }
 }

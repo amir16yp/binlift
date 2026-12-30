@@ -454,7 +454,8 @@ fn rect(to: u32, values: [i32; 4]) {
 //= i32 GetWindowRect(i32, ptr) = x_GetClientRect
 #[no_mangle]
 pub extern "C" fn x_GetClientRect(window: u32, to: u32) -> i32 {
-    let (w, h) = user().windows.get(&window).map_or(SCREEN, |w| (w.width, w.height));
+    let (w, h) = crate::sdl::video::size_of(window)
+        .unwrap_or_else(|| user().windows.get(&window).map_or(SCREEN, |w| (w.width, w.height)));
     rect(to, [0, 0, w, h]);
     1
 }

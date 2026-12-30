@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The commands, as `gpu.js` numbers them.
-mod op {
+pub(crate) mod op {
     pub const DEVICE: u32 = 1;
     pub const TEXTURE: u32 = 2;
     pub const UPLOAD: u32 = 3;

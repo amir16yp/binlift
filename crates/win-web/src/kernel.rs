@@ -1555,3 +1555,46 @@ pub extern "C" fn x_SysFreeString(string: u32) {
         free(string - 4);
     }
 }
+
+//= void OutputDebugStringW(wstr) = x_OutputDebugStringA
+//= i32 GetConsoleCP() => 65001
+//= i32 ReadConsoleW(i64, ptr, i32, ptr, ptr) => 0
+
+//= i32 SystemTimeToTzSpecificLocalTime(ptr, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_SystemTimeToTzSpecificLocalTime(_zone: u32, from: u32, to: u32) -> i32 {
+    let part = |i: u32| read::<u16>(from + 2 * i) as i64;
+    let (mut y, m, d) = (part(0), part(1), part(3));
+    // Howard Hinnant's civil dates to days.
+    y -= (m <= 2) as i64;
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    let seconds = days * 86400 + part(4) * 3600 + part(5) * 60 + part(6);
+    let zone = unsafe { host::blw_zone() } as i64 * 60;
+    system_time(to, (seconds + zone) as f64 + part(7) as f64 / 1000.0);
+    1
+}
+
+//= i32 GetTimeFormatW(i32, i32, ptr, ptr, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_GetTimeFormatW(_l: u32, _f: u32, _t: u32, _format: u32, to: u32, capacity: u32) -> i32 {
+    put_wide(to, capacity, "00:00:00") as i32 + 1
+}
+
+//= i32 GetDateFormatW(i32, i32, ptr, ptr, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_GetDateFormatW(_l: u32, _f: u32, _t: u32, _format: u32, to: u32, capacity: u32) -> i32 {
+    put_wide(to, capacity, "01/01/2004") as i32 + 1
+}
+
+//= i32 EnumSystemLocalesW(i32, i32)
+#[no_mangle]
+pub extern "C" fn x_EnumSystemLocalesW(callback: u32, _flags: u32) -> i32 {
+    let name = alloc(32);
+    put_wide(name, 16, "00000409");
+    call(callback, &[name]);
+    free(name);
+    1
+}

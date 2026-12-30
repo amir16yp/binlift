@@ -408,6 +408,26 @@ pub fn named(name: &str) -> u32 {
     found.map_or(0, |n| APIS + 16 * n as u32)
 }
 
+/// Push a function's floating-point result, which 32-bit programs take on the
+/// FPU's stack, as an extended number.
+#[export_name = "bl32.push"]
+pub extern "C" fn push_double(cpu: *mut State, v: f64) {
+    let fpu = unsafe { &mut (*cpu).fpu };
+    let top = ((fpu.status >> 11).wrapping_sub(1) & 7) as usize;
+    fpu.status = fpu.status & !0x3800 | (top as u16) << 11;
+    fpu.empty &= !(1 << top);
+    let bits = v.to_bits();
+    let (e, m) = ((bits >> 52 & 0x7ff) as u16, bits & 0xf_ffff_ffff_ffff);
+    let sign = (bits >> 63) as u16 * 0x8000;
+    fpu.regs[top] = match e {
+        0x7ff => (1 << 63 | m << 11, sign | 0x7fff),
+        0 if m == 0 => (0, sign),
+        // Too small to be normal as a double, but not as an extended number.
+        0 => (m << m.leading_zeros(), sign | (16383 - 1022 - (m.leading_zeros() as u16 - 11))),
+        _ => (1 << 63 | m << 11, sign | (e + 16383 - 1023)),
+    };
+}
+
 #[export_name = "bl32.host"]
 pub extern "C" fn host_of(a: u32) -> u32 {
     a

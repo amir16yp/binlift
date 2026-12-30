@@ -173,7 +173,7 @@ impl Family {
         let mut all: Vec<Api> =
             lines.flat_map(|l| Api::parse(l).unwrap_or_else(|| panic!("{}: cannot parse {l:?}", self.name))).collect();
         for a in &mut all {
-            a.cdecl = self.name == "win32-crt";
+            a.cdecl = self.name == "win32-crt" || self.name.starts_with("win32-sdl2");
             if let Kind::Call { host, .. } = &mut a.kind {
                 if host.is_empty() {
                     // C has names of its own, which these must not be.
@@ -217,7 +217,9 @@ impl Lookup {
     }
 
     fn find(&self, i: &Import) -> Option<&Api> {
-        if !is_system(&i.dll) {
+        // The browser's runtime has SDL 2 of its own; no other system declares
+        // its functions.
+        if !is_system(&i.dll) && !i.dll.eq_ignore_ascii_case("sdl2.dll") {
             return None;
         }
         match &i.name {

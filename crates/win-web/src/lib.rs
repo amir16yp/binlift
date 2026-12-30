@@ -34,6 +34,7 @@ mod mixer;
 mod mmio;
 mod net;
 mod quartz;
+mod sdl;
 mod text;
 mod user;
 mod waveout;

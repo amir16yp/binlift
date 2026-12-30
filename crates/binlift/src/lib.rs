@@ -232,7 +232,7 @@ pub fn rebase(bytes: Vec<u8>, system: &System) -> Result<Vec<u8>> {
 /// The DLLs and plugins that a 32-bit program at `file` brings with it, to be
 /// lifted into one image with it. Each stays at the address it was linked for
 /// if that is free and below `end`, and is moved otherwise.
-pub fn together(file: &Path, bytes: &[u8], end: u64) -> Result<Vec<(String, Vec<u8>)>> {
+pub fn together(file: &Path, bytes: &[u8], end: u64, replaced: &[&str]) -> Result<Vec<(String, Vec<u8>)>> {
     use lift_formats::pe::{Pe, MACHINE_I386};
     let folder = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let list = |folder: &Path| -> Result<Vec<PathBuf>> {
@@ -254,7 +254,7 @@ pub fn together(file: &Path, bytes: &[u8], end: u64) -> Result<Vec<(String, Vec<
     let mut out = Vec::new();
     for path in found {
         let name = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-        if lift_winapi::is_system(&name) {
+        if lift_winapi::is_system(&name) || replaced.contains(&name.as_str()) {
             continue;
         }
         let mut bytes = std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;

@@ -27,6 +27,8 @@ extern "C" {
     pub fn blw_event(to: *mut u32) -> u32;
     /// Whether the program wants to know how the mouse moves, not where it is.
     pub fn blw_mouse(held: u32);
+    /// Whether the cursor is seen over the picture.
+    pub fn blw_cursor(shown: u32);
     /// The size of a bundled or saved file, or -1. The name is in small letters.
     pub fn blw_file_size(name: *const u8, len: usize) -> i32;
     /// Copy `count` bytes at `at` of a file, which has as many.
