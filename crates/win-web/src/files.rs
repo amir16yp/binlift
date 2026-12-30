@@ -176,7 +176,9 @@ fn open(path: &[u8], access: u32, disposition: u32) -> i64 {
     let f = files();
     f.deleted.remove(&name);
     f.next += 4;
-    file.written = access & 0x4000_0000 != 0 && (!exists || matches!(disposition, 2 | 5));
+    // One that is new is there however it was opened; one that is cut to
+    // nothing changes.
+    file.written = !exists || access & 0x4000_0000 != 0 && matches!(disposition, 2 | 5);
     if file.written {
         // It is there from now on, though what is in it is seen once it is closed.
         f.saved.insert(name, Vec::new());
@@ -325,8 +327,13 @@ pub extern "C" fn x_SetFilePointer(handle: i64, low: i32, high: u32, from: u32) 
 //= i32 GetFileSize(i64, ptr)
 #[no_mangle]
 pub extern "C" fn x_GetFileSize(handle: i64, high: u32) -> i32 {
-    put(high, 0u32);
-    files().open.get(&handle).map_or(-1, |f| f.length() as i32)
+    let Some(f) = files().open.get(&handle) else {
+        set_error(6);
+        return -1;
+    };
+    put(high, (f.length() >> 32) as u32);
+    set_error(0);
+    f.length() as i32
 }
 
 //= i32 SetEndOfFile(i64)
@@ -375,7 +382,7 @@ pub extern "C" fn x_unlink(path: u32) -> i32 {
 #[no_mangle]
 pub extern "C" fn x_CreateDirectoryA(path: u32, _sa: u32) -> i32 {
     let name = key(cstr(path));
-    if is_folder(&name) {
+    if is_folder(&name) || size(&name).is_some() {
         set_error(183);
         return 0;
     }
@@ -432,7 +439,9 @@ pub extern "C" fn x_FindFirstFileA(path: u32, to: u32) -> i64 {
             Some((first, _)) => (first, true),
             None => (rest, false),
         };
-        if matches(pattern.as_bytes(), first.as_bytes()) {
+        // ".*" at the end also stands for no ending at all.
+        let bare = pattern.strip_suffix(".*").filter(|_| !first.contains('.'));
+        if matches(pattern.as_bytes(), first.as_bytes()) || bare.is_some_and(|p| matches(p.as_bytes(), first.as_bytes())) {
             let length = if is_folder { 0 } else { size(&name).unwrap_or(0) };
             entries.insert(first.to_string(), (length, is_folder));
         }
@@ -481,6 +490,10 @@ pub extern "C" fn x_GetCurrentDirectoryA(capacity: u32, to: u32) -> i32 {
     } else {
         format!("{FOLDER}\\{current}")
     };
+    // Without room, how much there has to be, the zero included.
+    if whole.len() as u32 >= capacity {
+        return whole.len() as i32 + 1;
+    }
     put_str(to, capacity, whole.as_bytes());
     whole.len() as i32
 }
@@ -597,7 +610,8 @@ fn place(from: u32, to: u32, fail: bool, leave: bool) -> i32 {
         return 0;
     };
     if fail && size(&b).is_some() {
-        set_error(183);
+        // CopyFile and MoveFile say this differently.
+        set_error(if leave { 80 } else { 183 });
         return 0;
     }
     if a == b {
@@ -628,6 +642,9 @@ pub extern "C" fn x_CopyFileA(from: u32, to: u32, fail: i32) -> i32 {
 #[no_mangle]
 pub extern "C" fn x_GetTempPathA(capacity: u32, to: u32) -> i32 {
     let path = b"C:\\Users\\Player\\AppData\\Local\\Temp\\";
+    if path.len() as u32 >= capacity {
+        return path.len() as i32 + 1;
+    }
     put_str(to, capacity, path);
     path.len() as i32
 }

@@ -3,7 +3,7 @@
 
 use crate::core::{global, *};
 use crate::host::{self, log};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub const SCREEN: (i32, i32) = (1024, 768);
 
@@ -31,6 +31,10 @@ struct Message {
 #[derive(Default)]
 struct User {
     classes: BTreeMap<String, u32>,
+    /// The procedures of the classes that hear of double clicks, and the last
+    /// press that could be the first of one.
+    doubled: BTreeSet<u32>,
+    clicked: Option<(u32, u32, u32, (i32, i32))>,
     windows: BTreeMap<u32, Window>,
     queue: VecDeque<Message>,
     /// By virtual key: whether it is down, and whether it was since asked.
@@ -135,6 +139,21 @@ fn place(x: u32, y: u32) -> u32 {
     (u.cursor.1 as u32) << 16 | (u.cursor.0 as u32 & 0xffff)
 }
 
+/// The message of a button going down: that of a double click if the same one
+/// went down there a moment ago and the window's class hears of those.
+fn pressed(window: u32, message: u32) -> u32 {
+    let (now, u) = (ticks(), user());
+    let at = u.cursor;
+    let second = u.clicked.take().is_some_and(|(w, m, time, from)| {
+        w == window && m == message && now.wrapping_sub(time) <= 500 && (at.0 - from.0).abs() <= 2 && (at.1 - from.1).abs() <= 2
+    });
+    if second && u.windows.get(&window).is_some_and(|w| u.doubled.contains(&w.procedure)) {
+        return message + 2;
+    }
+    u.clicked = Some((window, message, now, at));
+    message
+}
+
 /// What a message of the mouse says is held: its buttons, shift and control.
 fn mouse_keys() -> u32 {
     let keys = &user().keys;
@@ -215,7 +234,8 @@ pub fn pump() {
                 };
                 let key = &mut user().keys[vk];
                 *key = (down, key.1 || down);
-                post(window, message + !down as u32, side << 16 | mouse_keys(), at);
+                let message = if down { pressed(window, message) } else { message + 1 };
+                post(window, message, side << 16 | mouse_keys(), at);
             }
             6 => {
                 user().moved[2] += e[1] as u16 as i16 as i32;
@@ -262,6 +282,9 @@ pub extern "C" fn x_RegisterClassA(at: u32) -> i32 {
     let name = String::from_utf8_lossy(cstr(read(at + 36))).to_ascii_lowercase();
     let u = user();
     u.classes.insert(name, read(at + 4));
+    if read::<u32>(at) & 8 != 0 {
+        u.doubled.insert(read(at + 4));
+    }
     0xc000 + u.classes.len() as i32
 }
 

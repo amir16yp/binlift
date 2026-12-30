@@ -9,6 +9,10 @@ use std::collections::BTreeMap;
 struct Kernel {
     /// Events, mutexes, semaphores and threads, by handle.
     objects: BTreeMap<i64, Object>,
+    /// How many more times than once a handle has to be closed, and what the
+    /// objects with names are found by.
+    copies: BTreeMap<i64, u32>,
+    names: BTreeMap<(u8, String), i64>,
     next: i64,
     tls: Vec<bool>,
     command_line: u32,
@@ -35,6 +39,29 @@ fn add(o: Object) -> i64 {
     k.next += 4;
     k.objects.insert(k.next, o);
     k.next
+}
+
+/// A new object, or if one of this kind has the name already, that one.
+fn object_named(kind: u8, name: String, o: Object) -> i64 {
+    let k = kernel();
+    if let Some(&handle) = k.names.get(&(kind, name.clone())) {
+        *k.copies.entry(handle).or_default() += 1;
+        set_error(183);
+        return handle;
+    }
+    set_error(0);
+    let handle = add(o);
+    if !name.is_empty() {
+        kernel().names.insert((kind, name), handle);
+    }
+    handle
+}
+
+fn name_at(at: u32) -> String {
+    if at == 0 {
+        return String::new();
+    }
+    String::from_utf8_lossy(cstr(at)).into_owned()
 }
 
 fn text(at: &mut u32, s: &[u8]) -> u32 {
@@ -681,8 +708,8 @@ pub extern "C" fn x_SetThreadPriority(_handle: i64, _priority: i32) -> i32 {
 }
 //= i64 CreateEventA(ptr, i32, i32, ptr)
 #[no_mangle]
-pub extern "C" fn x_CreateEventA(_sa: u32, manual: i32, set: i32, _name: u32) -> i64 {
-    add(Object::Event { set: set != 0, manual: manual != 0 })
+pub extern "C" fn x_CreateEventA(_sa: u32, manual: i32, set: i32, name: u32) -> i64 {
+    object_named(0, name_at(name), Object::Event { set: set != 0, manual: manual != 0 })
 }
 //= i32 SetEvent(i64)
 #[no_mangle]
@@ -706,9 +733,9 @@ pub fn set_event(handle: i64, to: bool) -> i32 {
 }
 //= i64 CreateMutexA(ptr, i32, ptr)
 #[no_mangle]
-pub extern "C" fn x_CreateMutexA(_sa: u32, owned: i32, _name: u32) -> i64 {
+pub extern "C" fn x_CreateMutexA(_sa: u32, owned: i32, name: u32) -> i64 {
     let owner = if owned != 0 { current().id } else { 0 };
-    add(Object::Mutex { owner, count: (owned != 0) as u32 })
+    object_named(1, name_at(name), Object::Mutex { owner, count: (owned != 0) as u32 })
 }
 //= i32 ReleaseMutex(i64)
 #[no_mangle]
@@ -723,31 +750,54 @@ pub extern "C" fn x_ReleaseMutex(handle: i64) -> i32 {
             }
             1
         }
-        _ => 0,
+        Some(Object::Mutex { .. }) => {
+            set_error(288);
+            0
+        }
+        _ => {
+            set_error(6);
+            0
+        }
     }
 }
 //= i64 CreateSemaphoreA(ptr, i32, i32, ptr)
 #[no_mangle]
-pub extern "C" fn x_CreateSemaphoreA(_sa: u32, count: i32, most: i32, _name: u32) -> i64 {
-    add(Object::Semaphore { count, most })
+pub extern "C" fn x_CreateSemaphoreA(_sa: u32, count: i32, most: i32, name: u32) -> i64 {
+    object_named(2, name_at(name), Object::Semaphore { count, most })
 }
 //= i32 ReleaseSemaphore(i64, i32, ptr)
 #[no_mangle]
 pub extern "C" fn x_ReleaseSemaphore(handle: i64, by: i32, previous: u32) -> i32 {
     match kernel().objects.get_mut(&handle) {
-        Some(Object::Semaphore { count, most }) if *count + by <= *most => {
+        Some(Object::Semaphore { count, most }) if by > 0 && *count <= *most - by => {
             put(previous, *count);
             *count += by;
             changed();
             1
         }
-        _ => 0,
+        Some(Object::Semaphore { .. }) => {
+            set_error(if by > 0 { 298 } else { 87 });
+            0
+        }
+        _ => {
+            set_error(6);
+            0
+        }
     }
 }
 //= i32 CloseHandle(i64)
 #[no_mangle]
 pub extern "C" fn x_CloseHandle(handle: i64) -> i32 {
-    (files::close(handle) || kernel().objects.remove(&handle).is_some()) as i32
+    let k = kernel();
+    if let Some(more) = k.copies.get_mut(&handle) {
+        *more -= 1;
+        if *more == 0 {
+            k.copies.remove(&handle);
+        }
+        return 1;
+    }
+    k.names.retain(|_, named| *named != handle);
+    (files::close(handle) || k.objects.remove(&handle).is_some()) as i32
 }
 
 /// Whether a wait for `handle` is over, and if `take`, take what it gives.
@@ -1217,12 +1267,19 @@ pub extern "C" fn x_DuplicateHandle(
     out: u32,
     _access: u32,
     _inherit: i32,
-    _options: u32,
+    options: u32,
 ) -> i32 {
     // This thread's own handle becomes one that others can use.
     let copy = match handle {
         -2 => add(Object::Thread(current().id)),
-        h => h,
+        h => {
+            // The same handle, which has to be closed once more, unless the
+            // source is to be closed with this.
+            if options & 1 == 0 && h > 0 {
+                *kernel().copies.entry(h).or_default() += 1;
+            }
+            h
+        }
     };
     put(out, copy as u32);
     1
@@ -1353,7 +1410,12 @@ pub extern "C" fn x_WriteConsoleW(_handle: i64, from: u32, count: u32, done: u32
 //= i32 GetSystemDefaultUILanguage|GetUserDefaultUILanguage() => 1033
 //= i32 GetThreadLocale() => 1033
 //= i32 EnumCalendarInfoW(i32, i32, i32, i32) => 1
-//= i64 CreateEventW(ptr, i32, i32, ptr) = x_CreateEventA
+//= i64 CreateEventW(ptr, i32, i32, ptr)
+#[no_mangle]
+pub extern "C" fn x_CreateEventW(_sa: u32, manual: i32, set: i32, name: u32) -> i64 {
+    let units: Vec<u16> = (0..).map_while(|i| (name != 0).then(|| read::<u16>(name + 2 * i)).filter(|&c| c != 0)).collect();
+    object_named(0, String::from_utf16_lossy(&units), Object::Event { set: set != 0, manual: manual != 0 })
+}
 //= i32 GetVersionExW(ptr) = x_GetVersionExA
 //= i32 GetDiskFreeSpaceW(ptr, ptr, ptr, ptr, ptr) = x_GetDiskFreeSpaceA
 

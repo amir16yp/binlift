@@ -63,7 +63,8 @@ pub extern "C" fn x_WideCharToMultiByte(
     } else {
         source.iter().map(|&c| if c < 256 { c as u8 } else { b'?' }).collect()
     };
-    put(used, 0u32);
+    // Whether something had no character of its own in the code page.
+    put(used, (page != 65001 && source.iter().any(|&c| c >= 256)) as u32);
     if capacity == 0 {
         return out.len() as i32;
     }
@@ -131,7 +132,11 @@ fn mapped(flags: u32, c: u16) -> u16 {
 pub extern "C" fn x_LCMapStringW(_locale: u32, flags: u32, from: u32, n: i32, to: u32, capacity: u32) -> i32 {
     let source = units(from, wide_len(from, n));
     if capacity != 0 {
-        for (i, c) in source.iter().take(capacity as usize).enumerate() {
+        if source.len() > capacity as usize {
+            set_error(122);
+            return 0;
+        }
+        for (i, c) in source.iter().enumerate() {
             write(to + 2 * i as u32, mapped(flags, *c));
         }
     }
@@ -143,7 +148,11 @@ pub extern "C" fn x_LCMapStringW(_locale: u32, flags: u32, from: u32, n: i32, to
 pub extern "C" fn x_LCMapStringA(_locale: u32, flags: u32, from: u32, n: i32, to: u32, capacity: u32) -> i32 {
     let len = narrow_len(from, n);
     if capacity != 0 {
-        for i in 0..len.min(capacity) {
+        if len > capacity {
+            set_error(122);
+            return 0;
+        }
+        for i in 0..len {
             write(to + i, mapped(flags, read::<u8>(from + i) as u16) as u8);
         }
     }
@@ -228,11 +237,17 @@ pub extern "C" fn x_IsDBCSLeadByte(_c: u32) -> i32 {
 //= i32 lstrlenA(ptr)
 #[no_mangle]
 pub extern "C" fn x_lstrlenA(a: u32) -> i32 {
+    if a == 0 {
+        return 0;
+    }
     cstr(a).len() as i32
 }
 //= ptr lstrcpyA(ptr, ptr)
 #[no_mangle]
 pub extern "C" fn x_lstrcpyA(to: u32, from: u32) -> u32 {
+    if to == 0 || from == 0 {
+        return 0;
+    }
     let s = cstr(from).to_vec();
     put_str(to, s.len() as u32 + 1, &s);
     to
@@ -240,6 +255,9 @@ pub extern "C" fn x_lstrcpyA(to: u32, from: u32) -> u32 {
 //= ptr lstrcatA(ptr, ptr)
 #[no_mangle]
 pub extern "C" fn x_lstrcatA(to: u32, from: u32) -> u32 {
+    if to == 0 || from == 0 {
+        return 0;
+    }
     x_lstrcpyA(to + cstr(to).len() as u32, from);
     to
 }
