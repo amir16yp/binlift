@@ -49,7 +49,7 @@ rather than with commercial games.
 | PlayStation 2 | Experimental; no commercial game reaches play yet |
 | Windows `.exe`, rebuilt for Windows | 32-bit and 64-bit, with [limits](docs/REFERENCE.md#windows-executables) |
 | Windows `.exe`, rebuilt for macOS | 32-bit and 64-bit, with [limits](docs/REFERENCE.md#on-macos) |
-| Windows `.exe`, rebuilt for the browser | Experimental; 32-bit only, [one game tried](#windows-programs-in-a-browser) |
+| Windows `.exe`, rebuilt for the browser | Experimental; 32-bit only, [a few games tried](#games-tried) |
 | Bootable x86 CD images | Become assembly that can be edited and rebuilt |
 
 ### Windows programs on macOS
@@ -65,17 +65,8 @@ target/release/binlift build game.exe -o game   # on a Mac
 ./game                                          # run it beside the game's files
 ```
 
-These have been ported and are fully working:
-
-- Call of Duty (2003), single player
-- 3D Pinball for Windows, with its installer
-- Tank-O-Box
-- [LiberNT](https://github.com/LiberNT/LiberNT)'s default programs, including
-  Paint (`mspaint`), Notepad and Calculator
-
 Another program may stop at a Windows function that has no replacement yet, or
-at code that binlift did not find; the message says which. Direct3D 10 and
-later, Vulkan and networking are not there. The
+at code that binlift did not find; the message says which. The
 [reference](docs/REFERENCE.md#on-macos) has the details.
 
 ### Windows programs in a browser
@@ -95,13 +86,46 @@ python3 -m http.server -d game-web              # then open http://localhost:800
 This needs a clang that can compile for `wasm32`, which Apple's cannot, and a
 browser with WebGPU. The files of the game's folder that the program names go
 into the page, and `--include PATH` adds others. For programs listed in
-[`metadbs/build-args.json`](docs/REFERENCE.md#build-arguments), such as
-Tank-O-Box, the right arguments are added by themselves.
+[`metadbs/build-args.json`](docs/REFERENCE.md#build-arguments), the right
+arguments are added by themselves. The
+[reference](docs/REFERENCE.md#windows-programs-in-a-browser) has the details.
 
-It is new and has been tried with Tank-O-Box, which gets into its first level and
-plays, and Grand Theft Auto: San Andreas, which loads a new game. DirectDraw, GDI drawing, game controllers and networking are not there,
-and videos are passed over. The [reference](docs/REFERENCE.md#windows-programs-in-a-browser) has the
-details.
+### What a Windows program may use
+
+| The program uses | macOS, 32-bit | macOS, 64-bit | Browser (32-bit) |
+| --- | --- | --- | --- |
+| Windows, messages, files, threads | Yes | Yes | Yes, in one window that fills the page |
+| Dialogs and controls | Yes | Yes | Message boxes are only shown as a line of text |
+| The C library, `msvcrt.dll` | Yes | Yes | Yes, its C functions; not its C++ classes |
+| GDI drawing | Yes | Yes | Yes, without metafiles or printing |
+| GDI+ | Yes | Yes | Shapes, paths, images and text |
+| DirectDraw | Yes | Yes | Only reports video memory; draws nothing |
+| Direct3D 1 to 7 | Yes | No | No |
+| Direct3D 8 | Yes | No | Yes |
+| Direct3D 9 | Yes | Yes | Yes |
+| OpenGL | The system's, up to 4.1 | The system's, up to 4.1 | 1.3 |
+| DirectSound, waveOut, MIDI | Yes | Yes | Yes |
+| DirectInput | Keyboard and mouse | Keyboard and mouse | Keyboard and mouse |
+| Game controllers through winmm | Yes | Yes | The first gamepad |
+| SDL 2 | No replacement | No replacement | Yes, in place of `SDL2.dll` |
+| DirectShow videos | Passed over | No | Passed over |
+| Networking | No | No | No; programs are told nobody answers |
+| Direct3D 10 and later, Vulkan | No | No | No |
+
+"Yes" means that replacements exist, not that every function or effect is there.
+Many have only been tried by test programs.
+
+### Games tried
+
+| Program | macOS | Browser |
+| --- | --- | --- |
+| Call of Duty (2003), single player | Works | Reaches the main menu; no level played yet |
+| Tank-O-Box | Works | Gets into the first level and plays |
+| Grand Theft Auto: San Andreas | Not listed | Loads a new game; not played further |
+| 3D Pinball for Windows, with its installer | Works | The game plays in a short test; installer not tried |
+| [LiberNT](https://github.com/LiberNT/LiberNT)'s default programs, such as Paint, Notepad and Calculator | Work | Not listed |
+
+"Not listed" means that no result is recorded here, not that it fails.
 
 The [full reference](docs/REFERENCE.md) lists the supported cartridge types and
 [what is missing](docs/REFERENCE.md#not-supported-yet).

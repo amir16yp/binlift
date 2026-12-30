@@ -383,6 +383,23 @@ pub extern "C" fn x_unlink(path: u32) -> i32 {
     0
 }
 
+//= i32 RemoveDirectoryA(path)
+//= i32 RemoveDirectoryW(wpath) = x_RemoveDirectoryA
+#[no_mangle]
+pub extern "C" fn x_RemoveDirectoryA(path: u32) -> i32 {
+    let name = key(cstr(path));
+    let under = format!("{name}/");
+    if names().iter().any(|n| n.starts_with(&under)) || files().folders.iter().any(|f| f.starts_with(&under)) {
+        set_error(145);
+        return 0;
+    }
+    if !files().folders.remove(&name) {
+        set_error(2);
+        return 0;
+    }
+    1
+}
+
 //= i32 CreateDirectoryA(path, ptr)
 #[no_mangle]
 pub extern "C" fn x_CreateDirectoryA(path: u32, _sa: u32) -> i32 {
@@ -831,3 +848,41 @@ pub extern "C" fn x_GetFullPathNameW(path: u32, capacity: u32, to: u32, file: u3
 //= i32 GetDriveTypeW(wpath) = x_GetDriveTypeA
 //= i32 AreFileApisANSI() => 1
 //= i32 PeekNamedPipe(i64, ptr, i32, ptr, ptr, ptr) => 0
+// ---- The calls of 16-bit Windows, which some programs still read with ------------
+
+//= i32 _lopen(ptr, i32)
+#[no_mangle]
+pub extern "C" fn x__lopen(path: u32, how: u32) -> i32 {
+    let access = match how & 3 {
+        0 => 0x8000_0000,
+        1 => 0x4000_0000,
+        _ => 0xc000_0000,
+    };
+    x_CreateFileA(path, access, 1, 0, 3, 0x80, 0) as i32
+}
+//= i32 _lread(i32, ptr, i32)
+//= i32 _hread(i32, ptr, i32) = x__lread
+#[no_mangle]
+pub extern "C" fn x__lread(file: i32, to: u32, n: u32) -> i32 {
+    let done = alloc(4);
+    write(done, 0u32);
+    let ok = x_ReadFile(file as i64, to, n, done, 0);
+    let count = read::<i32>(done);
+    free(done);
+    if ok == 0 {
+        -1
+    } else {
+        count
+    }
+}
+//= i32 _llseek(i32, i32, i32)
+#[no_mangle]
+pub extern "C" fn x__llseek(file: i32, to: i32, from: u32) -> i32 {
+    x_SetFilePointer(file as i64, to, 0, from)
+}
+//= i32 _lclose(i32)
+#[no_mangle]
+pub extern "C" fn x__lclose(file: i32) -> i32 {
+    crate::kernel::x_CloseHandle(file as i64);
+    0
+}

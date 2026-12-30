@@ -164,12 +164,30 @@ mu-law and both kinds of ADPCM.
 The first gamepad is winmm's joystick. The gamma ramp of the screen is applied
 to the picture.
 
+GDI draws in software: device contexts, bitmaps and DIB sections, pens, brushes,
+shapes, paths, regions and clipping, blits with every raster operation, alpha
+blending, gradients, palettes, mappings and world transforms, `WM_PAINT`, and
+text in the browser's fonts, so its widths are not exactly those of Windows. Of
+GDI+, which works on the same surfaces, there are solid and linear gradient
+brushes, pens, shapes, paths, images (BMP, PNG, JPEG, GIF) and text. Metafiles,
+printing, glyph outlines and color management are not there, nor in GDI+ path
+gradient and texture brushes, curves through points, dashed lines, image color
+matrices or saving images.
+
+Of `msvcrt.dll` there are the C functions that the macOS build replaces and the
+usual others: memory, strings of both widths, `printf` and `scanf`, files by
+stream and by number in text and binary mode, mathematics, sorting, `setjmp` and
+`longjmp`, time, and the startup of Microsoft's programs. Console output goes to
+the browser's log, nothing is typed, and the only locale is "C". Its C++ classes,
+multibyte (`_mbs…`) functions, `_spawn` and `conio` are not there. Newer C
+libraries are replaced only where they share these names.
+
 Not there otherwise: recording and CDs, DirectDraw but for asking about memory,
-GDI drawing, dialog boxes, the clipboard, game controllers through DirectInput
+dialog boxes and controls, the clipboard, game controllers through DirectInput
 and the network. Exceptions that a program raises end it. DirectShow says at
 once that a video is over.
 
-`cargo test -p binlift --test windows_web` rebuilds six test programs and runs
+`cargo test -p binlift --test windows_web` rebuilds eight test programs and runs
 them in Node; on Windows it also compares two with what Windows itself does. It
 is skipped where clang, LLVM's tools, Node or a built `win-web` are missing.
 

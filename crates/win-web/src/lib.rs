@@ -17,6 +17,7 @@
 
 mod acm;
 mod com;
+mod crt;
 pub mod core;
 mod d3d8;
 mod d3d9;
@@ -25,6 +26,7 @@ mod dinput;
 mod dsound;
 mod eh;
 mod files;
+mod gdi;
 mod gl;
 mod host;
 mod joystick;

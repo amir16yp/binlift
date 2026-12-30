@@ -269,7 +269,7 @@ pub extern "C" fn x_lstrcmpiA(a: u32, b: u32) -> i32 {
 
 /// `printf`'s formats, with the arguments at `slot`; SDL's share them.
 /// A number without a sign as `%f`, `%e` and `%g` of C write it.
-fn float(v: f64, kind: u8, precision: Option<usize>, sharp: bool) -> String {
+fn float(v: f64, kind: u8, precision: Option<usize>, sharp: bool, exponent: usize) -> String {
     let precision = precision.unwrap_or(6).min(64);
     let upper = |s: String| if kind.is_ascii_uppercase() { s.to_ascii_uppercase() } else { s };
     if !v.is_finite() {
@@ -282,7 +282,7 @@ fn float(v: f64, kind: u8, precision: Option<usize>, sharp: bool) -> String {
         (digits.to_string(), power.parse::<i32>().unwrap_or(0))
     };
     let joined = |digits: &str, power: i32| {
-        format!("{digits}e{}{:02}", if power < 0 { '-' } else { '+' }, power.abs())
+        format!("{digits}e{}{:0exponent$}", if power < 0 { '-' } else { '+' }, power.abs())
     };
     upper(match kind.to_ascii_lowercase() {
         b'f' => format!("{v:.precision$}"),
@@ -308,7 +308,14 @@ fn float(v: f64, kind: u8, precision: Option<usize>, sharp: bool) -> String {
     })
 }
 
-pub(crate) fn format(f: &[u8], mut slot: u32) -> Vec<u8> {
+pub(crate) fn format(f: &[u8], slot: u32) -> Vec<u8> {
+    format_for(f, slot, false, 2)
+}
+
+/// As `format`, where `wide_strings` says that `%s` takes `WCHAR`s, as it does
+/// in the wide forms of `printf`.
+/// `msvcrt.dll` writes exponents with at least three digits, others two.
+pub(crate) fn format_for(f: &[u8], mut slot: u32, wide_strings: bool, exponent: usize) -> Vec<u8> {
     let mut out = Vec::new();
     let mut next = || {
         slot += 4;
@@ -396,7 +403,7 @@ pub(crate) fn format(f: &[u8], mut slot: u32) -> Vec<u8> {
                 let low = value() as u32 as u64;
                 let v = f64::from_bits(low | (value() as u32 as u64) << 32);
                 sign = if v.is_sign_negative() { b"-" } else { plus };
-                Some(float(v.abs(), kind, precision, sharp))
+                Some(float(v.abs(), kind, precision, sharp, exponent))
             }
             _ => None,
         };
@@ -407,7 +414,7 @@ pub(crate) fn format(f: &[u8], mut slot: u32) -> Vec<u8> {
             (_, b'c' | b'C') => vec![next() as u8],
             (_, b's' | b'S') => {
                 let p = next();
-                let is_wide = (wide || kind == b'S') && !short;
+                let is_wide = !short && (wide || (kind == b'S') != wide_strings);
                 let mut s = if is_wide {
                     (0..).map(|n| read::<u16>(p + 2 * n)).take_while(|c| *c != 0).map(|c| c as u8).collect()
                 } else {

@@ -50,8 +50,53 @@ onmessage = ({ data: { module, memory, control, files, left, began, thread } }) 
   }
   const list = () => encoder.encode([...files.keys()].join("\n"));
 
+  // GDI's text is drawn by the page's fonts, on a canvas of this worker.
+  let pad;
+  function drawing(css) {
+    if (!pad) pad = new OffscreenCanvas(256, 256).getContext("2d", { willReadFrequently: true });
+    pad.font = css;
+    pad.textBaseline = "alphabetic";
+    pad.fillStyle = "#fff";
+    return pad;
+  }
+  // The size a CSS font asks for, for where there is no canvas.
+  const sizeOf = (css) => +(/([0-9.]+)px/.exec(css) || [0, 14])[1];
+
   const env = {
     memory,
+    blw_font: (at, length, to) => {
+      const css = text(at, length), size = sizeOf(css);
+      let m = [Math.round(size * 0.9), Math.round(size * 0.25), Math.round(size * 0.5), size];
+      if (typeof OffscreenCanvas !== "undefined") {
+        const c = drawing(css), x = c.measureText("x");
+        m = [x.fontBoundingBoxAscent ?? size * 0.9, x.fontBoundingBoxDescent ?? size * 0.25, x.width, c.measureText("W").width].map(Math.round);
+      }
+      new Int32Array(memory.buffer, to >>> 0, 4).set(m);
+    },
+    blw_glyph: (at, length, code, head, to, capacity) => {
+      const css = text(at, length), size = sizeOf(css), c_ = String.fromCodePoint(code);
+      const out = new Int32Array(memory.buffer, head >>> 0, 5);
+      if (typeof OffscreenCanvas === "undefined") {
+        // A box for each character but the space.
+        const advance = Math.round(size * 0.5), width = code === 32 ? 0 : advance - 2, height = code === 32 ? 0 : Math.round(size * 0.7);
+        out.set([advance, 1, height, width, height]);
+        new Uint8Array(memory.buffer, to >>> 0, width * height).fill(255);
+        return;
+      }
+      let c = drawing(css);
+      const m = c.measureText(c_);
+      const left = Math.floor(-m.actualBoundingBoxLeft), top = Math.ceil(m.actualBoundingBoxAscent);
+      let width = Math.min(256, Math.max(0, Math.ceil(m.actualBoundingBoxRight) - left));
+      let height = Math.min(256, Math.max(0, top + Math.ceil(m.actualBoundingBoxDescent)));
+      if (width * height === 0 || width * height > capacity) width = height = 0;
+      out.set([Math.round(m.width), left, top, width, height]);
+      if (!width) return;
+      c.clearRect(0, 0, 256, 256);
+      c.fillText(c_, -left, top);
+      const pixels = c.getImageData(0, 0, width, height).data;
+      const coverage = new Uint8Array(memory.buffer, to >>> 0, width * height);
+      for (let i = 0; i < coverage.length; i++) coverage[i] = pixels[4 * i + 3];
+    },
     blw_lock: lock,
     blw_unlock: unlock,
     blw_wait: (milliseconds) => {
@@ -123,6 +168,12 @@ onmessage = ({ data: { module, memory, control, files, left, began, thread } }) 
     blw_gpu_read: (id, part, x, y, width, height, format, to, pitch) => {
       const before = Atomics.load(words, READ);
       postMessage({ type: "read", id: id >>> 0, part, x, y, width, height, format, to: to >>> 0, pitch });
+      while (Atomics.load(words, READ) === before) Atomics.wait(words, READ, before, 100);
+    },
+    // As the reading of the graphics card: the page does it, and says when.
+    blw_decode: (data, length, to, width, height) => {
+      const before = Atomics.load(words, READ);
+      postMessage({ type: "decode", data: data >>> 0, length, to: to >>> 0, width, height });
       while (Atomics.load(words, READ) === before) Atomics.wait(words, READ, before, 100);
     },
     blw_present: () => {

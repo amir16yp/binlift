@@ -50,6 +50,15 @@ extern "C" {
     pub fn blw_audio(voices: *const u32, count: usize);
     /// How loud all the sound is on each side, at most 1.
     pub fn blw_volume(left: f32, right: f32);
+    /// Ascent, descent, average and widest advance of a CSS font, in pixels.
+    pub fn blw_font(css: *const u8, len: usize, metrics: *mut i32);
+    /// A character of such a font: its advance, where its box is left of and
+    /// above where it is set, the box's width and height, and in `coverage` how
+    /// much of each pixel of it is covered.
+    pub fn blw_glyph(css: *const u8, len: usize, code: u32, head: *mut i32, coverage: *mut u8, capacity: usize);
+    /// Read a PNG, JPEG or GIF of `len` bytes into `width` by `height` pixels of
+    /// `0xAARRGGBB` at `to`, and wait for it.
+    pub fn blw_decode(data: u32, len: u32, to: u32, width: u32, height: u32);
     /// The ramp of the screen: 256 words for red, for green and for blue.
     pub fn blw_gamma(ramp: *const u16);
 }

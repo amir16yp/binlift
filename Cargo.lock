@@ -3137,6 +3137,7 @@ dependencies = [
 name = "win-web"
 version = "0.1.0"
 dependencies = [
+ "libm",
  "lift-x86",
 ]
 

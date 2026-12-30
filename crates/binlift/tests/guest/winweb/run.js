@@ -64,7 +64,7 @@ if (!isMainThread) {
       if (m.type === "log" || m.type === "alert") console.log(m.text);
       else if (m.type === "spawn") run(m.thread);
       else if (m.type === "gpu") commands(new Uint32Array(m.words));
-      else if (m.type === "read") count(READ);
+      else if (m.type === "read" || m.type === "decode") count(READ);
       else if (m.type === "present") count(DONE);
       else if (m.type === "file" && m.data) fs.writeFileSync(path.join(out, m.name), m.data);
       else if (m.type === "exit") {

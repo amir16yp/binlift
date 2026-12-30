@@ -2,10 +2,16 @@
 //! messages, and input.
 
 use crate::core::{global, *};
+use crate::gdi::paint;
 use crate::host::{self, log};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub const SCREEN: (i32, i32) = (1024, 768);
+
+/// How large a window is inside.
+pub fn size_of(window: u32) -> (i32, i32) {
+    crate::sdl::video::size_of(window).unwrap_or_else(|| user().windows.get(&window).map_or(SCREEN, |w| (w.width, w.height)))
+}
 
 struct Window {
     procedure: u32,
@@ -14,6 +20,8 @@ struct Window {
     width: i32,
     height: i32,
     thread: u32,
+    /// The brush of its class, which erases it.
+    background: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -34,6 +42,8 @@ struct User {
     /// The procedures of the classes that hear of double clicks, and the last
     /// press that could be the first of one.
     doubled: BTreeSet<u32>,
+    /// The background brush of a class, by its procedure.
+    brushes: BTreeMap<u32, u32>,
     clicked: Option<(u32, u32, u32, (i32, i32))>,
     windows: BTreeMap<u32, Window>,
     queue: VecDeque<Message>,
@@ -267,7 +277,7 @@ pub fn pump() {
     }
 }
 
-fn send(window: u32, message: u32, w: u32, l: u32) -> u32 {
+pub fn send(window: u32, message: u32, w: u32, l: u32) -> u32 {
     match user().windows.get(&window).map(|x| x.procedure) {
         Some(f) if f != 0 => call(f, &[window, message, w, l]),
         _ => 0,
@@ -282,6 +292,7 @@ pub extern "C" fn x_RegisterClassA(at: u32) -> i32 {
     let name = String::from_utf8_lossy(cstr(read(at + 36))).to_ascii_lowercase();
     let u = user();
     u.classes.insert(name, read(at + 4));
+    u.brushes.insert(read(at + 4), read(at + 28));
     if read::<u32>(at) & 8 != 0 {
         u.doubled.insert(read(at + 4));
     }
@@ -318,9 +329,13 @@ pub extern "C" fn x_CreateWindowExA(
         (-20, ex as i32),
         (-21, 0),
         (-6, instance as i32),
+        (-8, parent as i32),
     ]);
-    u.windows.insert(window, Window { procedure, words, width, height, thread: current().id });
-    if parent == 0 {
+    let background = u.brushes.get(&procedure).copied().unwrap_or(0);
+    u.windows.insert(window, Window { procedure, words, width, height, thread: current().id, background });
+    // The page shows the last top-level window that was shown; until one is,
+    // the first that was made. Hidden ones, as sound libraries make, are not it.
+    if parent == 0 && !u.windows.contains_key(&u.main) {
         u.main = window;
     }
     // `CREATESTRUCTA`.
@@ -346,11 +361,16 @@ pub extern "C" fn x_CreateWindowExA(
 fn shown(window: u32) {
     let Some(w) = user().windows.get(&window) else { return };
     let size = (w.height as u32) << 16 | w.width as u32;
+    if w.words.get(&-8) == Some(&0) {
+        user().main = window;
+        crate::gdi::gdi().dirty = true;
+    }
     send(window, 0x18, 1, 0);
     send(window, 5, 0, size);
     send(window, 0x1c, 1, 0);
     send(window, 6, 1, 0);
     send(window, 7, 0, 0);
+    paint::invalidate(window, None, true);
 }
 
 //= i32 ShowWindow(i32, i32)
@@ -368,7 +388,9 @@ pub extern "C" fn x_ShowWindow(window: u32, how: i32) -> i32 {
 //= i32 UpdateWindow(i32)
 #[no_mangle]
 pub extern "C" fn x_UpdateWindow(window: u32) -> i32 {
-    send(window, 0xf, 0, 0);
+    if paint::waiting(|w| w == window).is_some() {
+        send(window, 0xf, 0, 0);
+    }
     1
 }
 //= i32 DestroyWindow(i32)
@@ -376,6 +398,7 @@ pub extern "C" fn x_UpdateWindow(window: u32) -> i32 {
 pub extern "C" fn x_DestroyWindow(window: u32) -> i32 {
     send(window, 2, 0, 0);
     send(window, 0x82, 0, 0);
+    paint::forget(window);
     user().windows.remove(&window).is_some() as i32
 }
 //= i32 EnableWindow(i32, i32)
@@ -413,6 +436,7 @@ pub fn resize(window: u32, width: i32, height: i32) {
         if (w.width, w.height) != (width, height) {
             (w.width, w.height) = (width, height);
             send(window, 5, 0, (height as u32) << 16 | width as u32);
+            paint::invalidate(window, None, true);
         }
     }
 }
@@ -454,8 +478,7 @@ fn rect(to: u32, values: [i32; 4]) {
 //= i32 GetWindowRect(i32, ptr) = x_GetClientRect
 #[no_mangle]
 pub extern "C" fn x_GetClientRect(window: u32, to: u32) -> i32 {
-    let (w, h) = crate::sdl::video::size_of(window)
-        .unwrap_or_else(|| user().windows.get(&window).map_or(SCREEN, |w| (w.width, w.height)));
+    let (w, h) = size_of(window);
     rect(to, [0, 0, w, h]);
     1
 }
@@ -484,30 +507,17 @@ pub extern "C" fn x_GetSystemMetrics(what: i32) -> i32 {
 //= i32 LoadIconA(ptr, ptr)
 //= i32 LoadCursorA(ptr, ptr) = x_LoadIconA
 #[no_mangle]
-pub extern "C" fn x_LoadIconA(_module: u32, _name: u32) -> i32 {
-    1
+pub extern "C" fn x_LoadIconA(module: u32, name: u32) -> i32 {
+    // Those of the system are not there to be drawn.
+    if module == 0 {
+        1
+    } else {
+        crate::gdi::blit::load_icon(module, name, false, 0, 0) as i32
+    }
 }
 //= i32 SetCursor(i32)
 #[no_mangle]
 pub extern "C" fn x_SetCursor(_cursor: u32) -> i32 {
-    1
-}
-//= i32 GetStockObject(i32)
-#[no_mangle]
-pub extern "C" fn x_GetStockObject(what: i32) -> i32 {
-    0x100 + what
-}
-//= i32 BeginPaint(i32, ptr)
-#[no_mangle]
-pub extern "C" fn x_BeginPaint(window: u32, to: u32) -> i32 {
-    bytes(to, 64).fill(0);
-    write(to, 0x200u32);
-    x_GetClientRect(window, to + 8);
-    0x200
-}
-//= i32 EndPaint(i32, ptr)
-#[no_mangle]
-pub extern "C" fn x_EndPaint(_window: u32, _paint: u32) -> i32 {
     1
 }
 
@@ -543,6 +553,16 @@ fn take(to: u32, window: u32, first: u32, last: u32, remove: bool) -> bool {
         }
         give(to, Message { window: 0, message: 0x12, w: code, l: 0, time: ticks(), at: u.cursor, thread });
         return true;
+    }
+    // With nothing else to do, what was drawn is shown and `WM_PAINT` comes.
+    crate::gdi::flush(16.0);
+    let u = user();
+    if first == 0 && last == 0 || (first..=last).contains(&0xf) {
+        let mine = |w: u32| (window == 0 || w == window) && u.windows.get(&w).is_some_and(|x| x.thread == thread);
+        if let Some(w) = paint::waiting(mine) {
+            give(to, Message { window: w, message: 0xf, w: 0, l: 0, time: ticks(), at: u.cursor, thread });
+            return true;
+        }
     }
     false
 }
@@ -615,6 +635,22 @@ pub extern "C" fn x_DefWindowProcA(window: u32, message: u32, w: u32, _l: u32) -
             x_DestroyWindow(window);
         }
         0x81 => return 1,
+        0xf => {
+            let paint = alloc(64);
+            paint::x_BeginPaint(window, paint);
+            paint::x_EndPaint(window, paint);
+            free(paint);
+        }
+        0x14 => {
+            let brush = user().windows.get(&window).map_or(0, |w| w.background);
+            if brush != 0 {
+                let area = alloc(16);
+                x_GetClientRect(window, area);
+                paint::x_FillRect(w, area, brush);
+                free(area);
+                return 1;
+            }
+        }
         0x112 if w & 0xfff0 == 0xf060 => post(window, 0x10, 0, 0),
         _ => {}
     }
@@ -718,7 +754,6 @@ pub extern "C" fn x_MapVirtualKeyA(code: u32, how: u32) -> i32 {
 
 //= i32 IsIconic(i32) => 0
 //= i32 GetMenu(i32) => 0
-//= i32 DeleteObject(i32) => 1
 //= i32 AdjustWindowRectEx(ptr, i32, i32, i32) => 1
 //= i32 ClientToScreen(i32, ptr) => 1
 //= i32 SetForegroundWindow(i32) => 1
@@ -791,10 +826,8 @@ pub extern "C" fn x_CallWindowProcA(procedure: u32, window: u32, message: u32, w
     call(procedure, &[window, message, w, l]) as i32
 }
 //= i32 CloseWindow(i32) => 1
-//= i32 InvalidateRect(i32, ptr, i32) => 1
 //= i32 RegisterHotKey(i32, i32, i32, i32) => 1
 //= i32 UnregisterHotKey(i32, i32) => 1
-//= i32 LoadImageA(ptr, ptr, i32, i32, i32, i32) => 0
 // The clipboard is empty.
 /// The number of a name that programs make up for a message or a format: the
 /// same for the same name, whatever its letters' case.
@@ -841,24 +874,6 @@ pub extern "C" fn x_GetUserObjectInformationA(_object: u32, what: u32, to: u32, 
 //= i32 CloseClipboard() => 1
 //= i32 GetClipboardData(i32) => 0
 
-//= i32 SetTextColor(i32, i32) => 0
-//= i32 SetBkColor(i32, i32) => 16777215
-//= i32 CreateSolidBrush(i32) => 1
-//= i32 CreateFontA(i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, ptr) => 1
-//= i32 GetDeviceCaps(i32, i32)
-#[no_mangle]
-pub extern "C" fn x_GetDeviceCaps(_dc: u32, what: u32) -> i32 {
-    match what {
-        8 => SCREEN.0,
-        10 => SCREEN.1,
-        12 => 32,
-        14 => 1,
-        24 => -1,
-        88 | 90 => 96,
-        116 => 60,
-        _ => 0,
-    }
-}
 
 /// The sizes of the screen that programs may ask for, with 16 and 32 bits.
 const SIZES: [(u32, u32); 8] =
@@ -1108,4 +1123,78 @@ pub extern "C" fn x_RegQueryValueExW(key: u32, name: u32, _r: u32, kind_to: u32,
     }
     bytes(data, value.len() as u32).copy_from_slice(&value);
     0
+}
+
+// ---- Menus, dialogs and other things there is nothing to show for ----------------
+
+//= i32 UnregisterClassA(ptr, ptr) => 1
+//= i32 DeleteMenu(i32, i32, i32) => 1
+//= i32 DrawMenuBar(i32) => 1
+//= i32 SetMenu(i32, i32) => 1
+//= i32 CheckMenuItem(i32, i32, i32) => 0
+//= i32 EnableMenuItem(i32, i32, i32) => 0
+//= i32 SendDlgItemMessageA(i32, i32, i32, i32, i32) => 0
+//= i32 GetDlgItemTextA(i32, i32, ptr, i32) => 0
+//= i32 DialogBoxIndirectParamA(ptr, ptr, i32, i32, i32) => 0
+//= i32 GetParent(i32) => 0
+//= i32 IsWindowVisible(i32) => 1
+//= i32 WinHelpA(i32, ptr, i32, i32) => 1
+//= i32 MessageBeep(i32) => 1
+//= i32 ShellAboutA(i32, ptr, ptr, i32) => 1
+//= i32 InitCommonControlsEx(ptr) => 1
+//= i32 SetSystemPaletteUse(i32, i32) => 1
+//= i32 sndPlaySoundA(ptr, i32) => 1
+//= i32 RegQueryValueA(i32, ptr, ptr, ptr) => 2
+//= i32 WinExec(ptr, i32) => 31
+//= i32 FreeResource(ptr) => 0
+//= i32 WritePrivateProfileStringA(ptr, ptr, ptr, ptr) => 1
+
+//= i32 GetPrivateProfileIntA(ptr, ptr, i32, ptr)
+#[no_mangle]
+pub extern "C" fn x_GetPrivateProfileIntA(_section: u32, _key: u32, fallback: i32, _file: u32) -> i32 {
+    fallback
+}
+
+//= i32 LoadStringA(ptr, i32, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_LoadStringA(module: u32, id: u32, to: u32, capacity: u32) -> i32 {
+    if capacity == 0 {
+        return 0;
+    }
+    write(to, 0u8);
+    // Strings are in tables of sixteen, each with its length first.
+    let entry = crate::kernel::x_FindResourceA(module, (id >> 4) + 1, 6);
+    if entry == 0 {
+        return 0;
+    }
+    let mut at = crate::kernel::x_LoadResource(module, entry);
+    for _ in 0..id & 15 {
+        at += 2 + 2 * read::<u16>(at) as u32;
+    }
+    let length = (read::<u16>(at) as u32).min(capacity - 1);
+    for i in 0..length {
+        write(to + i, read::<u16>(at + 2 + 2 * i) as u8);
+    }
+    write(to + length, 0u8);
+    length as i32
+}
+
+//= i32 GetKeyNameTextA(i32, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_GetKeyNameTextA(how: u32, to: u32, capacity: u32) -> i32 {
+    let name = format!("Key {}", how >> 16 & 0xff);
+    put_str(to, capacity, name.as_bytes());
+    name.len().min(capacity.saturating_sub(1) as usize) as i32
+}
+
+//= i32 lstrcmpA(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_lstrcmpA(a: u32, b: u32) -> i32 {
+    cstr(a).cmp(cstr(b)) as i32
+}
+//= ptr lstrcpynA(ptr, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_lstrcpynA(to: u32, from: u32, capacity: u32) -> u32 {
+    put_str(to, capacity, cstr(from));
+    to
 }

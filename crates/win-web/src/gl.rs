@@ -443,14 +443,6 @@ fn floats<const N: usize>(at: u32) -> [f32; N] {
 
 // ---- WGL and the window -------------------------------------------------------------
 
-/// The device context of a window is its own number.
-//= i32 GetDC(i32)
-#[no_mangle]
-pub extern "C" fn x_GetDC(window: u32) -> i32 {
-    (if window == 0 { 0x1_0010 } else { window }) as i32
-}
-//= i32 ReleaseDC(i32, i32) => 1
-//= i32 DeleteDC(i32) => 1
 
 //= i32 ChoosePixelFormat|wglChoosePixelFormat(i32, ptr) => 1
 //= i32 GetPixelFormat|wglGetPixelFormat(i32) => 1

@@ -132,7 +132,7 @@ fn windows_functions() {
         shop.link(&format!("{dll}.dll"), &object, needs, &["/dll", "/noimplib", "/entry:start"]);
     }
     let resources = shop.at("system", "res");
-    run(Command::new("llvm-rc").arg("/fo").arg(&resources).arg(guest("winweb/system.rc")));
+    run(Command::new("llvm-rc").arg("/fo").arg(&resources).arg("--").arg(guest("winweb/system.rc")));
     let all = ["kernel32", "user32", "advapi32", "ole32", "dinput8", "ws2_32", "one"];
     shop.link("system.exe", &shop.compile("winweb/system.cpp"), &all, &[resources.to_str().unwrap()]);
     let big: Vec<u8> = (0..(5u32 << 20) + 5).map(|i| (i * 7 + (i >> 12)) as u8).collect();
@@ -235,4 +235,123 @@ fn direct3d9() {
     let report = shop.report();
     let failed: Vec<&str> = report.lines().filter(|l| l.contains("->")).collect();
     assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// GDI draws what it should into a bitmap, as far as pixels tell.
+#[test]
+fn gdi() {
+    if let Some(why) = missing() {
+        return eprintln!("skipped: {why}");
+    }
+    let shop = Shop::new("gdi");
+    let object = shop.compile("winweb/gdi.cpp");
+    shop.link("game.exe", &object, &["kernel32", "user32", "gdi32", "gdiplus"], &[]);
+    fs::copy(guest("winweb/dot.png"), shop.0.join("game/dot.png")).unwrap();
+    shop.play("game.exe", &["dot.png"]);
+    // As Windows has it: colors are `0x00BBGGRR`, those of a DIB's bits the
+    // other way round.
+    let expected = [
+        ("white", 0xffffff),
+        ("rect.edge", 0),
+        ("rect.inside", 0x0000ff),
+        ("rect.last", 0),
+        ("rect.beyond", 0xffffff),
+        ("dib.red", 0xff0000),
+        ("line.first", 0),
+        ("line.last", 0xffffff),
+        ("ellipse.middle", 0x0000ff),
+        ("ellipse.corner", 0xffffff),
+        ("ellipse.top", 0),
+        ("pixel", 0x00ff00),
+        ("xor", 0xff00ff),
+        ("blit", 0x0000ff),
+        ("blit.not", 0xffff00),
+        ("stretch", 0x0000ff),
+        ("region", 3),
+        ("clip.in", 0),
+        ("clip.between", 0xffffff),
+        ("origin", 0xff0000),
+        ("dib.top", 0x0000ff),
+        ("dib.bottom", 0x00ff00),
+        ("mono.set", 0xffffff),
+        ("mono.clear", 0xff0000),
+        ("alpha", 0x7f7f7f),
+        ("transparent", 0xffffff),
+        ("flood", 0x0000ff),
+        ("getdibits", 0x0100ff),
+        ("text.wide", 1),
+        ("text.drawn", 1),
+        // GDI+, whose colors are `0xRRGGBB`: red half over white, and a picture
+        // read from a file, whose size the runtime tells.
+        ("plus.bitmap", 0),
+        ("plus.half", 0xff7f7f),
+        ("plus.outside", 0xffffff),
+        ("plus.ellipse", 0xff7f7f),
+        ("plus.file", 0),
+        ("plus.width", 8),
+    ];
+    let expected: String = expected.iter().map(|(name, value)| format!("{name} {value:06x}\n")).collect();
+    assert_eq!(shop.report(), expected);
+}
+
+/// msvcrt's text, files, strings, numbers, sorting, jumps and time.
+#[test]
+fn c_library() {
+    if let Some(why) = missing() {
+        return eprintln!("skipped: {why}");
+    }
+    let shop = Shop::new("crt");
+    let object = shop.compile("winweb/crt.cpp");
+    shop.link("game.exe", &object, &["msvcrt"], &[]);
+    let log = shop.play("game.exe", &[]);
+    assert!(log.contains("printed 1"), "{log}");
+    let expected: &[(&str, u32)] = &[
+        ("sprintf.length", 41),
+        ("sprintf", 1),
+        ("vsprintf", 1),
+        ("snprintf.cut", 0xffff_ffff),
+        ("swprintf", 8),
+        ("wcslen", 8),
+        ("sscanf.count", 4),
+        ("sscanf.number", -42i32 as u32),
+        ("sscanf.hex", 31),
+        ("sscanf.word", 1),
+        ("sscanf.real", 25),
+        ("sscanf.none", 0xffff_ffff),
+        ("file.binary", 12),
+        ("file.end", 1),
+        ("file.size", 12),
+        ("file.line", 1),
+        ("file.ungetc", 1),
+        ("fscanf", 2),
+        ("fscanf.word", 1),
+        ("open.read", 5),
+        ("remove", 0),
+        ("fopen.gone", 1),
+        ("errno", 2),
+        ("realloc", 1),
+        ("strupr", 1),
+        ("stricmp", 0),
+        ("strcpy_s.small", 34),
+        ("strtok", 0x61_6263),
+        ("strrchr", 1),
+        ("strtol", 0x7fff_ffff),
+        ("atoi64", 1),
+        ("atof", 500),
+        ("pow", 1024),
+        ("sqrt", 320),
+        ("frexp", 4),
+        ("sinf", 1000),
+        ("ftol", 5_000_000_000u64 as u32),
+        ("qsort", 0x1_2579),
+        ("bsearch", 3),
+        // The first of Windows's numbers after `srand(1)`.
+        ("rand", 41),
+        ("longjmp", 0x72),
+        ("strftime", 1),
+        ("mkgmtime", 1_000_000_000),
+        ("getenv", 1),
+    ];
+    let expected: String = expected.iter().map(|(n, v)| format!("{n} {v:08x}\n")).collect();
+    assert_eq!(shop.report(), expected, "{log}");
 }

@@ -28,6 +28,17 @@ pub static WEB32: System = System {
         "win32-files", "files.rs", "files in a browser";
         "win32-text", "text.rs", "text in a browser";
         "win32-user", "user.rs", "user32, gdi32, shell32 and advapi32 in a browser";
+        "win32-gdi", "gdi/mod.rs", "gdi32's contexts and objects, drawn on the page";
+        "win32-gdi-draw", "gdi/draw.rs", "gdi32's lines, shapes, fills and paths";
+        "win32-gdi-blit", "gdi/blit.rs", "blits, bitmaps, DIBs and icons";
+        "win32-gdi-text", "gdi/text.rs", "fonts and text";
+        "win32-gdi-paint", "gdi/paint.rs", "painting windows, and user32's fills and rectangles";
+        "win32-gdiplus", "gdi/plus.rs", "GDI+ on the same surfaces";
+        "win32-crt", "crt/mod.rs", "msvcrt: its start and end, memory, the process and the locale";
+        "win32-crt-strings", "crt/strings.rs", "msvcrt's strings, characters, numbers in text and sorting";
+        "win32-crt-math", "crt/math.rs", "msvcrt's mathematics";
+        "win32-crt-stdio", "crt/stdio.rs", "msvcrt's files and formatted text";
+        "win32-crt-time", "crt/time.rs", "msvcrt's time";
         "win32-com", "com.rs", "COM's reference counts";
         "win32-d3d8", "d3d8.rs", "Direct3D 8 to WebGPU";
         "win32-d3d9", "d3d9.rs", "Direct3D 9 to WebGPU";

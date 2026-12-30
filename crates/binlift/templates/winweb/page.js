@@ -114,6 +114,11 @@ async function start() {
           Atomics.add(control, READ, 1);
           Atomics.notify(control, READ);
         });
+      } else if (m.type === "decode") {
+        decode(m).catch((e) => console.error(e)).then(() => {
+          Atomics.add(control, READ, 1);
+          Atomics.notify(control, READ);
+        });
       } else if (m.type === "present") {
         gpu.present();
         // Let the program go on once this picture is on the screen.
@@ -160,6 +165,22 @@ async function start() {
       }
     };
     worker.postMessage({ module, memory, control: control.buffer, files, left, began, thread });
+  }
+  // A picture file in the program's memory, as pixels of blue, green, red and
+  // alpha.
+  async function decode({ data, length, to, width, height }) {
+    const file = new Blob([new Uint8Array(memory.buffer, data, length).slice()]);
+    const picture = await createImageBitmap(file, { premultiplyAlpha: "none", colorSpaceConversion: "none" });
+    const context = new OffscreenCanvas(width, height).getContext("2d");
+    context.drawImage(picture, 0, 0);
+    const pixels = context.getImageData(0, 0, width, height).data;
+    const out = new Uint8Array(memory.buffer, to, width * height * 4);
+    for (let i = 0; i < out.length; i += 4) {
+      out[i] = pixels[i + 2];
+      out[i + 1] = pixels[i + 1];
+      out[i + 2] = pixels[i];
+      out[i + 3] = pixels[i + 3];
+    }
   }
   run(null);
 

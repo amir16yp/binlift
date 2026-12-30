@@ -490,6 +490,7 @@ pub extern "C" fn x_IDirect3DDevice8_Reset(_this: u32, p: u32) -> i32 {
 pub extern "C" fn x_IDirect3DDevice8_Present(_this: u32, _from: u32, _to: u32, _window: u32, _dirty: u32) -> i32 {
     command(op::PRESENT, &[]);
     flush();
+    crate::gdi::gdi().taken = true;
     // Other threads run while the page draws.
     crate::core::leave();
     unsafe { host::blw_present() };
