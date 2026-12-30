@@ -138,7 +138,8 @@ fn check(mode: u8, bits: u32, source: &str) {
 fn modern(bits: u32) -> String {
     let all = include_str!("cpu/instructions.asm");
     let from = all.find("; Bit manipulation").expect("the section of additions");
-    let lines = all[from..].lines().chain(include_str!("asm/modern.asm").lines());
+    let to = all.find("; Edge forms").unwrap_or(all.len());
+    let lines = all[from..to].lines().chain(include_str!("asm/modern.asm").lines());
     lines
         .filter_map(|l| {
             if bits == 64 {

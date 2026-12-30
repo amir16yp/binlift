@@ -13,6 +13,7 @@ pub const MODE: u8 = lift_x86::MODE_32;
 pub type Word = u32;
 /// Where `CONTEXT` holds the program counter.
 pub const CONTEXT_PC: usize = 0xb8;
+pub const CONTEXT_SP: usize = 0xc4;
 /// Address space is scarce.
 pub const HOST_STACK: usize = 8 << 20;
 /// The segment register that addresses the thread block: FS.
@@ -22,6 +23,18 @@ pub unsafe fn thread_block() -> u64 {
     let teb: u32;
     asm!("mov {}, fs:[0x18]", out(reg) teb);
     teb as u64
+}
+
+/// Where the stack that runs begins.
+pub unsafe fn stack_base() -> u64 {
+    let base: u32;
+    asm!("mov {}, fs:[4]", out(reg) base);
+    base as u64
+}
+
+/// Call `bl_run` anew, leaving whatever is on the runtime's stack.
+pub unsafe fn restart(t: *mut Thread) -> ! {
+    asm!("jmp {}", sym bl_restart, in("ecx") t, options(noreturn))
 }
 
 /// What `FNSAVE` writes: seven words of environment, then `ST(0)` to `ST(7)`.
@@ -64,6 +77,7 @@ extern "C" {
     pub fn bl_enter();
     #[allow(improper_ctypes)]
     pub fn bl_native(t: *mut Thread, target: u32);
+    fn bl_restart();
 }
 
 global_asm!(
@@ -112,6 +126,9 @@ _bl_enter:
     store_gprs
     store_vectors
     cld
+// Also jumped to, with the thread in ECX.
+.globl _bl_restart
+_bl_restart:
     mov esp, [ecx+{host_sp}]
     sub esp, 12
     push ecx
@@ -139,15 +156,16 @@ _bl_native:
     push dword ptr [eax+{host_sp}]
     // Callbacks from the callee continue below this.
     mov [eax+{host_sp}], esp
-    // No API takes an argument in EAX.
     load_vectors
     mov esp, [eax+32]
+    // The target goes below the slot of the return address, which the call
+    // overwrites: every register is the callee's to take an argument in, as
+    // the frame handlers of the C library take one in EAX.
+    mov [esp-4], ecx
     add esp, 4
-    // The slot of the return address, which the call overwrites.
-    push ecx
     load_gprs
-    pop eax
-    call eax
+    mov eax, [eax]
+    call dword ptr [esp-8]
     store_eax_ecx
     store_gprs
     store_vectors

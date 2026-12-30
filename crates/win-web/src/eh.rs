@@ -32,6 +32,13 @@ fn chain() -> u32 {
     rt::current().teb()
 }
 
+/// The handler of the record that is linked while a handler runs.
+const RUNNING: &str = "binlift_eh_dispatched";
+
+fn running(frame: u32) -> bool {
+    frame != END && frame != 0 && read::<u32>(frame + 4) == named(RUNNING)
+}
+
 /// Go on at `to` with the stack pointer at `esp`.
 fn go(s: &mut State, to: u32, esp: u32) {
     s.rip = to as u64;
@@ -42,7 +49,13 @@ fn go(s: &mut State, to: u32, esp: u32) {
 /// `state` above its arguments, all below `base`.
 fn enter_handler(s: &mut State, back: &str, base: u32, state: &[u32], record: u32, frame: u32, context: u32) {
     let words = 6 + state.len() as u32;
-    let esp = (base - 4 * words - 16) & !3;
+    let esp = (base - 4 * words - 24) & !3;
+    // Windows links a record of its own while a handler runs. The C library
+    // counts on it: after unwinding, it links what was first back in.
+    let running = esp + 4 * words;
+    write(running, read::<u32>(chain()));
+    write(running + 4, named(RUNNING));
+    write(chain(), running);
     // The last word is what a handler may write the frame of a nested one to.
     let dispatcher = esp + 4 * (words - 1);
     let call = [named(back), record, frame, context, dispatcher];
@@ -86,7 +99,10 @@ pub extern "C" fn x_RaiseException(cpu: *mut State, code: u32, flags: u32, count
 }
 
 /// Ask the handler of `frame`, or be done if there is none left.
-fn offer(s: &mut State, frame: u32, record: u32, context: u32, base: u32) {
+fn offer(s: &mut State, mut frame: u32, record: u32, context: u32, base: u32) {
+    while running(frame) {
+        frame = read(frame);
+    }
     if frame != END && frame != 0 {
         enter_handler(s, "binlift_eh_dispatched", base, &[frame, record, context], record, frame, context);
         return;
@@ -121,6 +137,7 @@ pub extern "C" fn x_binlift_eh_dispatched(cpu: *mut State) {
     let s = unsafe { &mut *cpu };
     let esp = s.gpr[4] as u32;
     let [frame, record, context]: [u32; 3] = read(esp + 16);
+    write(chain(), read::<u32>(esp + 32));
     match s.gpr[0] as u32 {
         // Go on where it was raised, perhaps with other registers.
         0 if read::<u32>(record + 4) & NONCONTINUABLE == 0 => resume(s, context),
@@ -158,7 +175,11 @@ pub extern "C" fn x_RtlUnwind(cpu: *mut State, target: u32, _to: u32, record: u3
 
 fn unwind(s: &mut State, state: [u32; 6]) {
     let [target, record, back, after, base, value] = state;
-    let frame: u32 = read(chain());
+    let mut frame: u32 = read(chain());
+    while frame != target && running(frame) {
+        frame = read(frame);
+        write(chain(), frame);
+    }
     if frame == target || frame == END || frame == 0 {
         s.gpr[0] = value as u64;
         return go(s, back, after);
@@ -172,6 +193,7 @@ fn unwind(s: &mut State, state: [u32; 6]) {
 pub extern "C" fn x_binlift_eh_unwound(cpu: *mut State) {
     let s = unsafe { &mut *cpu };
     let state: [u32; 6] = read(s.gpr[4] as u32 + 16);
+    write(chain(), read::<u32>(s.gpr[4] as u32 + 44));
     let frame: u32 = read(chain());
     write(chain(), read::<u32>(frame));
     unwind(s, state);

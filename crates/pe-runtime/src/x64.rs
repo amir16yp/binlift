@@ -10,6 +10,7 @@ pub const MODE: u8 = lift_x86::MODE_64;
 pub type Word = u64;
 /// Where `CONTEXT` holds the program counter.
 pub const CONTEXT_PC: usize = 0xf8;
+pub const CONTEXT_SP: usize = 0x98;
 pub const HOST_STACK: usize = 64 << 20;
 /// The segment register that addresses the thread block: GS.
 pub const THREAD_SEGMENT: usize = 5;
@@ -20,6 +21,23 @@ pub unsafe fn thread_block() -> u64 {
     teb
 }
 
+/// Where the stack that runs begins.
+pub unsafe fn stack_base() -> u64 {
+    let base: u64;
+    asm!("mov {}, gs:[8]", out(reg) base);
+    base
+}
+
+/// Call `bl_run` anew, leaving whatever is on the runtime's stack.
+pub unsafe fn restart(t: *mut Thread) -> ! {
+    asm!("jmp {}", sym bl_restart, in("rax") t, options(noreturn))
+}
+
+/// Go on in native code with the guest's registers and stack.
+pub unsafe fn jump(t: *mut Thread) -> ! {
+    asm!("jmp {}", sym bl_jump, in("rax") t, options(noreturn))
+}
+
 /// Nothing is passed in the x87 unit.
 pub unsafe fn take_x87(_: &mut State) {}
 /// Nothing is passed in the x87 unit.
@@ -28,6 +46,8 @@ pub unsafe fn give_x87(_: &State) {}
 extern "C" {
     pub fn bl_enter();
     pub fn bl_native(t: *mut Thread, target: u64);
+    fn bl_restart();
+    fn bl_jump();
 }
 
 global_asm!(
@@ -81,11 +101,17 @@ bl_enter:
     store_gprs
     store_vectors
     cld
+// Also jumped to, with the thread in RAX.
+.globl bl_restart
+bl_restart:
     mov rsp, [rax+{host_sp}]
     sub rsp, 32
     mov rcx, rax
     call {run}
-    // The guest returned: give the caller its registers back.
+    // The guest returned: give the caller its registers back. Also jumped to,
+    // with the thread in RAX.
+.globl bl_jump
+bl_jump:
     load_vectors
     mov rsp, [rax+32]
     push qword ptr [rax+{rip}]

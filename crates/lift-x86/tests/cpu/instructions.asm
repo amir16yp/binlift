@@ -929,3 +929,103 @@ vfmsubadd213ps ymm0, ymm1, ymm2
 vfmsubadd213pd xmm0, xmm1, [rsi]
 vfmsubadd231ps ymm0, ymm1, ymm2
 vfmsubadd231pd xmm0, xmm1, [rsi]
+; Edge forms, for the CPU comparison only
+push rsp
+pop rsp
+push qword [rsp+8]
+pop qword [rsp+8]
+push sp
+pop sp
+push word [rbx]
+pushfw
+popfw
+xchg rsp, rsp
+lea rsp, [rsp+16]
+mul ah
+mul ch
+imul dh
+idiv ch
+div dh
+add ah, ch
+adc dh, ah
+sbb ch, ch
+sbb eax, eax
+adc eax, -1
+sbb rax, -1
+cmp rax, -0x80000000
+shl ah, cl
+shr ch, cl
+sar dh, cl
+rol ah, cl
+ror ch, cl
+rcl dh, cl
+rcr ah, cl
+shl byte [rsi], 9
+shr word [rsi], 17
+sar word [rsi], 31
+rcl word [rsi], 17
+rcr byte [rsi], 9
+rol byte [rsi], 8
+ror word [rsi], 16
+rol byte [rsi], 0
+shl eax, 32
+shl rax, 64
+shld [rsi], eax, cl
+shrd [rsi], rax, 63
+shld eax, eax, cl
+inc ah
+dec ch
+neg dh
+not ah
+xchg ah, ah
+xchg [rsi], ah
+xadd ah, ch
+xadd eax, eax
+cmpxchg ah, ch
+cmpxchg cx, dx
+cmpxchg eax, eax
+cmpxchg rax, rcx
+bswap ax
+bsf ax, ax
+bsr eax, eax
+bsf rcx, [rsi]
+bt word [rsi], 17
+bt dword [rsi], 40
+bts qword [rsi], 70
+btc ax, 20
+xadd [rsi], rsi
+movzx eax, ah
+movsx eax, ch
+movsxd rax, dword [rsi]
+movzx cx, byte [rsi]
+a32 lea rax, [ebx+ecx*4+100]
+lea ax, [rbx+rcx]
+rep lodsd
+rep movsq
+rep stosw
+repne cmpsd
+repe scasq
+mov ax, [rsi]
+mov ah, [rsi]
+mov [rsi], ch
+mov eax, eax
+cmovo ax, [rsi]
+cmovs eax, eax
+enter 0, 1
+enter 8, 2
+popcnt ax, [rsi]
+lzcnt ax, bx
+tzcnt ax, bx
+lzcnt rax, [rsi]
+movbe ax, [rsi]
+movbe [rsi], rax
+crc32 eax, ah
+crc32 rax, qword [rsi]
+imul ax, [rsi], 1000
+imul rax, rax
+mulx eax, eax, edx
+mulx rax, rbx, rcx
+bextr eax, [rsi], ecx
+bzhi rax, rbx, rcx
+shlx eax, [rsi], ecx
+rorx eax, ebx, 33

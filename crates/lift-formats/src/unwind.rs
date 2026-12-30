@@ -310,7 +310,6 @@ impl Tables<'_> {
 
     /// C++ exceptions from Visual C++ 2019 on (`ehdata4_export.h`).
     fn packed_states(&self, at: u64) -> Option<Vec<u64>> {
-        const IS_CATCH: u8 = 1;
         const HAS_FLAGS: u8 = 4;
         const HAS_UNWIND: u8 = 8;
         const HAS_TRIES: u8 = 16;
@@ -344,13 +343,13 @@ impl Tables<'_> {
                 for _states in 0..3 {
                     r.packed()?;
                 }
-                self.catches(self.address(r.u32()?)?, header & IS_CATCH != 0, &mut found)?;
+                self.catches(self.address(r.u32()?)?, &mut found)?;
             }
         }
         Some(found)
     }
 
-    fn catches(&self, at: u64, nested: bool, found: &mut Vec<u64>) -> Option<()> {
+    fn catches(&self, at: u64, found: &mut Vec<u64>) -> Option<()> {
         const HAS_FLAGS: u8 = 1;
         const HAS_TYPE: u8 = 2;
         const HAS_OBJECT: u8 = 4;
@@ -368,15 +367,15 @@ impl Tables<'_> {
                 r.packed()?;
             }
             found.push(self.code(r.u32()?)?);
-            // Where the function goes on after the block.
+            // Where the function goes on after the block. Inside another
+            // `catch` block, it is counted from that block.
             for _ in 0..header >> 4 & 3 {
                 let to = if header & FROM_IMAGE != 0 {
                     self.image_base + u64::from(r.u32()?)
                 } else {
                     self.function + u64::from(r.packed()?)
                 };
-                // Inside another block it counts from something else.
-                if !nested && self.memory.is_code(to) {
+                if self.memory.is_code(to) {
                     found.push(to);
                 }
             }

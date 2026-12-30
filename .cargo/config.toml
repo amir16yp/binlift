@@ -1,0 +1,5 @@
+# The runtime of 32-bit Windows programs shares the program's chain of
+# exception records at fs:[0]. Its own frames must add none: they would be
+# unlinked out of order. Unwinding panics is what would add them.
+[target.i686-pc-windows-msvc]
+rustflags = ["-C", "panic=abort"]

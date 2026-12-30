@@ -118,6 +118,7 @@ pub fn lift_with(
     image.segments.sort_by_key(|s| s.addr);
     image.volatile.sort_by_key(|r| r.start);
     options.watch = Some(progress::detail);
+    options.say = Some(progress::note);
     let mut ram = observe::Ram::default();
     let loaded = observe::add_code(&mut image, arch, platform, &options, &mut ram)?;
     options.entries.extend(loaded);

@@ -25,11 +25,13 @@ pub struct Options {
     pub disc: Option<std::path::PathBuf>,
     /// Hears how far analysis is.
     pub watch: Option<Watch>,
+    /// Told what each stage of the search is and what it found.
+    pub say: Option<fn(&str)>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { entries: vec![], pointers: vec![], scan_pointers: true, sweep: true, observe: 7200, disc: None, watch: None }
+        Options { entries: vec![], pointers: vec![], scan_pointers: true, sweep: true, observe: 7200, disc: None, watch: None, say: None }
     }
 }
 
@@ -137,6 +139,7 @@ impl Walker<'_> {
                 }
                 self.other_banks(&mut w, &i);
                 self.resolve_indirect(&mut w, &mut i);
+                self.computed_calls(&mut w, &i);
                 self.inline_switch_helper(&mut w, &mut i);
 
                 let taken = Some((at, true));
@@ -470,6 +473,36 @@ impl Walker<'_> {
         i.flow = Flow::Indirect { target, mode, known: r.targets };
     }
 
+    /// What a call to a computed address goes to, where the instructions before
+    /// it tell: a constant, or a table that they check the index of. The call
+    /// stays as it is; its targets are more places to look at.
+    fn computed_calls(&self, w: &mut Walk, i: &Lifted) {
+        let Flow::IndirectCall { .. } = i.flow else { return };
+        self.kept_pointers(w, i);
+        let Some(r) = self.path_to(w, i.at).resolve(i).filter(|r| r.constant || r.bounded) else { return };
+        self.add_elsewhere(w, i.at, &r.elsewhere);
+        w.maybe.extend(r.targets);
+    }
+
+    /// A call through a pointer that the program keeps in a global, read by the
+    /// call or shortly before it: what the file has there is called until the
+    /// program changes it.
+    fn kept_pointers(&self, w: &mut Walk, call: &Lifted) {
+        const BEFORE: usize = 4;
+        let before = std::iter::successors(w.prev.get(&call.at), |p| w.prev.get(&p.0));
+        let insns = before.take(BEFORE).filter_map(|p| w.insns.get(&p.0)).chain([call]);
+        let mut found = Vec::new();
+        for s in insns.flat_map(|i| i.pre.iter().chain(&i.body)) {
+            let Stmt::Let(_, ty, Expr::Load(Val::Const(at, _))) = *s else { continue };
+            if u64::from(ty.bytes()) != self.width() || self.image.volatile.iter().any(|v| v.contains(&at)) {
+                continue;
+            }
+            let pointer = self.pointer(at).filter(|&a| self.image.is_executable(a));
+            found.extend(pointer.map(|a| self.arch.code_pointer(a)));
+        }
+        w.maybe.extend(found);
+    }
+
     /// Whether what was walked from a guessed address reads like a function:
     /// it is made of valid instructions that are nothing else already, never
     /// runs off into something else, and ends somewhere.
@@ -603,6 +636,75 @@ impl Walker<'_> {
             }
         }
         found
+    }
+
+    /// A last guess, at what no other one took: code that goes on into other
+    /// code, as the hand-written maths routines of the C library do, which jump
+    /// into the middle of one another. That is only believed where it meets
+    /// instructions that are known, at their beginnings. `tried` has what an
+    /// earlier look has been at.
+    fn leftovers(
+        &self,
+        taken: &[std::ops::Range<u64>],
+        starts: &BTreeSet<u64>,
+        near: &[std::ops::Range<u64>],
+        functions: &BTreeSet<CodeAddr>,
+        tried: &mut BTreeSet<CodeAddr>,
+    ) -> Vec<CodeAddr> {
+        let mut found = Vec::new();
+        for s in self.image.segments.iter().filter(|s| self.searchable(s)) {
+            for &mode in self.arch.modes() {
+                let mut at = s.range().start;
+                // Whether a function may begin here: nothing runs on to it.
+                let mut begins = true;
+                while at < s.range().end {
+                    let n = taken.partition_point(|r| r.end <= at);
+                    if let Some(r) = taken.get(n).filter(|r| r.start <= at) {
+                        (at, begins) = (r.end, true);
+                        continue;
+                    }
+                    // Zeros, INT3 and NOP fill the space between functions.
+                    if matches!(s.bytes[(at - s.addr) as usize], 0 | 0x90 | 0xcc) {
+                        (at, begins) = (at + 1, true);
+                        continue;
+                    }
+                    let c = CodeAddr::new(at, mode);
+                    if begins && within(near, at) && !functions.contains(&c) && tried.insert(c) {
+                        let w = self.walk(c, functions);
+                        if self.joins(&w, taken, starts, near, functions) {
+                            found.push(c);
+                        }
+                    }
+                    let i = self.arch.lift(self.image, c);
+                    begins = i.as_ref().is_none_or(|i| !i.falls_through());
+                    at = i.map_or(at + 1, |i| i.next().addr);
+                }
+            }
+        }
+        found
+    }
+
+    /// Like [`Self::plausible`], for code that may share what is known.
+    fn joins(
+        &self,
+        w: &Walk,
+        taken: &[std::ops::Range<u64>],
+        starts: &BTreeSet<u64>,
+        near: &[std::ops::Range<u64>],
+        functions: &BTreeSet<CodeAddr>,
+    ) -> bool {
+        !w.hit_undefined
+            && !w.unlikely
+            // One instruction that runs on into a function counts only if it
+            // does something that the fillers between functions do not.
+            && (w.insns.len() > 1 || w.insns.values().any(|i| i.falls_through() && i.pre.iter().chain(&i.body).any(|s| matches!(s, Stmt::Let(_, _, Expr::Load(_))))))
+            && w.callees.iter().all(|a| within(near, a.addr) || functions.contains(a))
+            && w.insns.values().all(|i| {
+                let shared = !within(taken, i.at.addr) || starts.contains(&i.at.addr);
+                let target = !matches!(i.flow, Flow::Jump(t) if !self.image.is_executable(t.addr));
+                let next = i.next();
+                shared && target && (!i.falls_through() || w.insns.contains_key(&next) || functions.contains(&next))
+            })
     }
 
     /// Whether guesses may be made in a segment. Memory that changes holds too
@@ -798,7 +900,7 @@ impl Walker<'_> {
     ///   their tables is the number of the block around it, the filter, which
     ///   `__finally` has none of, and the handler.
     /// * What the tables of C++ exceptions lead to.
-    fn set_apart(&self, named: &BTreeSet<u64>) -> BTreeSet<CodeAddr> {
+    fn set_apart(&self, named: &BTreeSet<u64>, listed: &BTreeSet<u64>) -> BTreeSet<CodeAddr> {
         const MOST_STATES: u32 = 0x1000;
         if self.image.format != "PE" {
             return BTreeSet::new();
@@ -813,7 +915,7 @@ impl Walker<'_> {
         if width == 8 {
             return code(found);
         }
-        found.extend(self.exception_code());
+        found.extend(listed);
         found.extend(self.virtual_methods());
         // The C library has the cases of each function of the x87, among them
         // those for infinity, right after the function's name: often unaligned,
@@ -1144,6 +1246,8 @@ fn discover_from(arch: &dyn Architecture, image: &Image, opts: &Options) -> Prog
     let mut covered = Vec::new();
     let mut rejected = BTreeSet::new();
     let mut ends = BTreeSet::new();
+    // Where the known instructions begin, and what the last guesses were about.
+    let (mut starts, mut tried) = (BTreeSet::new(), BTreeSet::new());
     let runs = walker.pointer_runs();
     let mut table_data = runs.clone();
     // The first word of a run may be the end of the code before a table, with
@@ -1173,9 +1277,29 @@ fn discover_from(arch: &dyn Architecture, image: &Image, opts: &Options) -> Prog
     work.extend(image.functions.iter().map(|s| s.at));
     work.extend(&opts.entries);
 
+    // What the tables of C++ exceptions of a 32-bit program name. A 64-bit
+    // one has these among what the loader found.
+    let listed = match opts.scan_pointers && image.format == "PE" && walker.width() == 4 {
+        true => walker.exception_code(),
+        false => BTreeSet::new(),
+    };
+
+    let say = |what: String| _ = opts.say.map(|say| say(&what));
+    say(format!("{} functions listed by the file, {} by its tables of C++ exceptions", image.functions.len(), listed.len()));
+    // Where the batch of work at hand comes from, and how many functions the
+    // batches from one place have added so far.
+    let mut source = "the entry point, what the file lists, and calls";
+    let mut tally = (source, 0);
+    let tell = |(from, added): (&str, usize), total: usize| {
+        if added > 0 {
+            say(format!("  {added} more functions from {from}: {total} in all"));
+        }
+    };
+
     // First find every function. Each new batch of pointer candidates can
     // reveal more calls, so repeat until nothing is added.
     loop {
+        let had = functions.len();
         while let Some(f) = work.pop() {
             if functions.contains(&f) || !image.is_executable(f.addr) {
                 continue;
@@ -1184,6 +1308,7 @@ fn discover_from(arch: &dyn Architecture, image: &Image, opts: &Options) -> Prog
             walker.report("functions found", functions.len(), 0);
             let w = walker.walk(f, &functions);
             covered.extend(w.insns.values().map(|i| i.at.addr..i.next().addr));
+            starts.extend(w.insns.keys().map(|a| a.addr));
             table_data.extend(w.tables.iter().flat_map(|t| t.data.iter().cloned()));
             ends.extend(w.insns.values().filter(|i| !i.falls_through()).map(|i| i.next()));
             pools.extend(w.insns.values().flat_map(|i| constants_read(image, i)));
@@ -1201,14 +1326,21 @@ fn discover_from(arch: &dyn Architecture, image: &Image, opts: &Options) -> Prog
                 }
             }
         }
+        if tally.0 != source {
+            tell(tally, had);
+            tally = (source, 0);
+        }
+        tally.1 += functions.len() - had;
         covered = merge(covered);
         let in_code = |a: u64| {
             let n = covered.partition_point(|r| r.end <= a);
             covered.get(n).is_some_and(|r| r.contains(&a))
         };
-        let apart = if opts.scan_pointers { walker.set_apart(&named) } else { BTreeSet::new() };
+        let apart = if opts.scan_pointers { walker.set_apart(&named, &listed) } else { BTreeSet::new() };
         for &c in opts.pointers.iter().chain(&apart) {
-            if !in_code(c.addr) && !functions.contains(&c) {
+            // What the tables name is entered from outside, also where a walk
+            // ran into it: from a call to throw, which does not return.
+            if (!in_code(c.addr) || listed.contains(&c.addr)) && !functions.contains(&c) {
                 let t = walker.walk(c, &functions);
                 if !t.hit_undefined && !t.unlikely {
                     work.push(c);
@@ -1228,23 +1360,34 @@ fn discover_from(arch: &dyn Architecture, image: &Image, opts: &Options) -> Prog
                 }
             }
         }
+        source = "pointers and tables in data";
         // Guesses come once nothing else is left to follow, the surer first.
         if work.is_empty() && opts.sweep {
             if sure.is_none() {
                 sure = Some(functions.clone());
                 let around = covered.iter().map(|r| r.start.saturating_sub(NEAR)..r.end.saturating_add(NEAR));
                 near = merge(around.collect());
+                say("nothing leads further: guessing where the rest begin".into());
             }
             let taken = merge(covered.iter().chain(&table_data).chain(&pools).cloned().collect());
+            source = "what reads like the start of a function";
             work = walker.pattern_search(&taken, &near, &functions, &mut rejected, opts.scan_pointers);
             if work.is_empty() {
+                source = "what follows where code ends";
                 work = walker.sweep(&ends, &taken, &near, &functions, &mut rejected);
+            }
+            if work.is_empty() && image.format == "PE" {
+                source = "code that goes on into other code";
+                work = walker.leftovers(&taken, &starts, &near, &functions, &mut tried);
             }
         }
         if work.is_empty() {
             break;
         }
     }
+
+    tell(tally, functions.len());
+    say(format!("rebuilding {} functions, {} of them guesses", functions.len(), sure.as_ref().map_or(0, |s| functions.len() - s.len())));
 
     // Then rebuild them all with complete knowledge of the boundaries.
     let mut p = Program { entry: image.entry, functions: BTreeMap::new(), literal_pools: vec![], jump_tables: vec![], guessed: BTreeSet::new() };
@@ -1280,5 +1423,6 @@ fn discover_from(arch: &dyn Architecture, image: &Image, opts: &Options) -> Prog
     }
     p.literal_pools = merge(p.literal_pools);
     p.jump_tables = tables.into_values().collect();
+    say(format!("{} jump tables", p.jump_tables.len()));
     p
 }

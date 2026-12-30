@@ -67,6 +67,13 @@ pub(crate) fn step_beside(what: impl std::fmt::Display) {
     }
 }
 
+/// Say something about the step that is running.
+pub(crate) fn note(what: &str) {
+    if let Some(Ok(mut state)) = STATE.get().map(Mutex::lock) {
+        state.print(&format!("  {what}"));
+    }
+}
+
 /// How far the step is, to say if it takes long.
 pub(crate) fn detail(what: &'static str, done: usize, total: usize) {
     if let Some(Ok(mut state)) = STATE.get().map(Mutex::lock) {
