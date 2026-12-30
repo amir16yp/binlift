@@ -28,7 +28,7 @@ if (!isMainThread) {
     return [name, length === undefined ? new Uint8Array(fs.readFileSync(at)) : { url: at, length }];
   }));
   const left = JSON.parse(read("left.json"));
-  const module = new WebAssembly.Module(read("game.wasm"));
+  const module = new WebAssembly.Module(require("zlib").gunzipSync(read("game.wasm.gz")));
   const memory = new WebAssembly.Memory({ initial: 9216, maximum: 16384, shared: true });
   const control = new Int32Array(new SharedArrayBuffer(4 * (RING + 4 * EVENTS)));
   const began = Date.now();

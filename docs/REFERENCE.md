@@ -75,7 +75,7 @@ python -m http.server -d game-web              # then open http://localhost:8000
 ```
 
 `lift --web` adds `build-web.cmd` (`build-web.sh` on Unix) to the output folder,
-beside the native build script. It makes a folder `web` with `game.wasm`, which
+beside the native build script. It makes a folder `web` with `game.wasm.gz`, which
 holds the program and the game's data, and a small page. Any static web server
 will do, over https or on localhost; opening `index.html` from disk will not.
 The program runs in a Web Worker on shared memory, so the page installs a
@@ -488,6 +488,11 @@ cargo build --release -p pe-runtime --target i686-pc-windows-msvc
 Not handled yet: DLLs, exceptions thrown through lifted
 code, the `LOCK` prefix (programs whose threads share data can misbehave), and
 self-modifying code. Code that was not found is reported by address.
+
+What is left over when analysis is done, and reads as this program's code
+rather than its data, is lifted too, so that the program can go there if
+something does lead to it after all. `--no-orphans` turns this off. `binlift
+orphans game.exe` lists such code, and what in the file may refer to it.
 
 Packed programs, which hold their code compressed as UPX and kkrunchy leave it,
 are unpacked first. No packer is known by name: binlift interprets the program's

@@ -513,16 +513,19 @@ pub fn decode(level: Level, code: &dyn CodeSource, addr: u64, mode: u8) -> Optio
     match decode_into(level, &mut b, mode, &mut insn) {
         Some(true) => {}
         // Not an instruction of this CPU, or too long: fault on the first byte.
-        Some(false) => {
-            let opcode = insn.opcode;
-            insn = Insn::blank(addr, mode);
-            insn.opcode = opcode;
-        }
-        None if b.at - b.start >= 15 => {}
+        Some(false) => undefine(&mut insn),
+        // Too long. What was decoded of it may lack operands.
+        None if b.at - b.start >= 15 => undefine(&mut insn),
         None => return None,
     }
     insn.len = (b.at - addr) as u8;
     Some(insn)
+}
+
+fn undefine(insn: &mut Insn) {
+    let opcode = insn.opcode;
+    *insn = Insn::blank(insn.addr, insn.mode);
+    insn.opcode = opcode;
 }
 
 /// `Some(false)` for an undefined encoding.

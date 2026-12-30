@@ -69,10 +69,19 @@ function storeFile(name, data) {
   }
 }
 
+// game.wasm.gz, unpacked here unless the server had the browser do it.
+async function program() {
+  const response = await fetch("game.wasm.gz");
+  if (!response.ok) throw new Error("game.wasm.gz: " + response.status);
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  if (bytes[0] !== 0x1f || bytes[1] !== 0x8b) return bytes;
+  return new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
+}
+
 async function start() {
   if (!await isolate()) throw new Error("This page needs to be served over https or from localhost.");
   const gpu = await Nine.create(canvas);
-  const [module, files, left] = await Promise.all([WebAssembly.compileStreaming(fetch("game.wasm")), loadFiles(),
+  const [module, files, left] = await Promise.all([program().then((b) => WebAssembly.compile(b)), loadFiles(),
     fetch("left.json").then((r) => r.json())]);
   status.textContent = "";
   play.hidden = false;

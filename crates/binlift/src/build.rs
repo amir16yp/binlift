@@ -317,7 +317,11 @@ pub fn install_web(dir: &Path, name: &str, program: &str) -> Result<()> {
         r#"$output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($output)
 New-Item -ItemType Directory -Force $output | Out-Null
 & $clang "@$rsp" -Wno-unused-command-line-argument "@$list" -o "$output\game.wasm" {flags}
-if ($LASTEXITCODE -eq 0) {{ Copy-Item -Path "$root\page\*" -Destination $output -Force }}"#
+if ($LASTEXITCODE -eq 0) {{
+    {GZIP}
+    Copy-Item -Path "$root\page\*" -Destination $output -Force
+}}"#,
+        GZIP = POWERSHELL_GZIP
     );
     let data = r#", "$root\data.c""#;
     let backend = Backend::default();
@@ -326,6 +330,7 @@ if ($LASTEXITCODE -eq 0) {{ Copy-Item -Path "$root\page\*" -Destination $output 
     let link = format!(
         r#"mkdir -p "$output"
 "$clang" "@$obj/flags.rsp" -Wno-unused-command-line-argument "$@" "$runtime" -o "$output/game.wasm" {flags}
+gzip -9 -n -f "$output/game.wasm"
 cp "$root"/page/* "$output"/"#
     );
     // The same library on every system, so there is nothing to choose.
@@ -338,6 +343,15 @@ cp "$root"/page/* "$output"/"#
     let script = Script { link: &link, ..script };
     write_shell(&dir.join("build-web.sh"), &script.fill(&template, &fixed))
 }
+
+/// Replaces `game.wasm` by `game.wasm.gz`, in `build-web.ps1`.
+const POWERSHELL_GZIP: &str = r#"$wasm = "$output\game.wasm"
+    $from = [IO.File]::OpenRead($wasm)
+    $to = [IO.File]::Create("$wasm.gz")
+    $gzip = New-Object IO.Compression.GZipStream($to, [IO.Compression.CompressionLevel]::Optimal)
+    $from.CopyTo($gzip)
+    $gzip.Dispose(); $to.Dispose(); $from.Dispose()
+    Remove-Item -LiteralPath $wasm"#;
 
 /// The page that runs a Windows program in a browser.
 const WINWEB_PAGE: [(&str, &str); 8] = [
@@ -395,6 +409,13 @@ $linker = if ($env:WASM_LD) { $env:WASM_LD } else { "wasm-ld" }
     --export=__stack_pointer --import-memory --shared-memory --no-check-features --initial-memory=603979776 `
     --max-memory=1073741824 --no-stack-first --global-base=536870912 -z stack-size=8388608 --fatal-warnings
 if ($LASTEXITCODE -eq 0) {
+    $wasm = "$output\game.wasm"
+    $from = [IO.File]::OpenRead($wasm)
+    $to = [IO.File]::Create("$wasm.gz")
+    $gzip = New-Object IO.Compression.GZipStream($to, [IO.Compression.CompressionLevel]::Optimal)
+    $from.CopyTo($gzip)
+    $gzip.Dispose(); $to.Dispose(); $from.Dispose()
+    Remove-Item -LiteralPath $wasm
     Copy-Item -Path "$root\page\*" -Destination $output -Force
     if (Test-Path -LiteralPath "$output\files") { Remove-Item -LiteralPath "$output\files" -Recurse -Force }
     Copy-Item -LiteralPath "$root\files" -Destination "$output\files" -Recurse

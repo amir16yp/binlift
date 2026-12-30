@@ -27,7 +27,7 @@
 #include <string.h>
 #include <unistd.h>
 
-extern uint64_t bl_callback(void *cpu, uint64_t f, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
+extern uint64_t bl_callback(void *cpu, uint64_t f, uint64_t a, uint64_t b, uint64_t c, uint64_t d) __asm("_bl.callback");
 extern uint64_t bl_named(const char *) __asm("_bl64.named");
 extern const uint64_t bl_image[3] __asm("_bl.image");
 extern const struct { const char *name, *file; uint64_t base, size, entry; } bl_libs[] __asm("_bl.libs");

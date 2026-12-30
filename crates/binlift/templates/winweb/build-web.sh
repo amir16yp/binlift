@@ -57,6 +57,7 @@ mkdir -p "$output"
 "$WASM_LD" "$@" "$runtime" -o "$output/game.wasm" --no-entry --export=main --export=bl_thread_main \
     --export=__stack_pointer --import-memory --shared-memory --no-check-features --initial-memory=603979776 \
     --max-memory=1073741824 --no-stack-first --global-base=536870912 -z stack-size=8388608 --fatal-warnings
+gzip -9 -n -f "$output/game.wasm"
 cp "$root"/page/* "$output"/
 rm -rf "$output/files"
 cp -R "$root/files" "$output/files"

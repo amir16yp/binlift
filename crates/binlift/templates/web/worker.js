@@ -8,6 +8,15 @@ const QUIT = 4, PAUSED = 5, SLEEP = 6;
 // The mouse, for programs that have one. page.js says what is in them.
 const POINTER_X = 8, POINTER_Y = 9, POINTER_BUTTONS = 10, POINTER_CLICKED = 11;
 
+// game.wasm.gz, unpacked here unless the server had the browser do it.
+async function program() {
+  const response = await fetch("game.wasm.gz");
+  if (!response.ok) throw new Error("game.wasm.gz: " + response.status);
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  if (bytes[0] !== 0x1f || bytes[1] !== 0x8b) return bytes;
+  return new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
+}
+
 onmessage = async ({ data: { control, args, files } }) => {
   const shared = new Int32Array(control);
   const stored = new Map(files);
@@ -82,7 +91,7 @@ onmessage = async ({ data: { control, args, files } }) => {
   };
 
   try {
-    const { instance } = await WebAssembly.instantiateStreaming(fetch("game.wasm"), { env });
+    const { instance } = await WebAssembly.instantiate(await program(), { env });
     memory = instance.exports.memory;
     const main = instance.exports.__main_argc_argv || instance.exports.main;
     postMessage({ type: "exit", code: main(0, 0) });

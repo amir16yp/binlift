@@ -82,7 +82,8 @@ later, Vulkan and networking are not there. The
 
 `--web` turns a 32-bit Windows program into a page: the program becomes
 WebAssembly, Direct3D 8 and 9 and OpenGL are drawn with WebGPU, and DirectSound
-is played with Web Audio.
+is played with Web Audio. The build puts the program in
+`game.wasm.gz`, which the page unpacks as it loads.
 
 ```bash
 rustup target add wasm32-unknown-unknown
@@ -176,10 +177,38 @@ This is the layout for console games. Windows programs and disc images
    browser, each supported Windows call becomes code that does the same there.
 5. **Compile.** clang turns the result into a native program, or WebAssembly.
 
-No tool can find all the code in every binary. In console games, code that was
-missed, or that the game creates while running, is interpreted instead. The
-interpreter and the translator share the same instruction definitions, so both
-are meant to behave alike.
+## Finding code
+
+A program does not always say where its code is. binlift follows what it can,
+and for Windows programs it also **lifts code that nothing is found to lead to**,
+so that fewer programs stop on code that was missed.
+
+It looks in stages, from certain to judged:
+
+1. **Followed:** the entry point, functions that the file lists, calls, jumps
+   and jump tables.
+2. **Pointed at:** tables of functions, pointers in data and the tables of
+   exception handlers.
+3. **Guessed:** bytes that are set off and begin as functions do.
+4. **Left over (Windows programs):** of the rest, whatever decodes cleanly,
+   ends properly and reads more like the program's own code than its data.
+
+In a Windows rebuild, for macOS or the browser, what any stage finds is compiled
+in, and a jump or call worked out while the program runs can reach it. It needs
+no known caller. `--no-orphans` leaves out the fourth stage.
+
+This is not a promise that all code is found. A program may make or unpack code
+while it runs, and a judgment about bytes can be wrong either way. A Windows
+rebuild that goes to code it does not have stops and reports the address. In
+console games, such code is interpreted instead; the interpreter and the
+translator share the same instruction definitions.
+
+To list code that nothing was known to lead to, grouped into islands of
+functions that call one another, with what in the file may refer to each:
+
+```bash
+target/release/binlift orphans app.exe
+```
 
 ## Good to know
 

@@ -42,6 +42,17 @@ enum Command {
         #[command(flatten)]
         lift: LiftArgs,
     },
+    /// Report code that nothing is known to lead to, and what may lead to it
+    Orphans {
+        file: PathBuf,
+        /// Islands to list of each verdict
+        #[arg(long, default_value_t = 20)]
+        most: usize,
+        /// Forget the file's function list and its pointers, and report how
+        /// many of the orphans are functions that are found with them
+        #[arg(long)]
+        blind: bool,
+    },
     /// Run a ROM in the interpreter, without lifting it
     Interp {
         file: PathBuf,
@@ -68,6 +79,11 @@ struct LiftArgs {
     /// Do not follow data words that look like function pointers
     #[arg(long)]
     no_pointer_scan: bool,
+    /// For a Windows program: do not lift code that nothing was found to lead
+    /// to. By default what reads as code is lifted all the same, so that the
+    /// program can go there if something does after all (see `orphans`)
+    #[arg(long)]
+    no_orphans: bool,
     /// Pictures to watch a program for that loads its code while it runs, as
     /// those for the Atari Lynx do. Code that it does not load in this time is
     /// interpreted
@@ -177,7 +193,7 @@ fn run_lift(file: &Path, dir: &Path, name: &Path, args: &LiftArgs) -> Result<()>
     let mut entries: Vec<_> = arch.map_or(vec![], |arch| args.entries.iter().map(|&e| arch.code_pointer(e)).collect());
     entries.extend(database.iter().flat_map(|d| d.entries()));
     let options =
-        Options { entries, pointers: vec![], scan_pointers: !args.no_pointer_scan, observe: args.observe, disc: args.disc.clone(), ..Default::default() };
+        Options { entries, pointers: vec![], scan_pointers: !args.no_pointer_scan, orphans: image.format == "PE" && !args.no_orphans, observe: args.observe, disc: args.disc.clone(), ..Default::default() };
     // A 32-bit program's DLLs are lifted with it.
     let narrow = system.is_some() && lift_formats::pe::Pe::parse(&bytes).is_some_and(|pe| !pe.wide);
     // In a browser it has the first 512 MB (`GUEST_END` in win-web).
@@ -344,6 +360,94 @@ fn parse(mut line: Vec<OsString>) -> Result<Cli> {
     Cli::try_parse_from(line).with_context(|| format!("build-args.json has wrong arguments for {}", known.name))
 }
 
+fn run_orphans(file: &Path, most: usize, blind: bool) -> Result<()> {
+    let mut image = registry::load(&read(file)?)?;
+    let arch = registry::architecture(image.isa).context("no instruction set crate for this program")?;
+    let platform = registry::platform(image.platform);
+    let mut options = Options::default();
+    let truth = blind.then(|| lift_analysis::discover(arch, platform, &image, &options));
+    if blind {
+        image.functions.clear();
+        options.scan_pointers = false;
+    }
+    let (imports, undeclared) = import_models(&image);
+    println!("{} imports with a declaration, {} without", imports.len(), undeclared.len());
+    for names in undeclared.chunks(6) {
+        println!("  {}", names.join(" "));
+    }
+    let report = lift_analysis::orphans::find(arch, platform, &image, &options, &imports);
+    print!("{}", report.text(most));
+    if let Some(truth) = truth {
+        println!("\nagainst the {} functions found with the file's lists and pointers:", truth.functions.len());
+        let starts: std::collections::BTreeSet<u64> =
+            truth.functions.values().flat_map(|f| f.blocks.values()).flat_map(|b| &b.insns).map(|i| i.at.addr).collect();
+        let mut tally = std::collections::BTreeMap::new();
+        for island in &report.islands {
+            let (function, code, all): &mut (usize, usize, usize) = tally.entry(island.verdict).or_default();
+            *function += island.functions.iter().filter(|f| truth.functions.contains_key(f)).count();
+            *code += island.functions.iter().filter(|f| starts.contains(&f.addr)).count();
+            *all += island.functions.len();
+        }
+        for (verdict, (function, code, all)) in tally {
+            println!("  {verdict:?}: of {all}, {function} are function starts and {code} are instructions");
+        }
+    }
+    Ok(())
+}
+
+/// What is known of the Windows functions a program imports, and the names of
+/// those nothing is known of.
+fn import_models(image: &lift_core::Image) -> (lift_analysis::orphans::Imports, Vec<String>) {
+    use lift_winapi::Kind;
+    if image.format != "PE" {
+        return Default::default();
+    }
+    let (declared, missing) = lift_winapi::declared(image);
+    let models = declared.into_iter().filter_map(|(slot, api)| {
+        let params = match &api.kind {
+            Kind::Call { params, .. } | Kind::Constant { params, .. } => params,
+            Kind::Data { .. } => return None,
+        };
+        let (mut slots, mut pointers) = (0, vec![]);
+        for p in params {
+            match p.as_str() {
+                "cpu" | "va" => continue,
+                "ptr" | "wstr" | "path" | "wpath" | "file" => pointers.push(slots),
+                _ => {}
+            }
+            slots += if image.isa == lift_core::Isa::X86 && matches!(p.as_str(), "i64" | "double") { 2 } else { 1 };
+        }
+        let import = lift_analysis::orphans::Import {
+            slots,
+            pointers,
+            callee_pops: !api.cdecl && !params.iter().any(|p| p == "va"),
+            returns: return_values(&api.name),
+        };
+        Some((slot, import))
+    });
+    (models.collect(), missing)
+}
+
+/// What a function of Windows returns, where that is a few small numbers that
+/// programs choose between. A declaration gives only the type.
+fn return_values(name: &str) -> Vec<u64> {
+    let upto = |n: u64| (0..n).collect::<Vec<_>>();
+    match name.trim_end_matches(['A', 'W']) {
+        // The button pressed.
+        "MessageBox" | "MessageBoxEx" => (1..=11).collect(),
+        "GetDriveType" => upto(7),
+        // Not pressed, pressed, and pressed since last asked.
+        "GetAsyncKeyState" | "GetKeyState" => vec![0, 1, 0x8000, 0xffff_8001],
+        "GetMessage" => vec![0, 1, 0xffff_ffff],
+        "PeekMessage" => upto(2),
+        "WaitForSingleObject" => vec![0, 0x80, 0x102, 0xffff_ffff],
+        // Which of the programs of Windows this is, and its processor.
+        "GetACP" => vec![932, 936, 949, 950, 1250, 1251, 1252],
+        "GetSystemMetrics" => upto(3),
+        _ => vec![],
+    }
+}
+
 fn main() -> Result<()> {
     binlift::progress::enable();
     match parse(std::env::args_os().collect())?.command {
@@ -404,6 +508,7 @@ fn main() -> Result<()> {
                 build(&dir, &output, &opt_level)
             }
         }
+        Command::Orphans { file, most, blind } => run_orphans(&file, most, blind),
         Command::Interp { file, options } => {
             let mut config = lift_runtime::Config::parse(options).map_err(|e| anyhow!(e))?;
             config.title = file.display().to_string();

@@ -18,6 +18,10 @@ pub struct Options {
     pub scan_pointers: bool,
     /// Look for functions that nothing leads to where known code ends.
     pub sweep: bool,
+    /// Also lift, of what is left when analysis is over, whatever reads as
+    /// code, in case something leads there after all. These count as guesses,
+    /// so nothing they read is taken to be data.
+    pub orphans: bool,
     /// For programs that load their code while they run: the number of pictures
     /// to watch them for.
     pub observe: u64,
@@ -31,7 +35,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { entries: vec![], pointers: vec![], scan_pointers: true, sweep: true, observe: 7200, disc: None, watch: None, say: None }
+        Options { entries: vec![], pointers: vec![], scan_pointers: true, sweep: true, orphans: false, observe: 7200, disc: None, watch: None, say: None }
     }
 }
 
@@ -56,27 +60,27 @@ const NEAR: u64 = 0x8000;
 
 /// Instructions reached from one entry point.
 #[derive(Default)]
-struct Walk {
-    insns: BTreeMap<CodeAddr, Lifted>,
+pub(crate) struct Walk {
+    pub(crate) insns: BTreeMap<CodeAddr, Lifted>,
     leaders: BTreeSet<CodeAddr>,
     /// How each instruction was first reached: from where, and whether by the
     /// taken side of a transfer.
     prev: HashMap<CodeAddr, (CodeAddr, bool)>,
-    callees: BTreeSet<CodeAddr>,
+    pub(crate) callees: BTreeSet<CodeAddr>,
     /// Possible code in banks that may or may not be mapped at the time.
     maybe: BTreeSet<CodeAddr>,
     /// Addresses of data that instructions take, such as tables of virtual
     /// functions that a constructor stores.
     named: BTreeSet<u64>,
     tables: Vec<JumpTable>,
-    hit_undefined: bool,
-    unlikely: bool,
+    pub(crate) hit_undefined: bool,
+    pub(crate) unlikely: bool,
 }
 
-struct Walker<'a> {
-    arch: &'a dyn Architecture,
-    image: &'a Image,
-    watch: Option<Watch>,
+pub(crate) struct Walker<'a> {
+    pub(crate) arch: &'a dyn Architecture,
+    pub(crate) image: &'a Image,
+    pub(crate) watch: Option<Watch>,
 }
 
 impl Walker<'_> {
@@ -86,7 +90,7 @@ impl Walker<'_> {
         }
     }
 
-    fn walk(&self, entry: CodeAddr, functions: &BTreeSet<CodeAddr>) -> Walk {
+    pub(crate) fn walk(&self, entry: CodeAddr, functions: &BTreeSet<CodeAddr>) -> Walk {
         let mut w = Walk::default();
         let mut work = vec![(entry, None)];
         // Continuations of a bank switch, which may never run. What they look
@@ -710,7 +714,7 @@ impl Walker<'_> {
     /// Whether guesses may be made in a segment. Memory that changes holds too
     /// many things that only look like code. The 2600's segments are all ROM;
     /// some are not marked so because a cartridge's chip answers for a few bytes.
-    fn searchable(&self, s: &Segment) -> bool {
+    pub(crate) fn searchable(&self, s: &Segment) -> bool {
         let rom = s.read_only || self.image.platform == PlatformId::Atari2600;
         s.executable && (rom || self.image.volatile.is_empty())
     }
@@ -718,7 +722,7 @@ impl Walker<'_> {
     /// The tables of code pointers among the code of a Windows program, such
     /// as those of virtual functions. Their bytes decode as instructions, but
     /// no code reads like several of its own addresses in a row.
-    fn pointer_runs(&self) -> Vec<std::ops::Range<u64>> {
+    pub(crate) fn pointer_runs(&self) -> Vec<std::ops::Range<u64>> {
         const ENOUGH: u64 = 3;
         if self.image.format != "PE" {
             return vec![];
@@ -740,7 +744,7 @@ impl Walker<'_> {
     }
 
     /// The size of an address in memory.
-    fn width(&self) -> u64 {
+    pub(crate) fn width(&self) -> u64 {
         if self.image.isa == Isa::X86_64 {
             8
         } else {
@@ -818,6 +822,22 @@ impl Walker<'_> {
         let Some(s) = self.image.segment(at) else { return false };
         let before = &s.bytes[..(at - s.addr) as usize];
         at % 16 == 0 && FILLERS.iter().any(|f| before.ends_with(f))
+    }
+
+    /// Whether what comes before is a jump to an address in the code.
+    fn jumps_before(&self, at: u64) -> bool {
+        let Some(s) = self.image.segment(at) else { return false };
+        let n = (at - s.addr) as usize;
+        let jumps = |length: usize, opcode: u8| {
+            n.checked_sub(length).is_some_and(|from| {
+                let by = match length {
+                    2 => i64::from(s.bytes[from + 1] as i8),
+                    _ => i64::from(i32::from_le_bytes(s.bytes[from + 1..n].try_into().unwrap())),
+                };
+                s.bytes[from] == opcode && by > 0 && self.image.is_executable(at.wrapping_add_signed(by) & 0xffff_ffff)
+            })
+        };
+        jumps(2, 0xeb) || jumps(5, 0xe9)
     }
 
     /// Whether what comes before is a jump out of the function before, or a
@@ -898,7 +918,9 @@ impl Walker<'_> {
     /// * The methods in the class tables of Delphi.
     /// * The filters and handlers of `__try`, also after a return. Each entry of
     ///   their tables is the number of the block around it, the filter, which
-    ///   `__finally` has none of, and the handler.
+    ///   `__finally` has none of, and the handler. The body of a `__try` often
+    ///   ends by jumping over them, so one after a jump counts too, where all
+    ///   three words of its entry are as they should be.
     /// * What the tables of C++ exceptions lead to.
     fn set_apart(&self, named: &BTreeSet<u64>, listed: &BTreeSet<u64>) -> BTreeSet<CodeAddr> {
         const MOST_STATES: u32 = 0x1000;
@@ -946,6 +968,12 @@ impl Walker<'_> {
             let listed = last.is_some_and(state) || last.is_some_and(filter) && before.is_some_and(state);
             if listed && begins(w) {
                 found.insert(w);
+            }
+            // The whole entry: a level, then a filter or none, then a handler.
+            let code = |a: u64| self.image.is_executable(a);
+            let handler = before.is_some_and(state) && last.is_some_and(filter) && code(w);
+            if handler && at >= 8 {
+                found.extend(last.into_iter().chain([w]).filter(|&a| code(a) && self.jumps_before(a)));
             }
             (last, before) = (Some(w), last);
         }
@@ -1145,7 +1173,7 @@ fn map_in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) ->
 }
 
 /// The constant memory that an instruction reads at a fixed address.
-fn constants_read<'a>(image: &'a Image, i: &'a Lifted) -> impl Iterator<Item = std::ops::Range<u64>> + 'a {
+pub(crate) fn constants_read<'a>(image: &'a Image, i: &'a Lifted) -> impl Iterator<Item = std::ops::Range<u64>> + 'a {
     i.pre.iter().chain(&i.body).filter_map(|s| match s {
         Stmt::Let(_, ty, Expr::Load(Val::Const(a, _))) if image.read_const_from(i.at, *a, *ty).is_some() => {
             let a = image.resolve(i.at, *a).unwrap_or(*a);
@@ -1156,7 +1184,7 @@ fn constants_read<'a>(image: &'a Image, i: &'a Lifted) -> impl Iterator<Item = s
 }
 
 /// Whether sorted, merged ranges hold an address.
-fn within(ranges: &[std::ops::Range<u64>], a: u64) -> bool {
+pub(crate) fn within(ranges: &[std::ops::Range<u64>], a: u64) -> bool {
     ranges.get(ranges.partition_point(|r| r.end <= a)).is_some_and(|r| r.start <= a)
 }
 
@@ -1227,7 +1255,7 @@ pub fn discover(arch: &dyn Architecture, platform: &dyn Platform, image: &Image,
         return discover_from(arch, image, opts);
     }
     // Guesses must not count as installing handlers, so they come last.
-    let plain = Options { sweep: false, ..opts.clone() };
+    let plain = Options { sweep: false, orphans: false, ..opts.clone() };
     let p = discover_from(arch, image, &plain);
     let handlers = installed_handlers(&p, arch, platform.vectors(), image);
     if handlers.is_empty() && !opts.sweep {
@@ -1387,6 +1415,15 @@ fn discover_from(arch: &dyn Architecture, image: &Image, opts: &Options) -> Prog
     }
 
     tell(tally, functions.len());
+    let mut also = Vec::new();
+    if opts.orphans {
+        let taken = merge(covered.iter().chain(&table_data).chain(&pools).cloned().collect());
+        also = crate::orphans::left_over(&walker, &functions, taken, merge(covered.clone()), starts.clone());
+        also.retain(|c| functions.insert(*c));
+    }
+    if !also.is_empty() {
+        say(format!("  {} more functions that nothing is known to lead to", also.len()));
+    }
     say(format!("rebuilding {} functions, {} of them guesses", functions.len(), sure.as_ref().map_or(0, |s| functions.len() - s.len())));
 
     // Then rebuild them all with complete knowledge of the boundaries.
@@ -1394,6 +1431,7 @@ fn discover_from(arch: &dyn Architecture, image: &Image, opts: &Options) -> Prog
     if let Some(sure) = sure {
         p.guessed = functions.difference(&sure).copied().collect();
     }
+    p.guessed.extend(also);
     // The boundaries are settled, so each function can be rebuilt on its own.
     let all: Vec<CodeAddr> = functions.iter().copied().collect();
     let done = AtomicUsize::new(0);

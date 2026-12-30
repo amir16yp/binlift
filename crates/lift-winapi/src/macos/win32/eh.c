@@ -37,7 +37,7 @@
 #define EDI(cpu) REGISTER(cpu, ${rdi})
 #define EIP(cpu) REGISTER(cpu, ${rip})
 
-extern uint64_t bl_callback(void *cpu, uint64_t f, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
+extern uint64_t bl_callback(void *cpu, uint64_t f, uint64_t a, uint64_t b, uint64_t c, uint64_t d) __asm("_bl.callback");
 
 #define R(a) (*(uint32_t *)H(a))
 #define END 0xffffffffu

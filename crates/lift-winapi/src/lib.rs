@@ -287,6 +287,22 @@ pub fn imports(image: &Image) -> Vec<Import> {
     in_memory(image).map(|(pe, memory)| pe.imports(&memory)).unwrap_or_default()
 }
 
+/// The declarations of every function that any system has a replacement for,
+/// of those a 32-bit or 64-bit program imports, by the slot; and the names of
+/// the imports that have none.
+pub fn declared(image: &Image) -> (HashMap<u64, Api>, Vec<String>) {
+    let apis = SYSTEMS.iter().flat_map(|s| s.families).flat_map(|f| f.apis()).collect();
+    let apis = Lookup::new(apis);
+    let (mut found, mut missing) = (HashMap::new(), Vec::new());
+    for i in imports(image) {
+        match apis.find(&i) {
+            Some(a) => _ = found.insert(i.slot, a.clone()),
+            None => missing.push(format!("{}!{}", i.dll, i.name.unwrap_or_else(|| format!("#{}", i.ordinal)))),
+        }
+    }
+    (found, missing)
+}
+
 /// A DLL that comes with the program. It is rebuilt as a library of its own.
 pub struct Library {
     /// The file's name, in small letters.

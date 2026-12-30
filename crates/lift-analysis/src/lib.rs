@@ -7,6 +7,9 @@
 //! the same with or without them.
 
 mod discover;
+mod headless;
+mod likeness;
+pub mod orphans;
 mod symbolic;
 mod toolchain;
 pub mod transform;
