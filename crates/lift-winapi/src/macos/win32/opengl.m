@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#import <Foundation/Foundation.h>
 #import <OpenGL/gl.h>
 #import <OpenGL/glext.h>
 #import <OpenGL/glu.h>
@@ -105,7 +106,14 @@ int x_gluErrorString(uint32_t what) { return give(gluErrorString(what)); }
 //= i32 glGetStringi(i32, i32)
 int x_glGetStringi(uint32_t what, uint32_t i) { return give(glGetStringi(what, i)); }
 //= i32 glGetString(i32)
-int x_glGetString(uint32_t what) { return give(glGetString(what)); }
+int x_glGetString(uint32_t what) {
+    const char *theirs = (const char *)glGetString(what);
+    if (what != GL_EXTENSIONS || !theirs) return give(theirs);
+    // With those that are made here of what there is.
+    static char *all;
+    if (!all) asprintf(&all, "%s GL_ATI_fragment_shader GL_ATI_vertex_array_object GL_ATI_element_array GL_NV_vertex_array_range GL_NV_vertex_array_range2 GL_NV_fence", theirs);
+    return give(all);
+}
 
 // ---- Arrays -----------------------------------------------------------------
 
@@ -639,3 +647,435 @@ void x_gluNurbsSurface(uint32_t h, int s_knots, float *s_knot, int t_knots, floa
     WITH(nurbs, GLUnurbs, n);
     gluNurbsSurface(n, s_knots, s_knot, t_knots, t_knot, s_stride, t_stride, control, s_order, t_order, type);
 }
+
+// ---- ATI's fragment shaders, as fragment programs of the ARB's ----------------
+//
+//= i32 glGenFragmentShadersATI(i32)
+//= void glBindFragmentShaderATI(i32)
+//= void glDeleteFragmentShaderATI(i32)
+//= void glBeginFragmentShaderATI()
+//= void glEndFragmentShaderATI()
+//= void glPassTexCoordATI(i32, i32, i32)
+//= void glSampleMapATI(i32, i32, i32)
+//= void glColorFragmentOp1ATI(i32, i32, i32, i32, i32, i32, i32)
+//= void glColorFragmentOp2ATI(i32, i32, i32, i32, i32, i32, i32, i32, i32, i32)
+//= void glColorFragmentOp3ATI(i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32)
+//= void glAlphaFragmentOp1ATI(i32, i32, i32, i32, i32, i32)
+//= void glAlphaFragmentOp2ATI(i32, i32, i32, i32, i32, i32, i32, i32, i32)
+//= void glAlphaFragmentOp3ATI(i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32)
+//= void glSetFragmentShaderConstantATI(i32, ptr)
+//= void glEnable(i32)
+//= void glDisable(i32)
+//= i8 glIsEnabled(i32)
+
+#define FRAGMENT_SHADER_ATI 0x8920
+// A read into a register from coordinates or another, or work on registers.
+struct step {
+    bool work, alpha, sampled;
+    uint32_t op, to, from, swizzle, mask, change, count, arguments[3][3];
+};
+struct shader {
+    uint32_t name;
+    struct step steps[64];
+    int count;
+    bool own[8];
+    float constants[8][4];
+    GLuint program;
+    GLenum kinds[8];
+    struct shader *next;
+};
+static struct shader *shaders, *building;
+static uint32_t shader_bound;
+static bool shader_on;
+
+static struct shader *shader_named(uint32_t name) {
+    for (struct shader *s = shaders; s; s = s->next)
+        if (s->name == name) return s;
+    struct shader *s = calloc(1, sizeof *s);
+    s->name = name, s->next = shaders, shaders = s;
+    return s;
+}
+
+// An argument into the temporary `x<i>`.
+static void argument(NSMutableString *t, int i, const uint32_t *a, bool alpha, const struct shader *s) {
+    uint32_t from = a[0], part = a[1], change = a[2];
+    NSString *v;
+    if (from == 0) v = @"{0, 0, 0, 0}";
+    else if (from == 1) v = @"{1, 1, 1, 1}";
+    else if (from >= 0x8921 && from <= 0x8926) v = [NSString stringWithFormat:@"r%d", from - 0x8921];
+    else if (from >= 0x8941 && from <= 0x8948) v = [NSString stringWithFormat:@"c%d", from - 0x8941];
+    else if (from == 0x8577) v = @"fragment.color.primary";
+    else v = @"fragment.color.secondary";
+    const char *swizzle = part >= 0x1903 && part <= 0x1906 ? (const char *[]){".x", ".y", ".z", ".w"}[part - 0x1903] : alpha ? ".w" : "";
+    [t appendFormat:@"MOV x%d, %@;\n", i, v];
+    if (*swizzle) [t appendFormat:@"MOV x%d, x%d%s;\n", i, i, swizzle];
+    if (change & 2) [t appendFormat:@"SUB x%d, 1, x%d;\n", i, i];
+    if (change & 8) [t appendFormat:@"SUB x%d, x%d, 0.5;\n", i, i];
+    if (change & 1) [t appendFormat:@"ADD x%d, x%d, x%d;\n", i, i, i];
+    if (change & 4) [t appendFormat:@"SUB x%d, 0, x%d;\n", i, i];
+}
+// A step's result into `n<k>`.
+static void worked(NSMutableString *t, int k, const struct step *p, const struct shader *s) {
+    bool dots = p->op == 0x8966 || p->op == 0x8967 || p->op == 0x896c;
+    for (int i = 0; i < p->count; i++) argument(t, i, p->arguments[i], p->alpha && !dots, s);
+    switch (p->op) {
+    case 0x8963: [t appendFormat:@"ADD n%d, x0, x1;\n", k]; break;
+    case 0x8964: [t appendFormat:@"MUL n%d, x0, x1;\n", k]; break;
+    case 0x8965: [t appendFormat:@"SUB n%d, x0, x1;\n", k]; break;
+    case 0x8966: [t appendFormat:@"DP3 n%d, x0, x1;\n", k]; break;
+    case 0x8967: [t appendFormat:@"DP4 n%d, x0, x1;\n", k]; break;
+    case 0x8968: [t appendFormat:@"MAD n%d, x0, x1, x2;\n", k]; break;
+    case 0x8969: [t appendFormat:@"LRP n%d, x0, x1, x2;\n", k]; break;
+    case 0x896a: [t appendFormat:@"SUB x2, 0.5, x2;\nCMP n%d, x2, x0, x1;\n", k]; break;
+    case 0x896b: [t appendFormat:@"CMP n%d, x2, x1, x0;\n", k]; break;
+    case 0x896c: [t appendFormat:@"MUL x0, x0, x1;\nADD x0, x0.x, x0.y;\nADD n%d, x0, x2.z;\n", k]; break;
+    default: [t appendFormat:@"MOV n%d, x0;\n", k];
+    }
+    static const struct { int bit; float by; } scales[] = {{1, 2}, {2, 4}, {4, 8}, {8, 0.5}, {16, 0.25}, {32, 0.125}};
+    for (int i = 0; i < 6; i++)
+        if (p->change & scales[i].bit) {
+            [t appendFormat:@"MUL n%d, n%d, %g;\n", k, k, scales[i].by];
+            break;
+        }
+    // The hardware has numbers up to 8.
+    if (p->change & 64) [t appendFormat:@"MOV_SAT n%d, n%d;\n", k, k];
+    else [t appendFormat:@"MIN n%d, n%d, 8;\nMAX n%d, n%d, -8;\n", k, k, k, k];
+}
+static NSString *program_of(const struct shader *s, const GLenum *kinds) {
+    NSMutableString *t = [NSMutableString stringWithString:@"!!ARBfp1.0\n"];
+    if (glIsEnabled(GL_FOG)) {
+        GLint mode = GL_EXP;
+        glGetIntegerv(GL_FOG_MODE, &mode);
+        [t appendFormat:@"OPTION ARB_fog_%s;\n", mode == GL_LINEAR ? "linear" : mode == GL_EXP2 ? "exp2" : "exp"];
+    }
+    for (int i = 0; i < 8; i++) {
+        if (s->own[i])
+            [t appendFormat:@"PARAM c%d = {%f, %f, %f, %f};\n", i, s->constants[i][0], s->constants[i][1], s->constants[i][2], s->constants[i][3]];
+        else [t appendFormat:@"PARAM c%d = program.env[%d];\n", i, i];
+    }
+    [t appendString:@"TEMP r0, r1, r2, r3, r4, r5, x0, x1, x2, n0, n1, n2, n3, n4, n5;\n"];
+    for (int i = 0; i < 6; i++) [t appendFormat:@"MOV r%d, 0;\n", i];
+    for (int i = 0; i < s->count;) {
+        // What comes together reads its registers before any writes.
+        int last = i + 1;
+        if (!s->steps[i].work)
+            while (last < s->count && !s->steps[last].work && last - i < 6) last++;
+        else if (!s->steps[i].alpha && last < s->count && s->steps[last].work && s->steps[last].alpha) last++;
+        for (int k = i; k < last; k++) {
+            const struct step *p = &s->steps[k];
+            if (p->work) {
+                worked(t, k - i, p, s);
+                continue;
+            }
+            if (p->from >= 0x84c0 && p->from < 0x84c8) [t appendFormat:@"MOV x0, fragment.texcoord[%d];\n", p->from - 0x84c0];
+            else [t appendFormat:@"MOV x0, r%d;\n", p->from - 0x8921];
+            if (p->swizzle == 0x8977) [t appendString:@"MOV x0.z, x0.w;\n"];
+            if (p->swizzle >= 0x8978) {
+                [t appendFormat:@"RCP x1, x0.%s;\nMUL x0.xy, x0, x1;\nMOV x0.z, x1.x;\n", p->swizzle == 0x8978 ? "z" : "w"];
+            }
+            [t appendString:@"MOV x0.w, 1;\n"];
+            if (p->sampled) {
+                GLenum kind = kinds[p->to];
+                [t appendFormat:@"TEX n%d, x0, texture[%d], %s;\n", k - i, p->to,
+                                kind == GL_TEXTURE_CUBE_MAP ? "CUBE" : kind == GL_TEXTURE_3D ? "3D" : kind == GL_TEXTURE_1D ? "1D" : "2D"];
+            } else {
+                [t appendFormat:@"MOV n%d, x0;\n", k - i];
+            }
+        }
+        for (int k = i; k < last; k++) {
+            const struct step *p = &s->steps[k];
+            if (!p->work) {
+                [t appendFormat:@"MOV r%d, n%d;\n", p->to, k - i];
+                continue;
+            }
+            for (int bit = 0; bit < 4; bit++)
+                if (p->mask >> bit & 1) [t appendFormat:@"MOV r%d.%c, n%d.%c;\n", p->to, "xyzw"[bit], k - i, "xyzw"[bit]];
+        }
+        i = last;
+    }
+    [t appendString:@"MOV_SAT result.color, r0;\nEND\n"];
+    return t;
+}
+// The program of the shader that is bound, for the textures that are bound.
+static void use_shader(void) {
+    struct shader *s = shader_named(shader_bound);
+    GLenum kinds[8];
+    GLint unit = GL_TEXTURE0;
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
+    for (int i = 0; i < 8; i++) {
+        static const struct { GLenum binding, kind; } all[] = {{GL_TEXTURE_BINDING_CUBE_MAP, GL_TEXTURE_CUBE_MAP},
+            {GL_TEXTURE_BINDING_3D, GL_TEXTURE_3D}, {GL_TEXTURE_BINDING_2D, GL_TEXTURE_2D}, {GL_TEXTURE_BINDING_1D, GL_TEXTURE_1D}};
+        glActiveTexture(GL_TEXTURE0 + i);
+        kinds[i] = GL_TEXTURE_2D;
+        for (int k = 0; k < 4; k++) {
+            GLint bound = 0;
+            if (glIsEnabled(all[k].kind)) {
+                kinds[i] = all[k].kind;
+                break;
+            }
+            glGetIntegerv(all[k].binding, &bound);
+            if (bound && kinds[i] == GL_TEXTURE_2D) kinds[i] = all[k].kind;
+        }
+    }
+    glActiveTexture(unit);
+    glEnable(GL_FRAGMENT_PROGRAM_ARB);
+    if (!s->program || memcmp(kinds, s->kinds, sizeof kinds)) {
+        if (!s->program) glGenProgramsARB(1, &s->program);
+        memcpy(s->kinds, kinds, sizeof kinds);
+        glBindProgramARB(GL_FRAGMENT_PROGRAM_ARB, s->program);
+        const char *code = program_of(s, kinds).UTF8String;
+        glProgramStringARB(GL_FRAGMENT_PROGRAM_ARB, GL_PROGRAM_FORMAT_ASCII_ARB, strlen(code), code);
+        GLint wrong = -1;
+        glGetIntegerv(GL_PROGRAM_ERROR_POSITION_ARB, &wrong);
+        if (wrong >= 0) fprintf(stderr, "binlift: an ATI fragment shader: %s\n%s", glGetString(GL_PROGRAM_ERROR_STRING_ARB), code);
+    }
+    glBindProgramARB(GL_FRAGMENT_PROGRAM_ARB, s->program);
+}
+
+int x_glGenFragmentShadersATI(uint32_t count) {
+    static uint32_t next = 1;
+    uint32_t first = next;
+    for (next += count; first < next; first++) shader_named(first);
+    return next - count;
+}
+void x_glBindFragmentShaderATI(uint32_t name) {
+    shader_bound = name;
+    if (shader_on) use_shader();
+}
+void x_glDeleteFragmentShaderATI(uint32_t name) {
+    for (struct shader **s = &shaders; name && *s; s = &(*s)->next) {
+        if ((*s)->name != name) continue;
+        struct shader *gone = *s;
+        *s = gone->next;
+        if (gone->program) glDeleteProgramsARB(1, &gone->program);
+        free(gone);
+        break;
+    }
+    if (shader_bound == name) shader_bound = 0;
+}
+void x_glBeginFragmentShaderATI(void) {
+    building = shader_named(shader_bound);
+    building->count = 0;
+    memset(building->own, 0, sizeof building->own);
+}
+void x_glEndFragmentShaderATI(void) {
+    struct shader *s = building;
+    building = NULL;
+    if (!s) return;
+    if (s->program) glDeleteProgramsARB(1, &s->program), s->program = 0;
+    if (shader_on) use_shader();
+}
+static struct step *new_step(void) {
+    if (!building || building->count == 64) return NULL;
+    struct step *p = &building->steps[building->count++];
+    memset(p, 0, sizeof *p);
+    return p;
+}
+static void read_into(uint32_t to, uint32_t from, uint32_t swizzle, bool sampled) {
+    struct step *p = to - 0x8921 < 6 ? new_step() : NULL;
+    if (p) p->to = to - 0x8921, p->from = from, p->swizzle = swizzle, p->sampled = sampled;
+}
+void x_glPassTexCoordATI(uint32_t to, uint32_t from, uint32_t swizzle) { read_into(to, from, swizzle, false); }
+void x_glSampleMapATI(uint32_t to, uint32_t from, uint32_t swizzle) { read_into(to, from, swizzle, true); }
+static void work(bool alpha, uint32_t op, uint32_t to, uint32_t mask, uint32_t change, int count, const uint32_t (*from)[3]) {
+    struct step *p = to - 0x8921 < 6 ? new_step() : NULL;
+    if (!p) return;
+    p->work = true, p->alpha = alpha, p->op = op, p->to = to - 0x8921, p->mask = mask ? mask : 7, p->change = change, p->count = count;
+    memcpy(p->arguments, from, count * sizeof *from);
+}
+void x_glColorFragmentOp1ATI(uint32_t op, uint32_t to, uint32_t mask, uint32_t change, uint32_t a, uint32_t a1, uint32_t a2) {
+    uint32_t from[1][3] = {{a, a1, a2}};
+    work(false, op, to, mask, change, 1, from);
+}
+void x_glColorFragmentOp2ATI(uint32_t op, uint32_t to, uint32_t mask, uint32_t change, uint32_t a, uint32_t a1, uint32_t a2,
+                             uint32_t b, uint32_t b1, uint32_t b2) {
+    uint32_t from[2][3] = {{a, a1, a2}, {b, b1, b2}};
+    work(false, op, to, mask, change, 2, from);
+}
+void x_glColorFragmentOp3ATI(uint32_t op, uint32_t to, uint32_t mask, uint32_t change, uint32_t a, uint32_t a1, uint32_t a2,
+                             uint32_t b, uint32_t b1, uint32_t b2, uint32_t c, uint32_t c1, uint32_t c2) {
+    uint32_t from[3][3] = {{a, a1, a2}, {b, b1, b2}, {c, c1, c2}};
+    work(false, op, to, mask, change, 3, from);
+}
+void x_glAlphaFragmentOp1ATI(uint32_t op, uint32_t to, uint32_t change, uint32_t a, uint32_t a1, uint32_t a2) {
+    uint32_t from[1][3] = {{a, a1, a2}};
+    work(true, op, to, 8, change, 1, from);
+}
+void x_glAlphaFragmentOp2ATI(uint32_t op, uint32_t to, uint32_t change, uint32_t a, uint32_t a1, uint32_t a2,
+                             uint32_t b, uint32_t b1, uint32_t b2) {
+    uint32_t from[2][3] = {{a, a1, a2}, {b, b1, b2}};
+    work(true, op, to, 8, change, 2, from);
+}
+void x_glAlphaFragmentOp3ATI(uint32_t op, uint32_t to, uint32_t change, uint32_t a, uint32_t a1, uint32_t a2,
+                             uint32_t b, uint32_t b1, uint32_t b2, uint32_t c, uint32_t c1, uint32_t c2) {
+    uint32_t from[3][3] = {{a, a1, a2}, {b, b1, b2}, {c, c1, c2}};
+    work(true, op, to, 8, change, 3, from);
+}
+// One that is set inside of a shader is always its.
+void x_glSetFragmentShaderConstantATI(uint32_t to, const float *v) {
+    uint32_t n = to - 0x8941;
+    if (n >= 8) return;
+    if (building) building->own[n] = true, memcpy(building->constants[n], v, 16);
+    else glProgramEnvParameter4fvARB(GL_FRAGMENT_PROGRAM_ARB, n, v);
+}
+void x_glEnable(uint32_t what) {
+    if (what != FRAGMENT_SHADER_ATI) return glEnable(what);
+    shader_on = true;
+    use_shader();
+}
+void x_glDisable(uint32_t what) {
+    if (what != FRAGMENT_SHADER_ATI) return glDisable(what);
+    shader_on = false;
+    glDisable(GL_FRAGMENT_PROGRAM_ARB);
+}
+uint8_t x_glIsEnabled(uint32_t what) { return what == FRAGMENT_SHADER_ATI ? shader_on : glIsEnabled(what); }
+
+// ---- ATI's objects and elements, NVIDIA's memory and fences -------------------
+//
+// An object is memory of the program's, from which arrays are read as they are
+// drawn.
+//
+//= i32 glNewObjectBufferATI(i32, ptr, i32)
+//= i8 glIsObjectBufferATI(i32)
+//= void glUpdateObjectBufferATI(i32, i32, i32, ptr, i32)
+//= void glGetObjectBufferivATI(i32, i32, ptr)
+//= void glGetObjectBufferfvATI(i32, i32, ptr)
+//= void glFreeObjectBufferATI|glDeleteObjectBufferATI(i32) = x_glFreeObjectBufferATI
+//= void glArrayObjectATI(i32, i32, i32, i32, i32, i32)
+//= void glGetArrayObjectivATI(i32, i32, ptr)
+//= void glGetArrayObjectfvATI(i32, i32, ptr)
+//= void glVariantArrayObjectATI(i32, i32, i32, i32, i32) => 0
+//= void glGetVariantArrayObjectivATI|glGetVariantArrayObjectfvATI(i32, i32, ptr) => 0
+//= void glElementPointerATI(i32, ptr)
+//= void glDrawElementArrayATI(i32, i32)
+//= void glDrawRangeElementArrayATI(i32, i32, i32, i32)
+//= void glEnableClientState(i32)
+//= void glDisableClientState(i32)
+//= void glVertexArrayRangeNV(i32, ptr) => 0
+//= void glFlushVertexArrayRangeNV() => 0
+//= i32 wglAllocateMemoryNV(i32, float, float, float)
+//= void wglFreeMemoryNV(ptr)
+//= void glGenFencesNV(i32, ptr)
+//= void glDeleteFencesNV(i32, ptr)
+//= void glSetFenceNV(i32, i32)
+//= i8 glTestFenceNV(i32)
+//= void glFinishFenceNV(i32)
+//= i8 glIsFenceNV(i32)
+//= void glGetFenceivNV(i32, i32, ptr)
+
+#define ATI_OBJECTS 1024
+static struct { void *bytes; uint32_t size, usage; } ati_objects[ATI_OBJECTS];
+static bool is_object(uint32_t name) { return name && name < ATI_OBJECTS && ati_objects[name].bytes; }
+int x_glNewObjectBufferATI(int size, const void *from, uint32_t usage) {
+    for (uint32_t i = 1; size >= 0 && i < ATI_OBJECTS; i++) {
+        if (ati_objects[i].bytes) continue;
+        ati_objects[i].bytes = guest_calloc(1, size ? size : 1), ati_objects[i].size = size, ati_objects[i].usage = usage;
+        if (from) memcpy(ati_objects[i].bytes, from, size);
+        return i;
+    }
+    return 0;
+}
+uint8_t x_glIsObjectBufferATI(uint32_t name) { return is_object(name); }
+void x_glUpdateObjectBufferATI(uint32_t name, uint32_t at, int size, const void *from, uint32_t keep) {
+    if (is_object(name) && size >= 0 && (uint64_t)at + size <= ati_objects[name].size) memcpy((char *)ati_objects[name].bytes + at, from, size);
+}
+static uint32_t about_object(uint32_t name, uint32_t what) {
+    return !is_object(name) ? 0 : what == 0x8764 ? ati_objects[name].size : ati_objects[name].usage;
+}
+void x_glGetObjectBufferivATI(uint32_t name, uint32_t what, uint32_t *to) { *to = about_object(name, what); }
+void x_glGetObjectBufferfvATI(uint32_t name, uint32_t what, float *to) { *to = about_object(name, what); }
+void x_glFreeObjectBufferATI(uint32_t name) {
+    if (is_object(name)) guest_free(ati_objects[name].bytes), ati_objects[name].bytes = NULL;
+}
+// What an array is read from: a number for each kind, and one for each unit's
+// coordinates.
+static struct { uint32_t buffer, at; } arrays[16];
+static int array_number(uint32_t which) {
+    if (which != GL_TEXTURE_COORD_ARRAY) return which - GL_VERTEX_ARRAY < 6 ? (int)(which - GL_VERTEX_ARRAY) : -1;
+    GLint unit = GL_TEXTURE0;
+    glGetIntegerv(GL_CLIENT_ACTIVE_TEXTURE, &unit);
+    return 8 + (unit - GL_TEXTURE0) % 8;
+}
+void x_glArrayObjectATI(uint32_t which, int size, uint32_t type, int stride, uint32_t buffer, uint32_t at) {
+    if (!is_object(buffer)) return;
+    int n = array_number(which);
+    if (n >= 0) arrays[n].buffer = buffer, arrays[n].at = at;
+    const void *from = (const char *)ati_objects[buffer].bytes + at;
+    GLint bound = 0;
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &bound);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    if (which == GL_VERTEX_ARRAY) glVertexPointer(size, type, stride, from);
+    else if (which == GL_NORMAL_ARRAY) glNormalPointer(type, stride, from);
+    else if (which == GL_COLOR_ARRAY) glColorPointer(size, type, stride, from);
+    else if (which == GL_INDEX_ARRAY) glIndexPointer(type, stride, from);
+    else if (which == GL_TEXTURE_COORD_ARRAY) glTexCoordPointer(size, type, stride, from);
+    else if (which == GL_EDGE_FLAG_ARRAY) glEdgeFlagPointer(stride, from);
+    glBindBuffer(GL_ARRAY_BUFFER, bound);
+}
+static uint32_t about_array(uint32_t which, uint32_t what) {
+    int n = array_number(which);
+    return n < 0 ? 0 : what == 0x8766 ? arrays[n].buffer : arrays[n].at;
+}
+void x_glGetArrayObjectivATI(uint32_t which, uint32_t what, uint32_t *to) { *to = about_array(which, what); }
+void x_glGetArrayObjectfvATI(uint32_t which, uint32_t what, float *to) { *to = about_array(which, what); }
+static uint32_t element_type, element_at;
+static bool elements_on;
+void x_glElementPointerATI(uint32_t type, const void *at) { element_type = type, element_at = bl_guest(at); }
+void x_glDrawElementArrayATI(uint32_t mode, int count) {
+    if (elements_on) glDrawElements(mode, count, element_type, H(element_at));
+}
+void x_glDrawRangeElementArrayATI(uint32_t mode, uint32_t low, uint32_t high, int count) { x_glDrawElementArrayATI(mode, count); }
+// 0x8768 is the elements' array, and 0x851D NVIDIA's range, which is nothing here.
+void x_glEnableClientState(uint32_t which) {
+    if (which == 0x8768) elements_on = true;
+    else if (which != 0x851D && which != 0x8533) glEnableClientState(which);
+}
+void x_glDisableClientState(uint32_t which) {
+    if (which == 0x8768) elements_on = false;
+    else if (which != 0x851D && which != 0x8533) glDisableClientState(which);
+}
+int x_wglAllocateMemoryNV(int size, float read, float write, float priority) { return size > 0 ? bl_guest(guest_malloc(size)) : 0; }
+void x_wglFreeMemoryNV(void *at) {
+    if (at) guest_free(at);
+}
+// A fence is passed once all before it is done, which is waited for.
+#define FENCES 1024
+static uint32_t fences[FENCES];
+static bool fence_named[FENCES];
+void x_glGenFencesNV(int count, uint32_t *to) {
+    for (uint32_t i = 1; count > 0 && i < FENCES; i++)
+        if (!fence_named[i]) fence_named[i] = true, *to++ = i, count--;
+}
+void x_glDeleteFencesNV(int count, const uint32_t *names) {
+    for (int i = 0; i < count; i++)
+        if (names[i] < FENCES) fences[names[i]] = 0, fence_named[names[i]] = false;
+}
+// The errors of OpenGL, which are raised by calls that are as wrong.
+static void invalid_enum(void) { glEnable(0xFFFF); }
+static void invalid_operation(void) { glEnd(); }
+void x_glSetFenceNV(uint32_t name, uint32_t condition) {
+    if (condition != 0x84f2) return invalid_enum();
+    if (name < FENCES) fences[name] = condition;
+    glFlush();
+}
+uint8_t x_glTestFenceNV(uint32_t name) {
+    if (name >= FENCES || !fences[name]) invalid_operation();
+    else glFinish();
+    return 1;
+}
+void x_glFinishFenceNV(uint32_t name) {
+    if (name >= FENCES || !fences[name]) invalid_operation();
+    else glFinish();
+}
+uint8_t x_glIsFenceNV(uint32_t name) { return name < FENCES && fences[name]; }
+void x_glGetFenceivNV(uint32_t name, uint32_t what, uint32_t *to) {
+    if (name < FENCES && fences[name]) *to = what == 0x84f4 ? fences[name] : 1;
+}
+
+// ---- WGL's own names of the pixel formats --------------------------------------
+//
+//= i32 wglChoosePixelFormat(i64, ptr) => 1
+//= i32 wglDescribePixelFormat(i64, i32, i32, ptr) = w_DescribePixelFormat
+//= i32 wglSetPixelFormat(i64, i32, ptr) = w_SetPixelFormat
+//= i32 wglGetPixelFormat(i64) = w_GetPixelFormat
+//= i32 wglGetDefaultProcAddress(ptr) = x_wglGetProcAddress

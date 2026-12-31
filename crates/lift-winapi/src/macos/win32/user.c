@@ -1,6 +1,7 @@
 // user32, gdi32, shell32 and advapi32 for 32-bit programs. What has no
 // structure with pointers in it goes to the functions that 64-bit programs use;
 // here the others are turned into theirs and back.
+#include <pthread.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -188,8 +189,9 @@ static int thread_message(struct message32 *to, int wait, int remove) {
     narrow_message(to, &m);
     return 1;
 }
+// Only the first thread has windows, and only it may talk to AppKit.
 int x_GetMessageA(struct message32 *to, uint64_t window, uint32_t first, uint32_t last) {
-    if (!window && thread_message(to, 1, 1) == 1) return to->message != 0x12;
+    if (!pthread_main_np()) return thread_message(to, 1, 1) == 1 && to->message != 0x12;
     struct message m = {0};
     int r = w_GetMessageW(&m, window, first, last);
     narrow_message(to, &m);
@@ -197,7 +199,7 @@ int x_GetMessageA(struct message32 *to, uint64_t window, uint32_t first, uint32_
 }
 //= i32 PeekMessageA(ptr, i64, i32, i32, i32)
 int x_PeekMessageA(struct message32 *to, uint64_t window, uint32_t first, uint32_t last, uint32_t how) {
-    if (!window && thread_message(to, 0, how & 1) == 1) return 1;
+    if (!pthread_main_np()) return thread_message(to, 0, how & 1) == 1;
     struct message m = {0};
     int r = w_PeekMessageW(&m, window, first, last, how);
     if (r) narrow_message(to, &m);
@@ -579,6 +581,7 @@ int x_ChangeDisplaySettingsExW(const void *device, const uint8_t *mode, uint64_t
 //= i64 CreateDialogIndirectParamA|CreateDialogIndirectParamW(ptr, ptr, i64, i32, i32) = x_CreateDialogIndirectParam
 //= i32 GetDlgCtrlID(i64) = w_GetDlgCtrlID
 //= i64 GetNextDlgTabItem(i64, i64, i32) = w_GetNextDlgTabItem
+//= i64 GetNextDlgGroupItem(i64, i64, i32) = w_GetNextDlgTabItem
 //= i32 SetDlgItemTextW(i64, i32, ptr) = w_SetDlgItemTextW
 //= i32 GetDlgItemTextW(i64, i32, ptr, i32) = w_GetDlgItemTextW
 //= i32 SetDlgItemInt(i64, i32, i32, i32) = w_SetDlgItemInt
@@ -1064,3 +1067,16 @@ int x_wsprintfW(utf16 *to, const utf16 *f, const uint32_t *slots) { return bl_fo
 //= i32 WSAStartup#115(i16, ptr) => 0
 //= i32 WSACleanup#116() => 0
 //= i32 WSAGetLastError#111() = x_GetLastError
+
+//= i32 GetLastActivePopup(i32)
+int x_GetLastActivePopup(int window) { return window; }
+//= i32 GetProcessWindowStation() => 65024
+// `UOI_FLAGS`, of a `USEROBJECTFLAGS`: the station is visible.
+//= i32 GetUserObjectInformationA(i32, i32, ptr, i32, ptr)
+int x_GetUserObjectInformationA(uint32_t object, uint32_t what, uint32_t *to, uint32_t room, uint32_t *needed) {
+    if (what != 1) return 0;
+    if (needed) *needed = 12;
+    if (room < 12) return 0;
+    to[0] = to[1] = 0, to[2] = 1;
+    return 1;
+}

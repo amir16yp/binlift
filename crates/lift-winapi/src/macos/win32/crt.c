@@ -3,6 +3,7 @@
 // stack.
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -404,6 +405,11 @@ static void put(struct text *t, const char *s, size_t n) {
 // The arguments are in slots of 4 bytes. Returns the length that the whole text
 // has; only `room` bytes are written, without a nought unless it fits.
 // In a wide format, `%s` and `%c` are wide and `%S` is not.
+// The universal C library writes exponents with two digits, `msvcrt.dll` with
+// three.
+static _Thread_local bool universal;
+static void end_universal(const int *unused) { universal = false; }
+#define UNIVERSAL __attribute__((cleanup(end_universal))) int held = 0; universal = true;
 static int format_as(char *to, size_t room, const char *f, const uint32_t *slot, bool wide_format) {
     struct text t = {to, room, 0};
     while (*f) {
@@ -440,6 +446,11 @@ static int format_as(char *to, size_t room, const char *f, const uint32_t *slot,
             slot += 2;
             snprintf(spec + used, sizeof spec - used, "%c", type);
             n = snprintf(small, sizeof small, spec, v);
+            char *e = !universal && n > 0 && n < (int)sizeof small - 1 && !strchr("fFaA", type) ? strpbrk(small, "eE") : NULL;
+            if (e && (e[1] == '+' || e[1] == '-') && strlen(e + 2) >= 2 && !isdigit((uint8_t)e[4])) {
+                memmove(e + 3, e + 2, strlen(e + 2) + 1);
+                e[2] = '0', n++;
+            }
         } else if (type == 'p') {
             n = snprintf(small, sizeof small, "%08X", *slot++);
         } else if (type == 'n') {
@@ -503,10 +514,13 @@ int crt_snprintf(char *to, uint32_t room, const char *f, const uint32_t *slots) 
 //= i32 _vsnprintf(ptr, i32, ptr, ptr) = crt_snprintf
 
 // Addresses of the program's for the values, and `long` is 4 bytes there.
-static int scan(const char *s, FILE *file, const char *f, const uint32_t *slot) {
+// `safe` is the form with a size after each address of text; in `wide` text,
+// what is stored as text is wide.
+static int scan_as(const char *s, FILE *file, const char *f, const uint32_t *slot, bool safe, bool wide) {
     char format[1024];
     size_t n = 0;
     int wanted = 0;
+    char texts[20] = {0};
     for (const char *p = f; *p && n < sizeof format - 4;) {
         if (*p != '%') {
             format[n++] = *p++;
@@ -523,6 +537,7 @@ static int scan(const char *s, FILE *file, const char *f, const uint32_t *slot) 
         else if (*p == 'l' && p[1] == 'l') format[n++] = *p++, format[n++] = *p++;
         else if (*p == 'l' && strchr("eEfFgG", p[1])) format[n++] = *p++;
         else if (*p == 'l') p++;
+        char kind = *p;
         if (*p == '[') {
             // The set may hold a `]` of its own at the start.
             format[n++] = *p++;
@@ -531,13 +546,36 @@ static int scan(const char *s, FILE *file, const char *f, const uint32_t *slot) 
             while (*p && *p != ']' && n < sizeof format - 2) format[n++] = *p++;
         }
         if (*p) format[n++] = *p++;
-        if (!skipped) wanted++;
+        if (!skipped && wanted < 20) texts[wanted++] = kind == 's' || kind == 'c' || kind == '[' ? kind : 0;
     }
     format[n] = 0;
     void *a[20] = {0};
-    for (int i = 0; i < wanted && i < 20; i++) a[i] = H(slot[i]);
+    char narrow[8][1024];
+    utf16 *to[8];
+    int strings = 0;
+    for (int i = 0, k = 0; i < wanted; i++, k++) {
+        a[i] = H(slot[k]);
+        if (texts[i] && wide && strings < 8) {
+            memset(narrow[strings], 0, sizeof narrow[0]);
+            to[strings] = a[i], a[i] = narrow[strings++];
+        }
+        if (texts[i] && safe) k++;
+    }
 #define ALL a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], a[16], a[17], a[18], a[19]
-    return file ? fscanf(file, format, ALL) : sscanf(s, format, ALL);
+    int r = file ? fscanf(file, format, ALL) : sscanf(s, format, ALL);
+    for (int i = 0, k = 0, stored = 0; i < wanted && stored < r; i++, k++) {
+        if (texts[i] && wide && k < strings) {
+            utf16 *w = bl_widen(narrow[k]);
+            memcpy(to[k], w, (bl_wcslen(w) + (texts[i] != 'c')) * 2);
+            guest_free(w);
+        }
+        if (!texts[i]) k--;
+        stored++;
+    }
+    return r;
+}
+static int scan(const char *s, FILE *file, const char *f, const uint32_t *slot) {
+    return scan_as(s, file, f, slot, false, false);
 }
 //= i32 sscanf(ptr, ptr, va) = crt_sscanf
 int crt_sscanf(const char *s, const char *f, const uint32_t *slots) { return scan(s, NULL, f, slots); }
@@ -630,14 +668,33 @@ int crt_fread(uint8_t *to, uint32_t size, uint32_t count, struct guest_file *g) 
     for (int c; n < all && (c = get(f, true)) != EOF;) to[n++] = c;
     return n / size;
 }
+// Write `n` bytes, of which each line end is two in a text file.
+static size_t emit(FILE *f, const void *from, size_t n) {
+    bool text = false;
+    for (int i = 3; i < STREAMS; i++)
+        if (streams[i].file == f) text = streams[i].text;
+    if (!text) return fwrite(from, 1, n, f);
+    const char *s = from;
+    for (size_t i = 0; i < n; i++)
+        if ((s[i] == '\n' && putc('\r', f) == EOF) || putc(s[i], f) == EOF) return i;
+    return n;
+}
 //= i32 fwrite(ptr, i32, i32, ptr) = crt_fwrite
-int crt_fwrite(const void *from, uint32_t size, uint32_t count, struct guest_file *g) { return stream(g) ? fwrite(from, size, count, stream(g)) : 0; }
+int crt_fwrite(const void *from, uint32_t size, uint32_t count, struct guest_file *g) {
+    return stream(g) && size ? emit(stream(g), from, (size_t)size * count) / size : 0;
+}
 //= i32 fputc|putc(i32, ptr) = crt_fputc
-int crt_fputc(int c, struct guest_file *g) { return stream(g) ? fputc(c, stream(g)) : -1; }
+int crt_fputc(int c, struct guest_file *g) {
+    char one = c;
+    return stream(g) && emit(stream(g), &one, 1) ? (uint8_t)c : -1;
+}
 //= i32 putchar(i32) = crt_putchar
 int crt_putchar(int c) { return putchar(c); }
 //= i32 fputs(ptr, ptr) = crt_fputs
-int crt_fputs(const char *s, struct guest_file *g) { return stream(g) ? fputs(s, stream(g)) : -1; }
+int crt_fputs(const char *s, struct guest_file *g) {
+    size_t n = strlen(s);
+    return stream(g) && emit(stream(g), s, n) == n ? 0 : -1;
+}
 //= i32 puts(ptr) = crt_puts
 int crt_puts(const char *s) { return puts(s); }
 //= i32 fseek(ptr, i32, i32) = crt_fseek
@@ -663,7 +720,7 @@ static int print(FILE *f, const char *format, const uint32_t *slots) {
     int n = bl_format(NULL, 0, format, slots);
     char *s = malloc(n + 1);
     bl_format(s, n + 1, format, slots);
-    fwrite(s, 1, n, f);
+    emit(f, s, n);
     free(s);
     return n;
 }
@@ -700,8 +757,16 @@ char *x__getcwd(char *to, int room) {
     else guest_free(w);
     return r;
 }
+extern int x_GetEnvironmentVariableA(const char *, char *, uint32_t);
+extern int x_SetEnvironmentVariableA(const char *, const char *);
 //= ptr getenv(ptr) = crt_getenv
-char *crt_getenv(const char *name) { return NULL; }
+char *crt_getenv(const char *name) {
+    static _Thread_local char *value;
+    if (!value) value = guest_malloc(32768);
+    if (!name) return NULL;
+    int n = x_GetEnvironmentVariableA(name, value, 32768);
+    return n > 0 && n < 32768 ? value : NULL;
+}
 //= i32 system(ptr) = crt_system
 int crt_system(const char *command) { return command ? -1 : 0; }
 
@@ -779,11 +844,13 @@ static uint32_t *word(struct variable *v) {
     if (!v->address) v->address = bl_guest(guest_calloc(1, v->size));
     return H(v->address);
 }
+static void numbers(void);
 // The arguments and the environment, as the program has them.
 static void arguments(void) {
     static bool done;
     if (done) return;
     done = true;
+    numbers();
     uint32_t *argv = guest_calloc(bl_argc + 1, 4);
     size_t n = 3;
     for (int i = 0; i < bl_argc; i++) {
@@ -1498,14 +1565,23 @@ utf16 *x__get_wide_winmain_command_line(void) { return bl_widen(x__get_narrow_wi
 // ---- The environment ----
 
 //= ptr _wgetenv(ptr) = crt_wgetenv
-utf16 *crt_wgetenv(const utf16 *name) { return NULL; }
+utf16 *crt_wgetenv(const utf16 *name) {
+    static _Thread_local utf16 *value;
+    if (!name) return NULL;
+    char *narrow = bl_narrow(name);
+    const char *found = crt_getenv(narrow);
+    guest_free(narrow);
+    if (!found) return NULL;
+    if (value) guest_free(value);
+    return value = bl_widen(found);
+}
 //= i32 _putenv(ptr) = crt_putenv
 int crt_putenv(const char *line) {
     char *s = strdup(line), *equals = strchr(s, '=');
     int r = -1;
-    if (equals) {
+    if (equals && equals != s) {
         *equals = 0;
-        r = equals[1] ? setenv(s, equals + 1, 1) : unsetenv(s);
+        r = x_SetEnvironmentVariableA(s, equals[1] ? equals + 1 : NULL) ? 0 : -1;
     }
     free(s);
     return r;
@@ -1560,7 +1636,6 @@ int x__initterm_e(const uint32_t *from, const uint32_t *end) {
 
 // ---- Exceptions: what would be caught ends the program ----
 
-//= i32 _setjmp|_setjmp3|_setjmpex(ptr, i32) => 0
 //= void __std_exception_copy(ptr, ptr)
 void x___std_exception_copy(const uint32_t *from, uint32_t *to) {
     to[0] = from[0] && (uint8_t)from[1] ? bl_guest(guest_strdup(H(from[0]))) : from[0];
@@ -1961,7 +2036,7 @@ static int print_wide(FILE *file, const utf16 *wide_format, const uint32_t *slot
     char *f = bl_narrow(wide_format);
     int n;
     char *s = formatted(f, slots, true, &n);
-    fwrite(s, 1, n, file);
+    emit(file, s, n);
     free(s);
     guest_free(f);
     return n;
@@ -1979,36 +2054,44 @@ int crt_scanf(const char *f, const uint32_t *slots) { return scan(NULL, stdin, f
 // The arguments are behind a pointer.
 //= i32 __stdio_common_vfprintf|__stdio_common_vfprintf_s(q64, ptr, ptr, ptr, ptr) = crt_common_file
 int crt_common_file(uint64_t options, struct guest_file *g, const char *f, void *locale, const uint32_t *slots) {
+    UNIVERSAL
     return print(stream(g), f, slots);
 }
 //= i32 __stdio_common_vfwprintf|__stdio_common_vfwprintf_s(q64, ptr, ptr, ptr, ptr) = crt_common_file_w
 int crt_common_file_w(uint64_t options, struct guest_file *g, const utf16 *f, void *locale, const uint32_t *slots) {
+    UNIVERSAL
     return print_wide(stream(g), f, slots);
 }
 //= i32 __stdio_common_vsprintf(q64, ptr, i32, ptr, ptr, ptr) = crt_common
 int crt_common(uint64_t options, char *to, uint32_t room, const char *f, void *locale, const uint32_t *slots) {
+    UNIVERSAL
     // 2 asks for what `snprintf` does, 1 for what `_snprintf` does.
     if (!to) return format_as(NULL, 0, f, slots, false);
     return into(to, room, f, slots, options & 2 ? NEW : OLD, 0);
 }
 //= i32 __stdio_common_vsprintf_s(q64, ptr, i32, ptr, ptr, ptr) = crt_common_safe
 int crt_common_safe(uint64_t options, char *to, uint32_t room, const char *f, void *locale, const uint32_t *slots) {
+    UNIVERSAL
     return into(to, room, f, slots, SAFE, 0);
 }
 //= i32 __stdio_common_vsnprintf_s(q64, ptr, i32, i32, ptr, ptr, ptr) = crt_common_most
 int crt_common_most(uint64_t options, char *to, uint32_t room, uint32_t most, const char *f, void *locale, const uint32_t *slots) {
+    UNIVERSAL
     return into(to, room, f, slots, MOST, most);
 }
 //= i32 __stdio_common_vswprintf(q64, ptr, i32, ptr, ptr, ptr) = crt_common_w
 int crt_common_w(uint64_t options, utf16 *to, uint32_t room, const utf16 *f, void *locale, const uint32_t *slots) {
+    UNIVERSAL
     return into_wide(to, room, f, slots, !to || options & 2 ? NEW : OLD, 0);
 }
 //= i32 __stdio_common_vswprintf_s(q64, ptr, i32, ptr, ptr, ptr) = crt_common_safe_w
 int crt_common_safe_w(uint64_t options, utf16 *to, uint32_t room, const utf16 *f, void *locale, const uint32_t *slots) {
+    UNIVERSAL
     return into_wide(to, room, f, slots, SAFE, 0);
 }
 //= i32 __stdio_common_vsnwprintf_s(q64, ptr, i32, i32, ptr, ptr, ptr) = crt_common_most_w
 int crt_common_most_w(uint64_t options, utf16 *to, uint32_t room, uint32_t most, const utf16 *f, void *locale, const uint32_t *slots) {
+    UNIVERSAL
     return into_wide(to, room, f, slots, MOST, most);
 }
 //= i32 __stdio_common_vsscanf(q64, ptr, i32, ptr, ptr, ptr) = crt_common_scan
@@ -2018,4 +2101,347 @@ int crt_common_scan(uint64_t options, const char *s, uint32_t length, const char
 //= i32 __stdio_common_vfscanf(q64, ptr, ptr, ptr, ptr) = crt_common_scan_file blocks
 int crt_common_scan_file(uint64_t options, struct guest_file *g, const char *f, void *locale, const uint32_t *slots) {
     return stream(g) ? scan(NULL, stream(g), f, slots) : -1;
+}
+
+// ---- Jumps ----
+
+// A jump buffer begins with EBP, EBX, EDI, ESI, ESP, where to go on and the
+// chain of exception handlers.
+static void save(void *cpu, uint32_t *to) {
+#define R32(at) (*(uint32_t *)((char *)cpu + (at)))
+    uint32_t esp = R32(${rsp}), back = *(uint32_t *)H(esp);
+    uint32_t all[] = {R32(${rbp}), R32(${rbx}), R32(${rdi}), R32(${rsi}), esp + 4, back, *(uint32_t *)bl_teb};
+    memcpy(to, all, sizeof all);
+    R32(${rax}) = 0, R32(${rsp}) = esp + 4, R32(${rip}) = back;
+}
+//= jump _setjmp(cpu, ptr) = crt_setjmp
+//= jump _setjmpex(cpu, ptr) = crt_setjmp
+void crt_setjmp(void *cpu, uint32_t *to) { save(cpu, to); }
+//= jump _setjmp3(cpu, ptr, i32) = crt_setjmp3
+void crt_setjmp3(void *cpu, uint32_t *to, int count) { save(cpu, to); }
+//= jump longjmp(cpu, ptr, i32) = crt_longjmp
+void crt_longjmp(void *cpu, const uint32_t *from, int value) {
+    R32(${rbp}) = from[0], R32(${rbx}) = from[1], R32(${rdi}) = from[2], R32(${rsi}) = from[3];
+    R32(${rsp}) = from[4], R32(${rip}) = from[5], R32(${rax}) = value ? value : 1;
+    *(uint32_t *)bl_teb = from[6];
+}
+
+// ---- What compilers call besides ----
+
+//= i32 ?_set_new_mode@@YAHH@Z(i32) => 0
+//= i32 ?_set_new_handler@@YAP6AHI@ZP6AHI@Z@Z(i32) => 0
+//= void ?terminate@@YAXXZ() = crt_abort
+//= i32 _ismbblead(i32) => 0
+//= ptr _beginthread(i32, i32, i32) = crt_beginthread
+void *crt_beginthread(uint32_t start, uint32_t stack, uint32_t argument) {
+    return (void *)(uintptr_t)(uint32_t)x_CreateThread(NULL, stack, start, argument, 0, NULL);
+}
+//= void _endthread() = crt_endthread
+void crt_endthread(void) { x_ExitThread(0); }
+
+//= void _ftol2_sse(cpu) = crt_ftol
+//= void _CIcosh(cpu) = crt_CIcosh
+ON_STACK(CIcosh, cosh)
+//= void _CIsinh(cpu) = crt_CIsinh
+ON_STACK(CIsinh, sinh)
+//= void _CItanh(cpu) = crt_CItanh
+ON_STACK(CItanh, tanh)
+//= double _chgsign(double) = crt_chgsign
+double crt_chgsign(double v) { return -v; }
+//= float _copysignf(float, float) = crt_copysignf
+//= q64 div|ldiv(i32, i32) = crt_div
+int64_t crt_div(int a, int b) {
+    int q = b == -1 ? (int)(0u - (uint32_t)a) : a / b, r = b == -1 ? 0 : a % b;
+    return (int64_t)((uint64_t)(uint32_t)r << 32 | (uint32_t)q);
+}
+
+// ---- Variables of numbers and characters ----
+
+static uint32_t type_table;
+static uint16_t type_of(int c) {
+    if (c < 0 || c > 127) return 0;
+    uint16_t t = 0;
+    if (isupper(c)) t |= 0x101;
+    if (islower(c)) t |= 0x102;
+    if (isdigit(c)) t |= 4;
+    if (isspace(c)) t |= 8;
+    if (ispunct(c)) t |= 0x10;
+    if (iscntrl(c)) t |= 0x20;
+    if (c == ' ') t |= 0x40;
+    if (isxdigit(c)) t |= 0x80;
+    return t;
+}
+// Entry -1 is that of `EOF`.
+static uint32_t types(void) {
+    if (!type_table) {
+        uint16_t *all = guest_calloc(257, 2);
+        for (int c = 0; c < 256; c++) all[c + 1] = type_of(c);
+        type_table = bl_guest(all + 1);
+    }
+    return type_table;
+}
+struct variable crt_pctype __asm("_crt_pctype") = {4, 0}, crt_huge = {8, 0};
+//= data _pctype = crt_pctype
+//= data _HUGE = crt_huge
+static void numbers(void) {
+    *word(&crt_pctype) = types();
+    double huge = HUGE_VAL;
+    memcpy(word(&crt_huge), &huge, 8);
+}
+//= ptr __pctype_func() = crt_pctype_func
+void *crt_pctype_func(void) { return H(types()); }
+//= i32 _isctype(i32, i32) = crt_isctype
+int crt_isctype(int c, int mask) { return type_of(c) & mask; }
+//= i32 __isascii(i32) = crt_isascii
+int crt_isascii(int c) { return (unsigned)c < 128; }
+//= i32 iswgraph(i16) = crt_iswgraph
+int crt_iswgraph(uint16_t c) { return iswgraph(c) != 0; }
+//= ptr _wcsset(ptr, i16) = crt_wcsset
+utf16 *crt_wcsset(utf16 *s, uint16_t c) {
+    for (utf16 *p = s; *p; p++) *p = c;
+    return s;
+}
+//= float wcstof(ptr, ptr) = crt_wcstof
+float crt_wcstof(const utf16 *s, uint32_t *end) {
+    char narrow[128];
+    size_t n = 0;
+    while (s[n] && s[n] < 128 && n < sizeof narrow - 1) narrow[n] = s[n], n++;
+    narrow[n] = 0;
+    char *after;
+    float v = strtof(narrow, &after);
+    if (end) *end = bl_guest(s + (after - narrow));
+    return v;
+}
+// The C locale: a byte is a character.
+//= i32 mblen(ptr, i32) = crt_mblen
+int crt_mblen(const char *s, uint32_t room) { return s && room ? *s != 0 : 0; }
+//= i32 mbtowc(ptr, ptr, i32) = crt_mbtowc
+int crt_mbtowc(utf16 *to, const char *s, uint32_t room) {
+    if (!s || !room) return 0;
+    if (to) *to = (uint8_t)*s;
+    return *s != 0;
+}
+//= i32 wctomb(ptr, i16) = crt_wctomb
+int crt_wctomb(char *to, uint16_t c) {
+    if (!to) return 0;
+    if (c > 255) return errno = EILSEQ, -1;
+    *to = c;
+    return 1;
+}
+//= ptr _lfind(ptr, ptr, ptr, i32, i32) = crt_lfind
+void *crt_lfind(const void *key, uint8_t *a, const uint32_t *count, uint32_t size, uint32_t f) {
+    for (uint32_t i = 0; i < *count; i++)
+        if (!compare_with(f, key, a + (size_t)i * size)) return a + (size_t)i * size;
+    return NULL;
+}
+
+// ---- Files by number, continued ----
+
+//= i32 _open|_sopen(path, i32, va) = crt_open
+int crt_open(const char *path, int flags, const uint32_t *more) {
+    int how = flags & 3;
+    if (flags & 8) how |= O_APPEND;
+    if (flags & 0x100) how |= O_CREAT;
+    if (flags & 0x200) how |= O_TRUNC;
+    if (flags & 0x400) how |= O_EXCL;
+    return open(path, how, 0666);
+}
+//= i32 _creat(path, i32) = crt_creat
+int crt_creat(const char *path, int mode) { return open(path, O_RDWR | O_CREAT | O_TRUNC, 0666); }
+//= i32 _lseek(i32, i32, i32) = crt_lseek
+int crt_lseek(int fd, int to, int how) { return lseek(fd, to, how); }
+//= q64 _lseeki64(i32, q64, i32) = crt_lseeki64
+int64_t crt_lseeki64(int fd, int64_t to, int how) { return lseek(fd, to, how); }
+//= i32 _tell(i32) = crt_tell
+int crt_tell(int fd) { return lseek(fd, 0, SEEK_CUR); }
+//= q64 _telli64(i32) = crt_telli64
+int64_t crt_telli64(int fd) { return lseek(fd, 0, SEEK_CUR); }
+//= i32 _filelength(i32) = crt_filelength
+int crt_filelength(int fd) {
+    struct stat s;
+    return fstat(fd, &s) ? -1 : (int)s.st_size;
+}
+//= q64 _filelengthi64(i32) = crt_filelengthi64
+int64_t crt_filelengthi64(int fd) {
+    struct stat s;
+    return fstat(fd, &s) ? -1 : s.st_size;
+}
+//= i32 _eof(i32) = crt_eof
+int crt_eof(int fd) {
+    struct stat s;
+    if (fstat(fd, &s)) return -1;
+    return lseek(fd, 0, SEEK_CUR) >= s.st_size;
+}
+//= i32 _commit(i32) => 0
+//= i32 _open_osfhandle(i64, i32) = crt_open_osfhandle
+int crt_open_osfhandle(int64_t handle, int flags) { return handle >= 1 && handle <= 3 ? (int)handle - 1 : -1; }
+
+// `struct _stat`, of the sizes that `msvcrt.dll` has.
+static int describe(const struct stat *s, uint8_t *to) {
+    memset(to, 0, 36);
+    uint16_t mode = S_ISDIR(s->st_mode) ? 0x41ff : S_ISCHR(s->st_mode) ? 0x2190 : 0x81b6, one = 1;
+    uint32_t size = S_ISDIR(s->st_mode) ? 0 : s->st_size, times[] = {s->st_atime, s->st_mtime, s->st_ctime};
+    memcpy(to + 6, &mode, 2);
+    memcpy(to + 8, &one, 2);
+    memcpy(to + 20, &size, 4);
+    memcpy(to + 24, times, 12);
+    return 0;
+}
+//= i32 _stat(path, ptr) = crt_stat
+int crt_stat(const char *path, uint8_t *to) {
+    struct stat s;
+    return stat(path, &s) ? -1 : describe(&s, to);
+}
+//= i32 _fstat(i32, ptr) = crt_fstat
+int crt_fstat(int fd, uint8_t *to) {
+    struct stat s;
+    return fstat(fd, &s) ? -1 : describe(&s, to);
+}
+//= void _makepath(ptr, ptr, ptr, ptr, ptr) = crt_makepath
+void crt_makepath(char *to, const char *drive, const char *directory, const char *name, const char *extension) {
+    char all[1024];
+    size_t n = 0;
+    if (drive && *drive) all[n++] = *drive, all[n++] = ':';
+    n += snprintf(all + n, sizeof all - n, "%s", directory ?: "");
+    if (directory && *directory && n && n < sizeof all - 1 && all[n - 1] != '\\' && all[n - 1] != '/') all[n++] = '\\';
+    n += snprintf(all + n, sizeof all - n, "%s%s%s", name ?: "", extension && *extension && *extension != '.' ? "." : "", extension ?: "");
+    snprintf(to, 260, "%s", all);
+}
+//= ptr _fullpath(ptr, path, i32) = crt_fullpath
+char *crt_fullpath(char *to, const char *path, uint32_t room) {
+    char all[2048], here[1024];
+    if (*path == '/') snprintf(all, sizeof all, "%s", path);
+    else if (getcwd(here, sizeof here)) snprintf(all, sizeof all, "%s/%s", here, path);
+    else return NULL;
+    char *w = bl_windows_path(all);
+    if (!to) return w;
+    bool fits = strlen(w) < room;
+    if (fits) strcpy(to, w);
+    guest_free(w);
+    return fits ? to : NULL;
+}
+
+// ---- Streams, continued ----
+
+//= ptr __p__iob() = crt_iob_func
+//= ptr _fsopen(path, ptr, i32) = crt_fsopen
+struct guest_file *crt_fsopen(const char *path, const char *mode, int share) { return crt_fopen(path, mode); }
+//= ptr gets(ptr) => 0
+//= i32 _filbuf(ptr) = crt_fgetc
+//= i32 _flsbuf(i32, ptr) = crt_fputc
+//= i32 _flushall() = crt_flushall
+int crt_flushall(void) {
+    fflush(NULL);
+    return 0;
+}
+//= i32 _fcloseall() = crt_fcloseall
+int crt_fcloseall(void) {
+    int closed = 0;
+    for (int i = 3; i < STREAMS; i++)
+        if (streams[i].file) fclose(streams[i].file), streams[i].file = NULL, guest_free(H(streams[i].at)), closed++;
+    return closed;
+}
+//= i16 getwchar() = crt_getwchar
+uint16_t crt_getwchar(void) { return getchar(); }
+//= i16 ungetwc(i16, ptr) = crt_ungetwc
+uint16_t crt_ungetwc(uint16_t c, struct guest_file *g) { return c != 0xffff && stream(g) && ungetc(c, stream(g)) >= 0 ? c : 0xffff; }
+
+// ---- Scanning, continued ----
+
+//= i32 sscanf_s(ptr, ptr, va) = crt_sscanf_s
+int crt_sscanf_s(const char *s, const char *f, const uint32_t *slots) { return scan_as(s, NULL, f, slots, true, false); }
+//= i32 vsscanf(ptr, ptr, ptr) = crt_sscanf
+//= i32 _snscanf(ptr, i32, ptr, va) = crt_snscanf
+int crt_snscanf(const char *s, uint32_t most, const char *f, const uint32_t *slots) {
+    char *cut = strndup(s, most);
+    int r = scan(cut, NULL, f, slots);
+    free(cut);
+    return r;
+}
+//= i32 scanf_s(ptr, va) = crt_scanf_s
+int crt_scanf_s(const char *f, const uint32_t *slots) { return scan_as(NULL, stdin, f, slots, true, false); }
+//= i32 fscanf_s(ptr, ptr, va) = crt_fscanf_s
+int crt_fscanf_s(struct guest_file *g, const char *f, const uint32_t *slots) { return stream(g) ? scan_as(NULL, stream(g), f, slots, true, false) : -1; }
+//= i32 vfscanf(ptr, ptr, ptr) = crt_fscanf
+//= i32 swscanf(wstr, wstr, va) = crt_swscanf
+int crt_swscanf(const char *s, const char *f, const uint32_t *slots) { return scan_as(s, NULL, f, slots, false, true); }
+//= i32 fwscanf(ptr, wstr, va) = crt_fwscanf
+int crt_fwscanf(struct guest_file *g, const char *f, const uint32_t *slots) { return stream(g) ? scan_as(NULL, stream(g), f, slots, false, true) : -1; }
+
+// ---- Time, continued ----
+
+static int *time32(const int32_t *from, bool local) {
+    int64_t t = *from;
+    int *to = give_tm(&(struct tm){0}, NULL);
+    return broken_down(&t, to, local) ? NULL : to;
+}
+//= ptr gmtime|_gmtime32(ptr) = crt_gmtime32
+int *crt_gmtime32(const int32_t *t) { return time32(t, false); }
+//= ptr localtime|_localtime32(ptr) = crt_localtime32
+int *crt_localtime32(const int32_t *t) { return time32(t, true); }
+//= i32 _gmtime32_s(ptr, ptr) = crt_gmtime32_s
+int crt_gmtime32_s(int *to, const int32_t *from) {
+    int64_t t = *from;
+    return broken_down(&t, to, false);
+}
+//= i32 _localtime32_s(ptr, ptr) = crt_localtime32_s
+int crt_localtime32_s(int *to, const int32_t *from) {
+    int64_t t = *from;
+    return broken_down(&t, to, true);
+}
+static int fits32(int64_t t) { return t > INT32_MAX || t < INT32_MIN ? -1 : (int)t; }
+//= i32 mktime|_mktime32(ptr) = crt_mktime32
+int crt_mktime32(int *from) { return fits32(crt_mktime64(from)); }
+//= i32 _mkgmtime|_mkgmtime32(ptr) = crt_mkgmtime32
+int crt_mkgmtime32(int *from) { return fits32(crt_mkgmtime64(from)); }
+//= double difftime|_difftime32(i32, i32) = crt_difftime32
+double crt_difftime32(int a, int b) { return (double)a - b; }
+//= ptr ctime|_ctime32(ptr) = crt_ctime32
+char *crt_ctime32(const int32_t *from) {
+    int *m = time32(from, true);
+    return m ? crt_asctime(m) : NULL;
+}
+// `struct _timeb`: the seconds, the milliseconds, the minutes west and whether
+// it is summer.
+static void now(uint8_t *to, int wide) {
+    struct timespec t;
+    struct tm m;
+    clock_gettime(CLOCK_REALTIME, &t);
+    localtime_r(&t.tv_sec, &m);
+    int64_t seconds = t.tv_sec;
+    uint16_t ms = t.tv_nsec / 1000000, west = -(m.tm_gmtoff / 60), summer = m.tm_isdst > 0;
+    memcpy(to, &seconds, wide);
+    memcpy(to + wide, &ms, 2);
+    memcpy(to + wide + 2, &west, 2);
+    memcpy(to + wide + 4, &summer, 2);
+}
+//= void _ftime|_ftime32(ptr) = crt_ftime32
+void crt_ftime32(uint8_t *to) { now(to, 4); }
+//= void _ftime64(ptr) = crt_ftime64
+void crt_ftime64(uint8_t *to) { now(to, 8); }
+static char *clock_text(char *to, const char *how) {
+    time_t t = time(NULL);
+    struct tm m;
+    localtime_r(&t, &m);
+    strftime(to, 9, how, &m);
+    return to;
+}
+//= ptr _strdate(ptr) = crt_strdate
+char *crt_strdate(char *to) { return clock_text(to, "%m/%d/%y"); }
+//= ptr _strtime(ptr) = crt_strtime
+char *crt_strtime(char *to) { return clock_text(to, "%H:%M:%S"); }
+//= i32 wcsftime(ptr, i32, wstr, ptr) = crt_wcsftime
+int crt_wcsftime(utf16 *to, uint32_t room, const char *how, const int *from) {
+    char text[1024];
+    struct tm m = take_tm(from);
+    size_t n = strftime(text, sizeof text, how, &m);
+    if (n >= room) {
+        if (room) *to = 0;
+        return 0;
+    }
+    utf16 *w = bl_widen(text);
+    n = bl_wcslen(w);
+    memcpy(to, w, (n + 1) * 2);
+    guest_free(w);
+    return n;
 }

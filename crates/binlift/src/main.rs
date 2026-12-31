@@ -198,8 +198,8 @@ fn run_lift(file: &Path, dir: &Path, name: &Path, args: &LiftArgs) -> Result<()>
     let narrow = system.is_some() && lift_formats::pe::Pe::parse(&bytes).is_some_and(|pe| !pe.wide);
     // In a browser it has the first 512 MB (`GUEST_END` in win-web).
     let end = if system.is_some_and(|s| s.prebuilt) { 0x2000_0000 } else { 0x7000_0000 };
-    // The browser's runtime stands in for these.
-    let replaced: &[&str] = if system.is_some_and(|s| s.prebuilt) { &["sdl2.dll"] } else { &[] };
+    // The browser's and the Mac's runtimes stand in for these.
+    let replaced: &[&str] = if system.is_some_and(|s| s.prebuilt || s.name == "macos") { &["sdl2.dll"] } else { &[] };
     let together = if narrow { binlift::together(file, &bytes, end, replaced)? } else { vec![] };
     let mut l = lift_with(&bytes, &options, &select_transforms(&args.undo)?, args.pdb.as_deref(), &together)?;
     if l.image.title.is_empty() {

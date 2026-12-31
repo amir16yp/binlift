@@ -778,3 +778,7 @@ int x_IDirect3DDevice8_GetPixelShader(struct device *d, uint32_t *to) {
 int x_IDirect3DDevice8_GetPixelShaderFunction(struct device *d, uint32_t handle, void *to, uint32_t *size) {
     return handle ? w_IDirect3DPixelShader9_GetFunction(H(handle), to, size) : INVALIDCALL;
 }
+
+//= i32 IDirect3DSurface8_GetType(ptr) => 1
+//= i32 IDirect3DSurface8_SetPriority(ptr, i32) => 0
+//= i32 IDirect3DSurface8_GetPriority|IDirect3DSurface8_PreLoad(ptr) => 0

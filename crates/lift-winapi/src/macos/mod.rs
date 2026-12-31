@@ -38,6 +38,8 @@ pub static MACOS32: System = System {
         "win32-user", "win32/user.c", "user32, shell32 and advapi32 for 32-bit programs", "", "";
         "win32-gdi", "win32/gdi.m" shares "drawing.m", "GDI for 32-bit programs", "", "";
         "win32-dinput", "win32/dinput.m", "DirectInput 8 for 32-bit programs", "", "";
+        "win32-wmv", "win32/wmv.m", "the Windows Media reader, through ffmpeg", "-framework Foundation", "";
+        "win32-crt-cabinet", "win32/cabinet.c", "the reading of cabinets", "-lz", "";
         "win32-d3d8", "win32/d3d8.m" + "win32/d3d9.m" + "win32/d3dim.m" shares "d3d9.m", "Direct3D 1 to 9 to Metal for 32-bit programs", "-framework Metal -framework QuartzCore", "";
         "win32-shell", "win32/shell.m", "COM and the rest of the shell for 32-bit programs", "-framework Cocoa", "";
         "win32-winmm", "win32/winmm.m" + "win32/audio.m", "winmm and msacm32 for 32-bit programs", "-framework AudioToolbox -framework AVFoundation -framework CoreMIDI -framework CoreAudio -framework GameController", "";
@@ -47,6 +49,9 @@ pub static MACOS32: System = System {
         "win32-opengl", "win32/opengl.m" shares "opengl.m", "OpenGL and WGL for 32-bit programs", "", "";
         "win32-exceptions", "win32/eh.c", "exceptions of 32-bit programs", "", "";
         "win32-more", "win32/more.c", "what is shared with 64-bit programs", "", "";
+        "win32-gdiplus", "win32/gdiplus.c" shares "gdiplus.m", "GDI+ for 32-bit programs", "", "";
+        "win32-vista", "win32/vista.c", "what programs of Windows Vista and 7 ask for", "", "";
+        "win32-sdl2", "win32/sdl2.c" + "win32/sdl2_calls.c", "SDL 2, over the Mac's own, for 32-bit programs", "$(sdl2-config --libs)", "sdl2";
         "win-legacy", "legacy.c", "settings files and the file calls of 16 bits", "", "";
         "win-legacy-shell", "legacy_shell.m", "COM's allocator and streams, and the shell with narrow text", "-framework Cocoa", "";
     },

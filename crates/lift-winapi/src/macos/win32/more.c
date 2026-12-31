@@ -138,72 +138,10 @@
 //= i32 NtQuerySystemInformation(i32, ptr, i32, ptr) => -1073741822
 //= i32 NtSetInformationProcess(i64, i32, ptr, i32) => -1073741822
 
-// ---- gdiplus.m
-//= i32 GdiplusStartup(ptr, ptr, ptr) = w_GdiplusStartup
-//= void GdiplusShutdown(i64) = gp_nothing
-//= ptr GdipAlloc(i64) = crt_malloc
-//= void GdipFree(ptr) = crt_free
-//= i32 GdipCreateFromHDC(i64, ptr) = w_GdipCreateFromHDC
-//= i32 GdipGetImageGraphicsContext(ptr, ptr) = w_GdipGetImageGraphicsContext
-//= i32 GdipDeleteGraphics(ptr) = w_GdipDeleteGraphics
-//= i32 GdipFlush(ptr, i32) => 0
-//= i32 GdipSaveGraphics(ptr, ptr) = w_GdipSaveGraphics
-//= i32 GdipRestoreGraphics(ptr, i32) = w_GdipRestoreGraphics
-//= i32 GdipGraphicsClear(ptr, i32) = w_GdipGraphicsClear
-//= i32 GdipSetSmoothingMode(ptr, i32) = w_GdipSetSmoothingMode
-//= i32 GdipSetPixelOffsetMode(ptr, i32) = w_GdipSetPixelOffsetMode
-//= i32 GdipSetInterpolationMode|GdipSetCompositingQuality|GdipSetTextRenderingHint(ptr, i32) => 0
-//= i32 GdipSetCompositingMode(ptr, i32) = w_GdipSetCompositingMode
-//= i32 GdipTranslateWorldTransform(ptr, float, float, i32) = w_GdipTranslateWorldTransform
-//= i32 GdipScaleWorldTransform(ptr, float, float, i32) = w_GdipScaleWorldTransform
-//= i32 GdipRotateWorldTransform(ptr, float, i32) = w_GdipRotateWorldTransform
-//= i32 GdipResetWorldTransform(ptr) = w_GdipResetWorldTransform
-//= i32 GdipSetClipPath(ptr, ptr, i32) = w_GdipSetClipPath
-//= i32 GdipSetClipRect(ptr, float, float, float, float, i32) = w_GdipSetClipRect
-//= i32 GdipCreateSolidFill(i32, ptr) = w_GdipCreateSolidFill
-//= i32 GdipDeleteBrush(ptr) = gp_free
-//= i32 GdipCreatePen1(i32, float, i32, ptr) = w_GdipCreatePen1
-//= i32 GdipSetPenStartCap|GdipSetPenEndCap(ptr, i32) = gp_pen_cap
-//= i32 GdipSetPenLineJoin(ptr, i32) = gp_pen_join
-//= i32 GdipDeletePen(ptr) = gp_free
-//= i32 GdipCreatePath(i32, ptr) = w_GdipCreatePath
-//= i32 GdipDeletePath(ptr) = w_GdipDeletePath
-//= i32 GdipResetPath(ptr) = w_GdipResetPath
-//= i32 GdipStartPathFigure(ptr) = w_GdipStartPathFigure
-//= i32 GdipClosePathFigure(ptr) = w_GdipClosePathFigure
-//= i32 GdipAddPathLine(ptr, float, float, float, float) = w_GdipAddPathLine
-//= i32 GdipAddPathBezier(ptr, float, float, float, float, float, float, float, float) = w_GdipAddPathBezier
-//= i32 GdipAddPathArc(ptr, float, float, float, float, float, float) = w_GdipAddPathArc
-//= i32 GdipAddPathEllipse(ptr, float, float, float, float) = w_GdipAddPathEllipse
-//= i32 GdipAddPathRectangle(ptr, float, float, float, float) = w_GdipAddPathRectangle
-//= i32 GdipAddPathPath(ptr, ptr, i32) = w_GdipAddPathPath
-//= i32 GdipCreatePathIter(ptr, ptr) = w_GdipCreatePathIter
-//= i32 GdipDeletePathIter(ptr) = w_GdipDeletePathIter
-//= i32 GdipPathIterNextSubpathPath(ptr, ptr, ptr, ptr) = w_GdipPathIterNextSubpathPath
-//= i32 GdipDrawPath(ptr, ptr, ptr) = w_GdipDrawPath
-//= i32 GdipFillPath(ptr, ptr, ptr) = w_GdipFillPath
-//= i32 GdipDrawLine(ptr, ptr, float, float, float, float) = w_GdipDrawLine
-//= i32 GdipDrawEllipse(ptr, ptr, float, float, float, float) = w_GdipDrawEllipse
-//= i32 GdipDrawRectangle(ptr, ptr, float, float, float, float) = w_GdipDrawRectangle
-//= i32 GdipFillEllipse(ptr, ptr, float, float, float, float) = w_GdipFillEllipse
-//= i32 GdipFillRectangle(ptr, ptr, float, float, float, float) = w_GdipFillRectangle
-//= i32 GdipFillRectangleI(ptr, ptr, i32, i32, i32, i32) = w_GdipFillRectangleI
-//= i32 GdipCreateBitmapFromScan0(i32, i32, i32, i32, ptr, ptr) = w_GdipCreateBitmapFromScan0
-//= i32 GdipGetImageWidth(ptr, ptr) = w_GdipGetImageWidth
-//= i32 GdipGetImageHeight(ptr, ptr) = w_GdipGetImageHeight
-//= i32 GdipDisposeImage(ptr) = w_GdipDisposeImage
-//= i32 GdipDrawImageRectI(ptr, ptr, i32, i32, i32, i32) = w_GdipDrawImageRectI
-//= i32 GdipBitmapLockBits(ptr, ptr, i32, i32, ptr) = w_GdipBitmapLockBits
-//= i32 GdipBitmapUnlockBits(ptr, ptr) = w_GdipBitmapUnlockBits
-//= i32 GdipDrawLines(ptr, ptr, ptr, i32) = w_GdipDrawLines
-//= i32 GdipFillPolygon(ptr, ptr, ptr, i32, i32) = w_GdipFillPolygon
-//= i32 GdipCreateMatrix(ptr) = w_GdipCreateMatrix
-//= i32 GdipDeleteMatrix(ptr) = w_GdipDeleteMatrix
-//= i32 GdipTranslateMatrix(ptr, float, float, i32) = w_GdipTranslateMatrix
-//= i32 GdipScaleMatrix(ptr, float, float, i32) = w_GdipScaleMatrix
-//= i32 GdipTransformPath(ptr, ptr) = w_GdipTransformPath
-//= i32 GdipSetClipRectI(ptr, i32, i32, i32, i32, i32) = w_GdipSetClipRectI
-//= i32 GdipSetPenDashArray(ptr, ptr, i32) => 0
+//= i32 LoadBitmapW(ptr, ptr) = w_LoadBitmapW
+//= i32 ValidateRgn(i64, i64) => 1
+//= i32 SetSysColors(i32, ptr, ptr) => 1
+//= i32 SubtractRect(ptr, ptr, ptr) = w_SubtractRect
 
 // ---- locale.m
 //= i32 GetLocaleInfoEx(ptr, i32, ptr, i32) = w_GetLocaleInfoEx

@@ -317,3 +317,29 @@ uint32_t w_inet_addr(const char *text) {
     struct in_addr a;
     return text && inet_aton(text, &a) ? a.s_addr : 0xffffffff;
 }
+
+//= i64 accept#1(i64, ptr, ptr) => -1
+//= i32 bind#2(i64, ptr, i32) => -1
+//= i32 ioctlsocket#10(i64, i32, ptr) => -1
+//= i32 listen#13(i64, i32) => -1
+//= i32 recvfrom#17(i64, ptr, i32, i32, ptr, ptr) => -1
+//= i32 select#18(i32, ptr, ptr, ptr, ptr) => -1
+//= i32 sendto#20(i64, ptr, i32, i32, ptr, i32) => -1
+//= i32 setsockopt#21(i64, i32, i32, ptr, i32) => -1
+//= ptr gethostbyname#52(ptr) => 0
+//= i32 WSASetBlockingHook#109(ptr) => 0
+//= i32 WSAUnhookBlockingHook#110() => 0
+//= i32 WSACancelBlockingCall#113() => 0
+//= i32 ntohs#15(i32) = w_htons
+#undef htonl
+#undef ntohl
+//= i32 htonl#8|ntohl#14(i32) = w_htonl
+//= ptr inet_ntoa#12(i32) = w_inet_ntoa
+char *w_inet_ntoa(uint32_t address) {
+    static char *text;
+    if (!text) text = malloc(16);
+    const uint8_t *b = (const uint8_t *)&address;
+    snprintf(text, 16, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+    return text;
+}
+uint32_t w_htonl(uint32_t v) { return __builtin_bswap32(v); }

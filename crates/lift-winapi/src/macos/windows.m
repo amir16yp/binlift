@@ -266,6 +266,10 @@
 //= i64 RemovePropA(i64, ptr)
 //= i32 GetKeyNameTextA(i32, ptr, i32)
 //= i64 LoadBitmapA(ptr, ptr)
+//= i64 LoadBitmapW(ptr, ptr)
+//= i32 ValidateRgn(i64, i64)
+//= i32 SetSysColors(i32, ptr, ptr) => 1
+//= i32 SubtractRect(ptr, ptr, ptr)
 //= i32 MapVirtualKeyA(i32, i32) = w_MapVirtualKeyW
 //= i32 RegisterWindowMessageA|RegisterClipboardFormatA(ptr) = w_RegisterWindowMessageA
 //= i32 ShellAboutA(i64, ptr, ptr, i64)
@@ -2868,6 +2872,20 @@ uint64_t w_RemovePropA(uint64_t h, const void *name) {
     return r;
 }
 uint64_t w_LoadBitmapA(void *module, const char *name) { return w_LoadImageA(module, name, 0, 0, 0, 0); }
+uint64_t w_LoadBitmapW(void *module, const utf16 *name) { return w_LoadImageW(module, name, 0, 0, 0, 0); }
+int w_ValidateRgn(uint64_t h, uint64_t region) { return w_ValidateRect(h, NULL); }
+// What is left of `a` is all of it unless `b` crosses one of its sides.
+int w_SubtractRect(rect *to, const rect *a, const rect *b) {
+    rect r = *a;
+    bool wide = b->left <= r.left && b->right >= r.right, high = b->top <= r.top && b->bottom >= r.bottom;
+    if (wide && high) r = (rect){0};
+    else if (wide && b->top <= r.top && b->bottom > r.top) r.top = b->bottom;
+    else if (wide && b->bottom >= r.bottom && b->top < r.bottom) r.bottom = b->top;
+    else if (high && b->left <= r.left && b->right > r.left) r.left = b->right;
+    else if (high && b->right >= r.right && b->left < r.right) r.right = b->left;
+    *to = r;
+    return r.left < r.right && r.top < r.bottom;
+}
 uint32_t w_RegisterWindowMessageA(const char *name) {
     utf16 *w = bl_widen(name);
     uint32_t r = w_RegisterWindowMessageW(w);

@@ -66,8 +66,68 @@
 //= i64 CreateRoundRectRgn(i32, i32, i32, i32, i32, i32)
 //= i32 FillRgn(i64, i64, i64)
 //= i32 MaskBlt(i64, i32, i32, i32, i32, i64, i32, i32, i64, i32, i32, i32)
-//= i32 BeginPath|EndPath|WidenPath(i64) => 1
-//= i64 PathToRegion(i64) => 0
+//= i32 BeginPath(i64)
+//= i32 EndPath(i64)
+//= i32 AbortPath(i64)
+//= i32 CloseFigure(i64)
+//= i32 StrokePath(i64)
+//= i32 FillPath(i64)
+//= i32 StrokeAndFillPath(i64)
+//= i32 WidenPath|FlattenPath(i64) => 1
+//= i64 PathToRegion(i64)
+//= i32 SelectClipPath(i64, i32)
+//= i32 GetPath(i64, ptr, ptr, i32)
+//= i32 PolyDraw(i64, ptr, ptr, i32)
+//= i32 AngleArc(i64, i32, i32, i32, float, float)
+//= i32 SetArcDirection(i64, i32)
+//= i32 GetArcDirection(i64)
+//= i32 SetMiterLimit(i64, float, ptr)
+//= i32 SetWorldTransform(i64, ptr)
+//= i32 GetWorldTransform(i64, ptr)
+//= i32 ModifyWorldTransform(i64, ptr, i32)
+//= i32 OffsetWindowExtEx|OffsetViewportExtEx(i64, i32, i32, ptr) = w_set_extent_by
+//= i32 ScaleWindowExtEx|ScaleViewportExtEx(i64, i32, i32, i32, i32, ptr) = w_scale_extent
+//= i32 ScaleWindowOrgEx(i64, i32, i32, i32, i32, ptr)
+//= i32 ScaleViewportOrgEx(i64, i32, i32, i32, i32, ptr)
+//= i64 CreatePolyPolygonRgn(ptr, ptr, i32, i32)
+//= i32 GetRegionData(i64, i32, ptr)
+//= i64 ExtCreateRegion(ptr, i32, ptr)
+//= i32 SetICMMode(i64, i32) => 1
+//= i32 SetColorAdjustment(i64, ptr) => 1
+//= i32 DrawTextExA(i64, ptr, i32, ptr, i32, ptr) = w_DrawTextExA
+//= i32 DrawTextExW(i64, ptr, i32, ptr, i32, ptr) = w_DrawTextExW
+//= i32 GetCharABCWidthsI(i64, i32, i32, ptr, ptr)
+//= i32 GetCharWidthI(i64, i32, i32, ptr, ptr)
+//= i32 GetTextExtentPointI(i64, ptr, i32, ptr)
+//= i32 GetTextExtentExPointI(i64, ptr, i32, i32, ptr, ptr, ptr)
+//= i32 GetCharacterPlacementW(i64, ptr, i32, i32, ptr, i32)
+//= i32 GetFontUnicodeRanges(i64, ptr)
+//= i32 ScriptItemize(ptr, i32, i32, ptr, ptr, ptr, ptr)
+//= i32 ScriptShape(i64, ptr, ptr, i32, i32, ptr, ptr, ptr, ptr, ptr)
+//= i32 ScriptPlace(i64, ptr, ptr, i32, ptr, ptr, ptr, ptr, ptr)
+//= i32 ScriptTextOut(i64, ptr, i32, i32, i32, ptr, ptr, ptr, i32, ptr, i32, ptr, ptr, ptr)
+//= i32 ScriptBreak(ptr, i32, ptr, ptr)
+//= i32 ScriptGetProperties(ptr, ptr)
+//= i32 ScriptGetFontProperties(i64, ptr, ptr)
+//= i32 ScriptFreeCache(ptr)
+//= i32 ScriptApplyDigitSubstitution(ptr, ptr, ptr) => 0
+//= i32 ScriptRecordDigitSubstitution(i32, ptr) => 0
+//= i32 ScriptJustify(ptr, ptr, i32, i32, i32, ptr) => 0
+//= i32 ScriptStringAnalyse(i64, ptr, i32, i32, i32, i32, i32, ptr, ptr, ptr, ptr, ptr, ptr) => -2147467263
+//= i32 ScriptStringOut(ptr, i32, i32, i32, ptr, i32, i32, i32) => -2147467263
+//= i32 ScriptStringFree(ptr) => 0
+//= i32 ScriptStringCPtoX(ptr, i32, i32, ptr) => -2147467263
+//= ptr ScriptString_pSize(ptr) => 0
+//= i32 AddFontResourceExA|AddFontResourceExW(ptr, i32, ptr) => 1
+//= i32 RemoveFontResourceExA(ptr, i32, ptr) => 1
+//= ptr AddFontMemResourceEx(ptr, i32, ptr, ptr) => 1
+//= i32 RemoveFontMemResourceEx(i64) => 1
+//= i32 CreateScalableFontResourceA(i32, ptr, ptr, ptr) => 0
+//= i64 CreateFontIndirectExA(ptr) = w_CreateFontIndirectA
+//= i64 CreateFontIndirectExW(ptr) = w_CreateFontIndirectW
+//= i32 PlgBlt(i64, ptr, i64, i32, i32, i32, i32, i64, i32, i32)
+//= i32 SetBitmapDimensionEx(i64, i32, i32, ptr) => 1
+//= i32 ScrollDC(i64, i32, i32, ptr, ptr, i64, ptr)
 //= i32 EnumFontFamiliesExW(i64, ptr, ptr, i64, i32)
 //= i32 AddFontResourceW(ptr)
 //= i32 RemoveFontResourceW(ptr) => 1
@@ -130,8 +190,8 @@
 //= i32 PaintRgn(i64, i64)
 //= i32 FrameRgn(i64, i64, i64, i32, i32)
 //= i32 InvertRgn(i64, i64)
-//= i64 CreateEllipticRgn(i32, i32, i32, i32) = w_CreateRectRgn
-//= i64 CreateEllipticRgnIndirect(ptr) = w_CreateRectRgnIndirect
+//= i64 CreateEllipticRgn(i32, i32, i32, i32) = w_CreateEllipticRgn
+//= i64 CreateEllipticRgnIndirect(ptr) = w_CreateEllipticRgnIndirect
 //= i64 CreatePolygonRgn(ptr, i32, i32)
 //= i32 Arc(i64, i32, i32, i32, i32, i32, i32, i32, i32)
 //= i32 ArcTo(i64, i32, i32, i32, i32, i32, i32, i32, i32)
@@ -344,6 +404,124 @@ handle w_CreateDIBSection(handle dc, const struct info *info, uint32_t use, void
     return new_handle(BITMAP, b);
 }
 
+// ---- Regions: rectangles in bands --------------------------------------------
+
+// A region is what is in any of its rectangles, which do not overlap: bands from
+// the top down, each cut from the left. The box around them comes first, so that
+// what needs no more than that can take a region for a rectangle.
+struct region { rect box; int n; rect *parts; };
+
+static void add_part(struct region *r, int *room, rect part) {
+    if (r->n == *room) r->parts = realloc(r->parts, (*room = *room * 2 + 8) * sizeof *r->parts);
+    r->parts[r->n++] = part;
+    r->box = r->n == 1 ? part
+        : (rect){MIN(r->box.left, part.left), MIN(r->box.top, part.top), MAX(r->box.right, part.right), MAX(r->box.bottom, part.bottom)};
+}
+static int by_number(const void *a, const void *b) { return *(const int *)a < *(const int *)b ? -1 : *(const int *)a > *(const int *)b; }
+// The edges across the band from `top`, and whether what is at x is inside.
+static bool inside(const rect *parts, int n, int x, int y) {
+    for (int i = 0; i < n; i++)
+        if (x >= parts[i].left && x < parts[i].right && y >= parts[i].top && y < parts[i].bottom) return true;
+    return false;
+}
+// `how`: 1 in both, 2 in either, 3 in one only, 4 in the first only.
+static struct region region_of(const rect *a, int na, const rect *b, int nb, int how) {
+    struct region out = {{0}, 0, NULL};
+    int room = 0, *ys = malloc((size_t)(na + nb + 1) * 2 * sizeof *ys), *xs = malloc((size_t)(na + nb + 1) * 2 * sizeof *xs), ny = 0;
+    for (int i = 0; i < na; i++) ys[ny++] = a[i].top, ys[ny++] = a[i].bottom;
+    for (int i = 0; i < nb; i++) ys[ny++] = b[i].top, ys[ny++] = b[i].bottom;
+    qsort(ys, ny, sizeof *ys, by_number);
+    int last = 0, last_count = 0;
+    for (int k = 0; k + 1 < ny; k++) {
+        int top = ys[k], bottom = ys[k + 1], nx = 0, first = out.n;
+        if (top == bottom) continue;
+        for (int i = 0; i < na; i++)
+            if (a[i].top <= top && a[i].bottom >= bottom) xs[nx++] = a[i].left, xs[nx++] = a[i].right;
+        for (int i = 0; i < nb; i++)
+            if (b[i].top <= top && b[i].bottom >= bottom) xs[nx++] = b[i].left, xs[nx++] = b[i].right;
+        qsort(xs, nx, sizeof *xs, by_number);
+        int from = 0;
+        bool open = false;
+        for (int i = 0; i < nx; i++) {
+            if (i + 1 < nx && xs[i] == xs[i + 1]) continue;
+            bool p = i + 1 < nx && inside(a, na, xs[i], top), q = i + 1 < nx && inside(b, nb, xs[i], top);
+            bool in = how == 1 ? p && q : how == 2 ? p || q : how == 3 ? p != q : p && !q;
+            if (in && !open) from = xs[i], open = true;
+            else if (!in && open) add_part(&out, &room, (rect){from, top, xs[i], bottom}), open = false;
+        }
+        // A band like the one above it goes on from it.
+        int count = out.n - first;
+        bool same = count && count == last_count && out.parts[last].bottom == top;
+        for (int i = 0; same && i < count; i++)
+            same = out.parts[last + i].left == out.parts[first + i].left && out.parts[last + i].right == out.parts[first + i].right;
+        if (same) {
+            for (int i = 0; i < count; i++) out.parts[last + i].bottom = bottom;
+            out.n = first;
+        } else {
+            last = first, last_count = count;
+        }
+    }
+    free(ys), free(xs);
+    return out;
+}
+// NULLREGION, SIMPLEREGION or COMPLEXREGION.
+static int kind_of_region(const struct region *r) { return r->n > 1 ? 3 : r->n ? 2 : 1; }
+static void set_region(struct region *to, struct region made) {
+    free(to->parts);
+    *to = made;
+}
+static struct region rectangle(rect r) {
+    struct region made = {{0}, 0, NULL};
+    int room = 0;
+    if (r.left < r.right && r.top < r.bottom) add_part(&made, &room, r);
+    return made;
+}
+// The pixels whose middles are in a path.
+static struct region region_of_path(CGPathRef path, bool winding) {
+    struct region out = {{0}, 0, NULL};
+    CGRect box = CGRectIntegral(CGPathGetBoundingBox(path));
+    if (CGRectIsEmpty(box) || box.size.width > 16384 || box.size.height > 16384) return out;
+    int w = box.size.width, h = box.size.height, x0 = box.origin.x, y0 = box.origin.y, room = 0;
+    CGColorSpaceRef grey = CGColorSpaceCreateDeviceGray();
+    uint8_t *mask = calloc(w, h);
+    CGContextRef cg = CGBitmapContextCreate(mask, w, h, 8, w, grey, kCGImageAlphaNone);
+    CGContextTranslateCTM(cg, -x0, y0 + h);
+    CGContextScaleCTM(cg, 1, -1);
+    CGContextSetShouldAntialias(cg, false);
+    CGContextSetGrayFillColor(cg, 1, 1);
+    CGContextAddPath(cg, path);
+    if (winding) CGContextFillPath(cg);
+    else CGContextEOFillPath(cg);
+    CGContextRelease(cg), CGColorSpaceRelease(grey);
+    for (int y = 0; y < h; y++)
+        for (int x = 0, from; x < w;) {
+            while (x < w && mask[(size_t)y * w + x] < 128) x++;
+            from = x;
+            while (x < w && mask[(size_t)y * w + x] >= 128) x++;
+            if (x > from) add_part(&out, &room, (rect){x0 + from, y0 + y, x0 + x, y0 + y + 1});
+        }
+    free(mask);
+    // Rows that are alike make one band.
+    struct region merged = region_of(out.parts, out.n, NULL, 0, 2);
+    free(out.parts);
+    return merged;
+}
+// The clip of a context as a list, in its coordinates.
+static const rect *clip_list(const struct dc *d, int *n) {
+    if (d->clip_count > 1) return *n = d->clip_count, d->clip_parts;
+    *n = d->clip.left < d->clip.right && d->clip.top < d->clip.bottom;
+    return &d->clip;
+}
+// Takes over the list of `made`.
+static int set_clip(struct dc *d, struct region made) {
+    free(d->clip_parts);
+    d->clipped = true;
+    d->clip = made.box;
+    d->clip_count = made.n;
+    d->clip_parts = made.parts;
+    return kind_of_region(&made);
+}
+
 // ---- Device contexts -------------------------------------------------------
 
 static CGRect cg_rect(rect r) { return CGRectMake(r.left, r.top, r.right - r.left, r.bottom - r.top); }
@@ -351,8 +529,20 @@ static CGRect cg_rect(rect r) { return CGRectMake(r.left, r.top, r.right - r.lef
 static void place(struct dc *d, CGContextRef cg) {
     CGContextClipToRect(cg, cg_rect(d->limits));
     CGContextTranslateCTM(cg, d->origin.x, d->origin.y);
-    if (d->clipped) CGContextClipToRect(cg, cg_rect(d->clip));
+    if (d->clipped && d->clip_count > 1) {
+        CGRect *all = malloc(d->clip_count * sizeof *all);
+        for (int i = 0; i < d->clip_count; i++) all[i] = cg_rect(d->clip_parts[i]);
+        CGContextClipToRects(cg, all, d->clip_count);
+        free(all);
+    } else if (d->clipped) {
+        CGContextClipToRect(cg, cg_rect(d->clip));
+    }
     CGContextTranslateCTM(cg, d->viewport.x, d->viewport.y);
+    CGContextConcatCTM(cg, d->world);
+    if (d->clip_path) {
+        CGContextAddPath(cg, d->clip_path);
+        CGContextClip(cg);
+    }
     CGContextSetInterpolationQuality(cg, kCGInterpolationNone);
 }
 // Clips can only shrink, so start over.
@@ -381,6 +571,7 @@ handle new_dc(struct bitmap *b, point origin, rect limits, handle window) {
     d->limits = limits;
     d->window = window;
     d->mode = 2;
+    d->world = CGAffineTransformIdentity;
     d->back = 0xffffff;
     d->rop = 13, d->fill = d->stretch = 1, d->brush_color = 0xffffff;
     attach(d, b);
@@ -390,6 +581,9 @@ void delete_dc(handle h) {
     struct dc *d = object_of(h, DC);
     if (!d) return;
     if (d->cg) CGContextRelease(d->cg);
+    CGPathRelease(d->path);
+    CGPathRelease(d->clip_path);
+    free(d->clip_parts);
     free(d);
     drop_handle(h);
 }
@@ -404,53 +598,73 @@ int w_DeleteDC(handle dc) {
     return 1;
 }
 #define WITH_DC(d, h) struct dc *d = object_of(h, DC); if (!d || !d->cg) return 0
-
-// ---- Regions: rectangles only ----------------------------------------------
+int w_set_extent(handle, int, int, point *);
+int w_PolyBezierTo(handle, const point *, int);
 
 static rect intersect(rect a, rect b) {
     rect r = {MAX(a.left, b.left), MAX(a.top, b.top), MIN(a.right, b.right), MIN(a.bottom, b.bottom)};
     return r.left < r.right && r.top < r.bottom ? r : (rect){0};
 }
 static int complexity(rect r) { return r.left < r.right && r.top < r.bottom ? 2 : 1; }
-handle w_CreateRectRgn(int l, int t, int r, int b) {
-    rect *o = malloc(sizeof *o);
-    *o = (rect){l, t, r, b};
+static handle new_region(struct region made) {
+    struct region *o = malloc(sizeof *o);
+    *o = made;
     return new_handle(REGION, o);
 }
+handle w_CreateRectRgn(int l, int t, int r, int b) {
+    return new_region(rectangle((rect){MIN(l, r), MIN(t, b), MAX(l, r), MAX(t, b)}));
+}
 handle w_CreateRectRgnIndirect(const rect *r) { return w_CreateRectRgn(r->left, r->top, r->right, r->bottom); }
+static void offset(rect *r, int x, int y) { *r = (rect){r->left + x, r->top + y, r->right + x, r->bottom + y}; }
 int w_OffsetRgn(handle h, int x, int y) {
-    rect *r = object_of(h, REGION);
+    struct region *r = object_of(h, REGION);
     if (!r) return 0;
-    *r = (rect){r->left + x, r->top + y, r->right + x, r->bottom + y};
-    return complexity(*r);
+    for (int i = 0; i < r->n; i++) offset(&r->parts[i], x, y);
+    if (r->n) offset(&r->box, x, y);
+    return kind_of_region(r);
 }
 int w_GetRgnBox(handle h, rect *to) {
-    rect *r = object_of(h, REGION);
+    struct region *r = object_of(h, REGION);
     if (!r) return 0;
-    *to = *r;
-    return complexity(*r);
+    *to = r->box;
+    return kind_of_region(r);
 }
 int w_SelectClipRgn(handle dc, handle region) {
     WITH_DC(d, dc);
-    rect *r = object_of(region, REGION);
-    d->clipped = r;
-    if (r) d->clip = *r;
+    struct region *r = object_of(region, REGION);
+    int kind = 2;
+    if (r) {
+        kind = set_clip(d, region_of(r->parts, r->n, NULL, 0, 2));
+    } else {
+        d->clipped = false, d->clip_count = 0;
+        CGPathRelease(d->clip_path), d->clip_path = NULL;
+    }
     renew(d);
-    return r ? complexity(*r) : 2;
+    return kind;
+}
+// Everything, where nothing clips yet.
+static const rect everywhere = {-0x8000000, -0x8000000, 0x7ffffff, 0x7ffffff};
+static int clip_with(struct dc *d, const rect *parts, int n, int how) {
+    int count = 1;
+    const rect *old = d->clipped ? clip_list(d, &count) : &everywhere;
+    int kind = set_clip(d, how == 5 ? region_of(parts, n, NULL, 0, 2) : region_of(old, count, parts, n, how));
+    renew(d);
+    return kind;
 }
 int w_IntersectClipRect(handle dc, int l, int t, int r, int b) {
     WITH_DC(d, dc);
-    rect new = {l + d->viewport.x, t + d->viewport.y, r + d->viewport.x, b + d->viewport.y};
-    d->clip = d->clipped ? intersect(d->clip, new) : new;
-    d->clipped = true;
-    renew(d);
-    return complexity(d->clip);
+    rect with = {l + d->viewport.x, t + d->viewport.y, r + d->viewport.x, b + d->viewport.y};
+    return clip_with(d, &with, complexity(with) == 2, 1);
 }
 int w_GetClipRgn(handle dc, handle region) {
     struct dc *d = object_of(dc, DC);
-    rect *r = object_of(region, REGION);
+    struct region *r = object_of(region, REGION);
     if (!d || !r) return -1;
-    if (d->clipped) *r = d->clip;
+    if (d->clipped) {
+        int n;
+        const rect *parts = clip_list(d, &n);
+        set_region(r, region_of(parts, n, NULL, 0, 2));
+    }
     return d->clipped;
 }
 int w_GetClipBox(handle dc, rect *to) {
@@ -466,7 +680,6 @@ int w_GetClipBox(handle dc, rect *to) {
 
 struct brush { uint32_t color; bool hollow; };
 struct pen { uint32_t color; int width, style; };
-struct font { CTFontRef font; uint8_t description[92]; };
 
 static handle new_brush(uint32_t color, bool hollow) {
     struct brush *b = malloc(sizeof *b);
@@ -551,6 +764,7 @@ int w_DeleteObject(handle h) {
         return 1;
     }
     if (kind == FONT) CFRelease(((struct font *)o)->font);
+    if (kind == REGION) free(((struct region *)o)->parts);
     free(o);
     return 1;
 }
@@ -654,12 +868,19 @@ int w_SetViewportOrgEx(handle dc, int x, int y, point *old) {
 }
 int w_DPtoLP(handle dc, point *p, int n) {
     struct dc *d = object_of(dc, DC);
-    for (int i = 0; d && i < n; i++) p[i] = (point){p[i].x - d->viewport.x, p[i].y - d->viewport.y};
+    CGAffineTransform back = d ? CGAffineTransformInvert(d->world) : CGAffineTransformIdentity;
+    for (int i = 0; d && i < n; i++) {
+        CGPoint at = CGPointApplyAffineTransform(CGPointMake(p[i].x - d->viewport.x, p[i].y - d->viewport.y), back);
+        p[i] = (point){lround(at.x), lround(at.y)};
+    }
     return d != NULL;
 }
 int w_LPtoDP(handle dc, point *p, int n) {
     struct dc *d = object_of(dc, DC);
-    for (int i = 0; d && i < n; i++) p[i] = (point){p[i].x + d->viewport.x, p[i].y + d->viewport.y};
+    for (int i = 0; d && i < n; i++) {
+        CGPoint at = CGPointApplyAffineTransform(CGPointMake(p[i].x, p[i].y), d->world);
+        p[i] = (point){lround(at.x) + d->viewport.x, lround(at.y) + d->viewport.y};
+    }
     return d != NULL;
 }
 int w_GetDeviceCaps(handle dc, int what) {
@@ -727,21 +948,77 @@ int w_FrameRect(handle dc, const rect *r, handle brush) {
     for (int i = 0; i < 4; i++) w_FillRect(dc, &edges[i], brush);
     return 1;
 }
+static uint32_t color_at(struct bitmap *, int, int);
+static void set_color_at(struct bitmap *, int, int, uint32_t);
+// Strokes a path with a pen, as GDI does: without smoothing, and by the drawing
+// mode that `SetROP2` set.
+static void pen_stroke(struct dc *d, const struct pen *pen, CGPathRef path) {
+    CGContextSetShouldAntialias(d->cg, false);
+    fill_color(d->cg, pen->color);
+    CGContextSetLineWidth(d->cg, pen->width);
+    CGContextSetMiterLimit(d->cg, d->miter ?: 10);
+    if (d->rop == 13 || d->rop < 1 || d->rop > 16 || !d->bitmap) {
+        CGContextAddPath(d->cg, path);
+        CGContextStrokePath(d->cg);
+        CGContextSetShouldAntialias(d->cg, true);
+        return;
+    }
+    // Which pixels of the bitmap the pen covers, then each one combined.
+    int w = d->bitmap->width, h = d->bitmap->height;
+    CGColorSpaceRef grey = CGColorSpaceCreateDeviceGray();
+    uint8_t *mask = calloc(w, h);
+    CGContextRef cg = CGBitmapContextCreate(mask, w, h, 8, w, grey, kCGImageAlphaNone);
+    CGContextTranslateCTM(cg, 0, h);
+    CGContextScaleCTM(cg, 1, -1);
+    CGContextTranslateCTM(cg, d->origin.x + d->viewport.x, d->origin.y + d->viewport.y);
+    CGContextSetShouldAntialias(cg, false);
+    CGContextSetGrayStrokeColor(cg, 1, 1);
+    CGContextSetLineWidth(cg, pen->width);
+    CGContextAddPath(cg, path);
+    CGContextStrokePath(cg);
+    CGContextRelease(cg), CGColorSpaceRelease(grey);
+    CGContextSetShouldAntialias(d->cg, true);
+    // The bits of a mode less one, by the pen and what is there.
+    int table = d->rop - 1;
+    uint32_t P = (pen->color & 255) << 16 | (pen->color & 0xff00) | (pen->color >> 16 & 255);
+    rect all = intersect(d->limits, (rect){0, 0, w, h});
+    if (d->clipped)
+        all = intersect(all, (rect){d->clip.left + d->origin.x, d->clip.top + d->origin.y, d->clip.right + d->origin.x, d->clip.bottom + d->origin.y});
+    for (int y = all.top; y < all.bottom; y++)
+        for (int x = all.left; x < all.right; x++) {
+            if (!mask[(size_t)y * w + x]) continue;
+            if (d->clipped && d->clip_count > 1 && !inside(d->clip_parts, d->clip_count, x - d->origin.x, y - d->origin.y)) continue;
+            uint32_t D = color_at(d->bitmap, x, y), result = 0;
+            for (int k = 0; k < 4; k++)
+                if (table >> k & 1) result |= (k & 2 ? P : ~P) & (k & 1 ? D : ~D);
+            set_color_at(d->bitmap, x, y, result | 0xff000000);
+        }
+    free(mask);
+}
+// A line leaves out its last point: both ends move half a pixel back.
+static void add_line(CGMutablePathRef p, double x0, double y0, double x1, double y1, int width) {
+    double dx = x1 - x0, dy = y1 - y0, length = hypot(dx, dy);
+    double bx = width <= 1 && length ? dx / length / 2 : 0, by = width <= 1 && length ? dy / length / 2 : 0;
+    CGPathMoveToPoint(p, NULL, x0 + 0.5 - bx, y0 + 0.5 - by);
+    CGPathAddLineToPoint(p, NULL, x1 + 0.5 - bx, y1 + 0.5 - by);
+}
 static void shape(struct dc *d, CGRect r, bool round) {
     uint32_t c;
+    if (d->recording) {
+        if (round) CGPathAddEllipseInRect(d->path, NULL, r);
+        else CGPathAddRect(d->path, NULL, r);
+        return;
+    }
     CGPathRef p = round ? CGPathCreateWithEllipseInRect(r, NULL) : CGPathCreateWithRect(r, NULL);
     if (brush_color(d->brush ?: w_GetStockObject(0), &c)) {
+        CGContextSetShouldAntialias(d->cg, false);
         fill_color(d->cg, c);
         CGContextAddPath(d->cg, p);
         CGContextFillPath(d->cg);
+        CGContextSetShouldAntialias(d->cg, true);
     }
     struct pen *pen = object_of(d->pen ?: w_GetStockObject(7), PEN);
-    if (pen && pen->style != 5) {
-        fill_color(d->cg, pen->color);
-        CGContextSetLineWidth(d->cg, pen->width);
-        CGContextAddPath(d->cg, p);
-        CGContextStrokePath(d->cg);
-    }
+    if (pen && pen->style != 5) pen_stroke(d, pen, p);
     CGPathRelease(p);
 }
 int w_Rectangle(handle dc, int l, int t, int r, int b) {
@@ -761,15 +1038,26 @@ int w_MoveToEx(handle dc, int x, int y, point *old) {
     d->pen_at = (point){x, y};
     return 1;
 }
+// The figure that is recorded goes on from where the pen is.
+static void from_pen(struct dc *d) {
+    CGPoint at = CGPointMake(d->pen_at.x + 0.5, d->pen_at.y + 0.5);
+    if (CGPathIsEmpty(d->path) || !CGPointEqualToPoint(CGPathGetCurrentPoint(d->path), at))
+        CGPathMoveToPoint(d->path, NULL, at.x, at.y);
+}
 int w_LineTo(handle dc, int x, int y) {
     WITH_DC(d, dc);
+    if (d->recording) {
+        from_pen(d);
+        CGPathAddLineToPoint(d->path, NULL, x + 0.5, y + 0.5);
+        d->pen_at = (point){x, y};
+        return 1;
+    }
     struct pen *pen = object_of(d->pen ?: w_GetStockObject(7), PEN);
     if (pen && pen->style != 5) {
-        fill_color(d->cg, pen->color);
-        CGContextSetLineWidth(d->cg, pen->width);
-        CGContextMoveToPoint(d->cg, d->pen_at.x + 0.5, d->pen_at.y + 0.5);
-        CGContextAddLineToPoint(d->cg, x + 0.5, y + 0.5);
-        CGContextStrokePath(d->cg);
+        CGMutablePathRef p = CGPathCreateMutable();
+        add_line(p, d->pen_at.x, d->pen_at.y, x, y, pen->width);
+        pen_stroke(d, pen, p);
+        CGPathRelease(p);
     }
     d->pen_at = (point){x, y};
     return 1;
@@ -781,7 +1069,6 @@ int w_SetPixelV(handle dc, int x, int y, uint32_t c) {
     return 1;
 }
 uint32_t w_SetPixel(handle dc, int x, int y, uint32_t c) { return w_SetPixelV(dc, x, y, c) ? c : -1; }
-static uint32_t color_at(struct bitmap *, int, int);
 uint32_t w_GetPixel(handle dc, int x, int y) {
     struct dc *d = object_of(dc, DC);
     if (!d || !d->bitmap) return -1;
@@ -793,8 +1080,13 @@ uint32_t w_GetPixel(handle dc, int x, int y) {
 
 // ---- Copying ---------------------------------------------------------------
 
+// Whether the source of the copy that is being made has no alpha of its own.
+static _Thread_local bool opaque_source;
 static CGImageRef part_of(struct dc *from, int x, int y, int w, int h) {
-    CGContextRef cg = bitmap_context(from->bitmap);
+    struct bitmap *b = from->bitmap;
+    CGContextRef cg = opaque_source && b->depth == 32
+        ? CGBitmapContextCreate(b->bits, b->width, b->height, 8, b->stride, rgb(), kCGImageAlphaNoneSkipFirst | (uint32_t)kCGBitmapByteOrder32Little)
+        : bitmap_context(b);
     CGImageRef all = CGBitmapContextCreateImage(cg);
     CGContextRelease(cg);
     x += from->origin.x + from->viewport.x, y += from->origin.y + from->viewport.y;
@@ -878,11 +1170,16 @@ static int combine(handle to, int x, int y, int w, int h, handle from, int fx, i
                 int sx = (int)((int64_t)step * abs(fw) / across) + (fw < 0 ? fx + fw + 1 : fx) + s->origin.x + s->viewport.x;
                 bool there = sx >= 0 && sy >= 0 && sx < s->bitmap->width && sy < s->bitmap->height;
                 line[i] = there ? color_at(s->bitmap, sx, sy) : 0;
+                if (s->bitmap->depth == 1 && d->bitmap->depth != 1) {
+                    uint32_t c = line[i] & 0xffffff ? d->back : d->text;
+                    line[i] = 0xff000000 | (c & 255) << 16 | (c & 0xff00) | (c >> 16 & 255);
+                }
             }
         }
         for (int i = 0; i < across; i++) {
             int tx = (w < 0 ? x + w + 1 + i : x + i) + d->origin.x + d->viewport.x;
             if (tx < limits.left || tx >= limits.right) continue;
+            if (d->clipped && d->clip_count > 1 && !inside(d->clip_parts, d->clip_count, tx - d->origin.x, ty - d->origin.y)) continue;
             uint32_t S = s ? line[i] : 0, D = color_at(d->bitmap, tx, ty), result = 0;
             if (keyed && (S & 0xffffff) == key) continue;
             if (table == 0xcc) result = S;
@@ -949,7 +1246,10 @@ int w_StretchBlt(handle to, int x, int y, int w, int h, handle from, int fx, int
     return copy(to, x, y, w, h, from, fx, fy, fw, fh, kCGBlendModeCopy, 1);
 }
 int w_AlphaBlend(handle to, int x, int y, int w, int h, handle from, int fx, int fy, int fw, int fh, uint32_t blend) {
-    return copy(to, x, y, w, h, from, fx, fy, fw, fh, kCGBlendModeNormal, (blend >> 16 & 255) / 255.0);
+    opaque_source = !(blend >> 24 & 1);
+    int r = copy(to, x, y, w, h, from, fx, fy, fw, fh, kCGBlendModeNormal, (blend >> 16 & 255) / 255.0);
+    opaque_source = false;
+    return r;
 }
 
 // ---- Text ------------------------------------------------------------------
@@ -1124,6 +1424,11 @@ int w_DrawTextW(handle dc, const utf16 *from, int count, rect *r, uint32_t flags
 // Fill with the brush and outline with the pen, as `Rectangle` does.
 static void finish_shape(struct dc *d, CGContextRef cg, CGPathRef path, bool fill) {
     uint32_t color;
+    if (d->recording) {
+        CGPathAddPath(d->path, NULL, path);
+        return;
+    }
+    CGContextSetMiterLimit(cg, d->miter ?: 10);
     if (fill && brush_color(d->brush, &color)) {
         fill_color(cg, color);
         CGContextAddPath(cg, path);
@@ -1142,7 +1447,7 @@ static int points(handle dc, const point *at, int n, int kind) {
     struct dc *d = object_of(dc, DC);
     if (!d || n < 2) return 0;
     CGMutablePathRef path = CGPathCreateMutable();
-    double x = d->viewport.x + 0.5, y = d->viewport.y + 0.5;
+    double x = 0.5, y = 0.5;
     CGPathMoveToPoint(path, NULL, at[0].x + x, at[0].y + y);
     if (kind == 'b')
         for (int i = 1; i + 2 < n; i += 3)
@@ -1162,7 +1467,7 @@ int w_PolyBezier(handle dc, const point *at, int n) { return points(dc, at, n, '
 int w_RoundRect(handle dc, int l, int t, int r, int b, int width, int height) {
     struct dc *d = object_of(dc, DC);
     if (!d || r <= l || b <= t) return 0;
-    CGRect box = CGRectMake(l + d->viewport.x + 0.5, t + d->viewport.y + 0.5, r - l - 1, b - t - 1);
+    CGRect box = CGRectMake(l + 0.5, t + 0.5, r - l - 1, b - t - 1);
     CGPathRef path = CGPathCreateWithRoundedRect(box, MIN(width / 2.0, box.size.width / 2), MIN(height / 2.0, box.size.height / 2), NULL);
     CGContextRef cg = independent_context(d);
     finish_shape(d, cg, path, true);
@@ -1175,10 +1480,16 @@ int w_RoundRect(handle dc, int l, int t, int r, int b, int width, int height) {
 
 static struct saved { handle dc; struct dc state; } saved[32];
 static int saved_count;
+// A list of a clip, which only one of more than a rectangle has.
+static rect *copy_parts(const rect *parts, int n) {
+    return n > 1 ? memcpy(malloc(n * sizeof *parts), parts, n * sizeof *parts) : NULL;
+}
 int w_SaveDC(handle dc) {
     struct dc *d = object_of(dc, DC);
     if (!d || saved_count == 32) return 0;
+    CGPathRetain(d->clip_path);
     saved[saved_count++] = (struct saved){dc, *d};
+    saved[saved_count - 1].state.clip_parts = copy_parts(d->clip_parts, d->clip_count);
     return saved_count;
 }
 int w_RestoreDC(handle dc, int level) {
@@ -1190,8 +1501,17 @@ int w_RestoreDC(handle dc, int level) {
     d->window_origin = s.window_origin, d->viewport_origin = s.viewport_origin, d->align = s.align, d->pen_at = s.pen_at;
     d->rop = s.rop, d->fill = s.fill, d->stretch = s.stretch, d->palette = s.palette;
     d->text = s.text, d->back = s.back, d->mode = s.mode;
-    d->clipped = s.clipped, d->clip = s.clip;
-    saved_count = level - 1;
+    d->clipped = s.clipped, d->clip = s.clip, d->clip_count = s.clip_count;
+    free(d->clip_parts);
+    d->clip_parts = copy_parts(s.clip_parts, s.clip_count);
+    d->world = s.world, d->miter = s.miter, d->clockwise = s.clockwise;
+    CGPathRelease(d->clip_path);
+    d->clip_path = CGPathRetain(s.clip_path);
+    while (saved_count >= level) {
+        saved_count--;
+        CGPathRelease(saved[saved_count].state.clip_path);
+        free(saved[saved_count].state.clip_parts);
+    }
     renew(d);
     return 1;
 }
@@ -1204,11 +1524,25 @@ handle w_CreatePatternBrush(handle bitmap) { return new_brush(0x808080, false); 
 handle w_ExtCreatePen(uint32_t style, uint32_t width, const uint32_t *brush, uint32_t count, const void *dashes) {
     return w_CreatePen(style & 15, width, brush[1]);
 }
-handle w_CreateRoundRectRgn(int l, int t, int r, int b, int width, int height) { return w_CreateRectRgn(l, t, r, b); }
-int w_FillRgn(handle dc, handle region, handle brush) {
-    rect r;
-    return w_GetRgnBox(region, &r) ? w_FillRect(dc, &r, brush) : 0;
+static handle region_from(CGPathRef p, bool winding) {
+    handle h = new_region(region_of_path(p, winding));
+    CGPathRelease(p);
+    return h;
 }
+handle w_CreateRoundRectRgn(int l, int t, int r, int b, int width, int height) {
+    CGRect box = CGRectStandardize(CGRectMake(l, t, r - l, b - t));
+    double w = MIN(abs(width), box.size.width) / 2, h = MIN(abs(height), box.size.height) / 2;
+    return region_from(CGPathCreateWithRoundedRect(box, w, h, NULL), true);
+}
+handle w_CreateEllipticRgn(int l, int t, int r, int b) {
+    return region_from(CGPathCreateWithEllipseInRect(CGRectStandardize(CGRectMake(l, t, r - l, b - t)), NULL), true);
+}
+handle w_CreateEllipticRgnIndirect(const rect *r) { return w_CreateEllipticRgn(r->left, r->top, r->right, r->bottom); }
+static int fill_parts(handle dc, const struct region *r, handle brush) {
+    for (int i = 0; r && i < r->n; i++) w_FillRect(dc, &r->parts[i], brush);
+    return r != NULL;
+}
+int w_FillRgn(handle dc, handle region, handle brush) { return fill_parts(dc, object_of(region, REGION), brush); }
 
 // ---- Bits ------------------------------------------------------------------
 
@@ -1410,99 +1744,112 @@ handle w_CreateDCW(const void *driver, const void *device, const void *port, con
 // ---- More of regions ------------------------------------------------------------
 
 int w_SetRectRgn(handle h, int l, int t, int r, int b) {
-    rect *o = object_of(h, REGION);
-    if (o) *o = (rect){l, t, r, b};
+    struct region *o = object_of(h, REGION);
+    if (o) set_region(o, rectangle((rect){MIN(l, r), MIN(t, b), MAX(l, r), MAX(t, b)}));
     return o != NULL;
 }
-static rect joined(rect a, rect b) {
-    if (complexity(a) == 1) return b;
-    if (complexity(b) == 1) return a;
-    return (rect){MIN(a.left, b.left), MIN(a.top, b.top), MAX(a.right, b.right), MAX(a.bottom, b.bottom)};
-}
-// What is left of `a`, if that is a rectangle, or else all of it.
-static rect without(rect a, rect b) {
-    b = intersect(a, b);
-    if (complexity(b) == 1) return a;
-    bool wide = b.left == a.left && b.right == a.right, high = b.top == a.top && b.bottom == a.bottom;
-    if (wide && high) return (rect){0};
-    if (wide && b.top == a.top) a.top = b.bottom;
-    else if (wide && b.bottom == a.bottom) a.bottom = b.top;
-    else if (high && b.left == a.left) a.left = b.right;
-    else if (high && b.right == a.right) a.right = b.left;
-    return a;
-}
-static rect combined(rect a, rect b, int how) {
-    return how == 1 ? intersect(a, b) : how == 2 || how == 3 ? joined(a, b) : how == 4 ? without(a, b) : a;
-}
+// RGN_AND, RGN_OR, RGN_XOR, RGN_DIFF and RGN_COPY.
 int w_CombineRgn(handle to, handle one, handle two, int how) {
-    rect *t = object_of(to, REGION), *a = object_of(one, REGION), *b = object_of(two, REGION);
-    if (!t || !a || (!b && how != 5)) return 0;
-    *t = combined(*a, b ? *b : *a, how);
-    return complexity(*t);
+    struct region *t = object_of(to, REGION), *a = object_of(one, REGION), *b = object_of(two, REGION);
+    if (!t || !a || (!b && how != 5) || how < 1 || how > 5) return 0;
+    set_region(t, how == 5 ? region_of(a->parts, a->n, NULL, 0, 2) : region_of(a->parts, a->n, b->parts, b->n, how));
+    return kind_of_region(t);
 }
 int w_ExtSelectClipRgn(handle dc, handle region, int how) {
     WITH_DC(d, dc);
-    rect *r = object_of(region, REGION);
+    struct region *r = object_of(region, REGION);
     if (!r) return how == 5 ? w_SelectClipRgn(dc, 0) : 0;
-    rect all = {-0x8000, -0x8000, 0x7fff, 0x7fff}, old = d->clipped ? d->clip : all;
-    d->clip = how == 5 ? *r : combined(old, *r, how);
-    d->clipped = true;
-    renew(d);
-    return complexity(d->clip);
+    return clip_with(d, r->parts, r->n, how);
 }
 int w_ExcludeClipRect(handle dc, int l, int t, int r, int b) {
     WITH_DC(d, dc);
-    rect old = d->clipped ? d->clip : (rect){-d->origin.x, -d->origin.y, d->bitmap->width - d->origin.x, d->bitmap->height - d->origin.y};
-    d->clip = without(old, (rect){l + d->viewport.x, t + d->viewport.y, r + d->viewport.x, b + d->viewport.y});
-    d->clipped = true;
-    renew(d);
-    return complexity(d->clip);
+    rect with = {l + d->viewport.x, t + d->viewport.y, r + d->viewport.x, b + d->viewport.y};
+    // With nothing that clips, all of the bitmap does.
+    if (!d->clipped) {
+        d->clipped = true, d->clip_count = 0;
+        d->clip = (rect){-d->origin.x, -d->origin.y, d->bitmap->width - d->origin.x, d->bitmap->height - d->origin.y};
+    }
+    return clip_with(d, &with, complexity(with) == 2, 4);
 }
 int w_OffsetClipRgn(handle dc, int x, int y) {
     WITH_DC(d, dc);
-    d->clip = (rect){d->clip.left + x, d->clip.top + y, d->clip.right + x, d->clip.bottom + y};
+    for (int i = 0; i < d->clip_count && d->clip_parts; i++) offset(&d->clip_parts[i], x, y);
+    offset(&d->clip, x, y);
     renew(d);
-    return complexity(d->clip);
+    return d->clip_count > 1 ? 3 : complexity(d->clip);
 }
 int w_EqualRgn(handle one, handle two) {
-    rect *a = object_of(one, REGION), *b = object_of(two, REGION);
-    return a && b && !memcmp(a, b, sizeof *a);
+    struct region *a = object_of(one, REGION), *b = object_of(two, REGION);
+    return a && b && a->n == b->n && (!a->n || !memcmp(a->parts, b->parts, a->n * sizeof *a->parts));
 }
-static bool holds(const rect *r, int x, int y) { return r && x >= r->left && x < r->right && y >= r->top && y < r->bottom; }
-int w_PtInRegion(handle h, int x, int y) { return holds(object_of(h, REGION), x, y); }
+int w_PtInRegion(handle h, int x, int y) {
+    struct region *r = object_of(h, REGION);
+    return r && inside(r->parts, r->n, x, y);
+}
+static bool touches(const rect *parts, int n, rect with) {
+    for (int i = 0; i < n; i++)
+        if (complexity(intersect(parts[i], with)) == 2) return true;
+    return false;
+}
 int w_RectInRegion(handle h, const rect *r) {
-    rect *o = object_of(h, REGION);
-    return o && complexity(intersect(*o, *r)) == 2;
+    struct region *o = object_of(h, REGION);
+    return o && touches(o->parts, o->n, *r);
+}
+// Whether what a program names is within what clips.
+static bool clip_touches(struct dc *d, rect with) {
+    if (!d->clipped || d->clip_count <= 1) return true;
+    offset(&with, d->viewport.x, d->viewport.y);
+    return touches(d->clip_parts, d->clip_count, with);
 }
 int w_PtVisible(handle dc, int x, int y) {
     rect r;
-    return w_GetClipBox(dc, &r) && holds(&r, x, y);
+    if (!w_GetClipBox(dc, &r)) return 0;
+    return x >= r.left && x < r.right && y >= r.top && y < r.bottom && clip_touches(object_of(dc, DC), (rect){x, y, x + 1, y + 1});
 }
 int w_RectVisible(handle dc, const rect *r) {
     rect c;
-    return w_GetClipBox(dc, &c) && complexity(intersect(c, *r)) == 2;
+    return w_GetClipBox(dc, &c) && complexity(intersect(c, *r)) == 2 && clip_touches(object_of(dc, DC), *r);
 }
 int w_PaintRgn(handle dc, handle region) {
     struct dc *d = object_of(dc, DC);
     return d ? w_FillRgn(dc, region, d->brush ?: w_GetStockObject(0)) : 0;
 }
+// What is within `width` or `height` of the edge.
 int w_FrameRgn(handle dc, handle region, handle brush, int width, int height) {
-    rect r;
-    if (!w_GetRgnBox(region, &r)) return 0;
-    rect edges[4] = {{r.left, r.top, r.right, r.top + height}, {r.left, r.bottom - height, r.right, r.bottom},
-                     {r.left, r.top, r.left + width, r.bottom}, {r.right - width, r.top, r.right, r.bottom}};
-    for (int i = 0; i < 4; i++) w_FillRect(dc, &edges[i], brush);
+    struct region *r = object_of(region, REGION);
+    if (!r) return 0;
+    struct region within = region_of(r->parts, r->n, NULL, 0, 2);
+    int by[4][2] = {{width, 0}, {-width, 0}, {0, height}, {0, -height}};
+    rect *moved = malloc((r->n + 1) * sizeof *moved);
+    for (int k = 0; k < 4; k++) {
+        for (int i = 0; i < r->n; i++) moved[i] = r->parts[i], offset(&moved[i], by[k][0], by[k][1]);
+        set_region(&within, region_of(within.parts, within.n, moved, r->n, 1));
+    }
+    free(moved);
+    struct region edge = region_of(r->parts, r->n, within.parts, within.n, 4);
+    fill_parts(dc, &edge, brush);
+    free(edge.parts), free(within.parts);
     return 1;
 }
 int w_InvertRgn(handle dc, handle region) {
-    rect r;
-    return w_GetRgnBox(region, &r) ? w_PatBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x550009) : 0;
+    struct region *r = object_of(region, REGION);
+    for (int i = 0; r && i < r->n; i++)
+        w_PatBlt(dc, r->parts[i].left, r->parts[i].top, r->parts[i].right - r->parts[i].left, r->parts[i].bottom - r->parts[i].top, 0x550009);
+    return r != NULL;
 }
-handle w_CreatePolygonRgn(const point *p, int n, int mode) {
-    rect r = {0x7fffffff, 0x7fffffff, -0x7fffffff, -0x7fffffff};
-    for (int i = 0; i < n; i++) r = (rect){MIN(r.left, p[i].x), MIN(r.top, p[i].y), MAX(r.right, p[i].x), MAX(r.bottom, p[i].y)};
-    return n > 0 ? w_CreateRectRgnIndirect(&r) : 0;
+static CGPathRef polygons(const point *p, const int *counts, int n) {
+    CGMutablePathRef path = CGPathCreateMutable();
+    for (int i = 0; i < n; p += counts[i], i++) {
+        for (int k = 0; k < counts[i]; k++) {
+            if (k) CGPathAddLineToPoint(path, NULL, p[k].x, p[k].y);
+            else CGPathMoveToPoint(path, NULL, p[k].x, p[k].y);
+        }
+        CGPathCloseSubpath(path);
+    }
+    return path;
 }
+// The mode is ALTERNATE (1) or WINDING.
+handle w_CreatePolygonRgn(const point *p, int n, int mode) { return n > 0 ? region_from(polygons(p, &n, 1), mode != 1) : 0; }
 
 // ---- More shapes ---------------------------------------------------------------
 
@@ -1517,7 +1864,14 @@ static int part_of_ellipse(handle dc, int l, int t, int r, int b, int x1, int y1
     CGAffineTransform m = CGAffineTransformMake(w, 0, 0, h, x, y);
     if (how == 'p') CGPathMoveToPoint(path, NULL, x, y);
     if (how == 't') CGPathMoveToPoint(path, NULL, d->pen_at.x + 0.5, d->pen_at.y + 0.5);
-    CGPathAddArc(path, &m, 0, 0, 1, from, to, true);
+    if (how == 't' && d->recording) {
+        from_pen(d);
+        CGPathAddArc(d->path, &m, 0, 0, 1, from, to, !d->clockwise);
+        d->pen_at = (point){x + w * cos(to), y + h * sin(to)};
+        CGPathRelease(path);
+        return 1;
+    }
+    CGPathAddArc(path, &m, 0, 0, 1, from, to, !d->clockwise);
     if (how == 'p' || how == 'c') CGPathCloseSubpath(path);
     if (how == 't') d->pen_at = (point){x + w * cos(to), y + h * sin(to)};
     finish_shape(d, d->cg, path, how == 'p' || how == 'c');
@@ -1531,6 +1885,14 @@ int w_Pie(handle dc, int l, int t, int r, int b, int x1, int y1, int x2, int y2)
 static int points_from_here(handle dc, const point *at, int n, int kind) {
     struct dc *d = object_of(dc, DC);
     if (!d || n < 1) return 0;
+    if (d->recording) {
+        from_pen(d);
+        for (int i = 0; kind == 'b' && i + 2 < n; i += 3)
+            CGPathAddCurveToPoint(d->path, NULL, at[i].x + 0.5, at[i].y + 0.5, at[i + 1].x + 0.5, at[i + 1].y + 0.5, at[i + 2].x + 0.5, at[i + 2].y + 0.5);
+        for (int i = 0; kind != 'b' && i < n; i++) CGPathAddLineToPoint(d->path, NULL, at[i].x + 0.5, at[i].y + 0.5);
+        d->pen_at = at[n - 1];
+        return 1;
+    }
     point *all = malloc((n + 1) * sizeof *all);
     all[0] = d->pen_at;
     memcpy(all + 1, at, n * sizeof *all);
@@ -1589,7 +1951,7 @@ int w_ExtFloodFill(handle dc, int x, int y, uint32_t color, uint32_t how) {
     brush_color(d->brush ?: w_GetStockObject(0), &brush);
     brush = 0xff000000 | (brush & 255) << 16 | (brush & 0xff00) | (brush >> 16 & 255);
     // 0 fills up to the colour, 1 what has the colour.
-#define FILLS(x, y) (holds(&limits, x, y) && !seen[(size_t)(y) * b->width + (x)] && ((color_at(b, x, y) & 0xffffff) == wanted) == (how != 0))
+#define FILLS(x, y) (inside(&limits, 1, x, y) && !seen[(size_t)(y) * b->width + (x)] && ((color_at(b, x, y) & 0xffffff) == wanted) == (how != 0))
     uint8_t *seen = calloc((size_t)b->width * b->height ?: 1, 1);
     point *stack = malloc(sizeof *stack * 64);
     size_t used = 0, room = 64;
@@ -1920,6 +2282,406 @@ int w_AddFontResourceA(const char *file) {
     int r = w_AddFontResourceW(w);
     free(w);
     return r;
+}
+
+// ---- Paths ---------------------------------------------------------------------
+
+int w_BeginPath(handle dc) {
+    struct dc *d = object_of(dc, DC);
+    if (!d) return 0;
+    CGPathRelease(d->path);
+    d->path = CGPathCreateMutable();
+    d->recording = true;
+    return 1;
+}
+int w_EndPath(handle dc) {
+    struct dc *d = object_of(dc, DC);
+    if (!d || !d->recording) return 0;
+    d->recording = false;
+    return 1;
+}
+int w_AbortPath(handle dc) {
+    struct dc *d = object_of(dc, DC);
+    if (!d) return 0;
+    CGPathRelease(d->path);
+    d->path = NULL;
+    d->recording = false;
+    return 1;
+}
+int w_CloseFigure(handle dc) {
+    struct dc *d = object_of(dc, DC);
+    if (!d || !d->recording || CGPathIsEmpty(d->path)) return 0;
+    CGPathCloseSubpath(d->path);
+    return 1;
+}
+static int draw_path(handle dc, bool fill, bool edge) {
+    WITH_DC(d, dc);
+    if (!d->path || d->recording) return 0;
+    uint32_t color;
+    if (fill && brush_color(d->brush ?: w_GetStockObject(0), &color)) {
+        fill_color(d->cg, color);
+        CGContextAddPath(d->cg, d->path);
+        if (d->fill == 2) CGContextFillPath(d->cg);
+        else CGContextEOFillPath(d->cg);
+    }
+    struct pen *p = object_of(d->pen ?: w_GetStockObject(7), PEN);
+    if (edge && p && p->style != 5) {
+        fill_color(d->cg, p->color);
+        CGContextSetLineWidth(d->cg, p->width);
+        CGContextSetMiterLimit(d->cg, d->miter ?: 10);
+        CGContextAddPath(d->cg, d->path);
+        CGContextStrokePath(d->cg);
+    }
+    CGPathRelease(d->path);
+    d->path = NULL;
+    return 1;
+}
+int w_StrokePath(handle dc) { return draw_path(dc, false, true); }
+int w_FillPath(handle dc) { return draw_path(dc, true, false); }
+int w_StrokeAndFillPath(handle dc) { return draw_path(dc, true, true); }
+// Regions are rectangles here: the one around the path.
+static rect around(CGPathRef path) {
+    CGRect r = CGPathGetPathBoundingBox(path);
+    return (rect){floor(r.origin.x), floor(r.origin.y), floor(CGRectGetMaxX(r)), floor(CGRectGetMaxY(r))};
+}
+handle w_PathToRegion(handle dc) {
+    struct dc *d = object_of(dc, DC);
+    if (!d || !d->path || d->recording) return 0;
+    handle made = region_from(d->path, d->fill != 1);
+    d->path = NULL;
+    return made;
+}
+// The clip is as fine as the path when it replaces or narrows what there is.
+int w_SelectClipPath(handle dc, int how) {
+    WITH_DC(d, dc);
+    if (!d->path || d->recording) return 0;
+    CGPathRelease(d->clip_path);
+    d->clip_path = NULL;
+    if (how == 5) d->clipped = false;
+    if (how == 1 || how == 5) d->clip_path = d->path;
+    else {
+        struct region r = region_of_path(d->path, d->fill != 1);
+        for (int i = 0; i < r.n; i++) offset(&r.parts[i], d->viewport.x, d->viewport.y);
+        clip_with(d, r.parts, r.n, how);
+        free(r.parts);
+        CGPathRelease(d->path);
+    }
+    d->path = NULL;
+    renew(d);
+    return 2;
+}
+int w_GetPath(handle dc, point *to, uint8_t *types, int room) {
+    struct dc *d = object_of(dc, DC);
+    if (!d || !d->path || d->recording) return -1;
+    __block int n = 0;
+    void (^add)(CGPoint, int, bool) = ^(CGPoint at, int type, bool store) {
+        if (store) to[n] = (point){floor(at.x), floor(at.y)}, types[n] = type;
+        n++;
+    };
+    for (int store = 0; store < 2; store++) {
+        n = 0;
+        CGPathApplyWithBlock(d->path, ^(const CGPathElement *e) {
+            switch (e->type) {
+            case kCGPathElementMoveToPoint: add(e->points[0], 6, store); break;
+            case kCGPathElementAddLineToPoint: add(e->points[0], 2, store); break;
+            case kCGPathElementAddCurveToPoint:
+                for (int i = 0; i < 3; i++) add(e->points[i], 4, store);
+                break;
+            case kCGPathElementCloseSubpath:
+                if (store && n) types[n - 1] |= 1;
+                break;
+            default: break;
+            }
+        });
+        if (!store && (!room || room < n)) return !room ? n : -1;
+    }
+    return n;
+}
+int w_PolyDraw(handle dc, const point *at, const uint8_t *types, uint32_t count) {
+    point start = {0};
+    for (uint32_t i = 0; i < count; i++) {
+        switch (types[i] & 6) {
+        case 6: w_MoveToEx(dc, at[i].x, at[i].y, NULL), start = at[i]; break;
+        case 4:
+            if (i + 2 >= count) return 0;
+            w_PolyBezierTo(dc, at + i, 3), i += 2;
+            break;
+        default: w_LineTo(dc, at[i].x, at[i].y); break;
+        }
+        if (types[i] & 1) w_LineTo(dc, start.x, start.y);
+    }
+    return 1;
+}
+int w_AngleArc(handle dc, int x, int y, uint32_t radius, float start, float sweep) {
+    WITH_DC(d, dc);
+    CGMutablePathRef path = d->recording ? d->path : CGPathCreateMutable();
+    if (d->recording) from_pen(d);
+    else CGPathMoveToPoint(path, NULL, d->pen_at.x + 0.5, d->pen_at.y + 0.5);
+    CGPathAddRelativeArc(path, NULL, x + 0.5, y + 0.5, radius, -start * M_PI / 180, -sweep * M_PI / 180);
+    CGPoint end = CGPathGetCurrentPoint(path);
+    d->pen_at = (point){floor(end.x), floor(end.y)};
+    if (!d->recording) {
+        finish_shape(d, d->cg, path, false);
+        CGPathRelease(path);
+    }
+    return 1;
+}
+int w_SetArcDirection(handle dc, int direction) {
+    struct dc *d = object_of(dc, DC);
+    if (!d || (direction != 1 && direction != 2)) return 0;
+    int old = d->clockwise ? 2 : 1;
+    d->clockwise = direction == 2;
+    return old;
+}
+int w_GetArcDirection(handle dc) {
+    struct dc *d = object_of(dc, DC);
+    return d ? (d->clockwise ? 2 : 1) : 0;
+}
+int w_SetMiterLimit(handle dc, float limit, float *old) {
+    struct dc *d = object_of(dc, DC);
+    if (!d || limit < 1) return 0;
+    if (old) *old = d->miter ?: 10;
+    d->miter = limit;
+    return 1;
+}
+
+// ---- Transforms ----------------------------------------------------------------
+
+// XFORM is six floats in the order of an affine transform's parts.
+static CGAffineTransform transform_of(const float *f) { return CGAffineTransformMake(f[0], f[1], f[2], f[3], f[4], f[5]); }
+int w_SetWorldTransform(handle dc, const float *f) {
+    struct dc *d = object_of(dc, DC);
+    if (!d || !f || f[0] * f[3] == f[1] * f[2]) return 0;
+    d->world = transform_of(f);
+    renew(d);
+    return 1;
+}
+int w_GetWorldTransform(handle dc, float *to) {
+    struct dc *d = object_of(dc, DC);
+    if (!d || !to) return 0;
+    CGAffineTransform m = d->world;
+    float all[] = {m.a, m.b, m.c, m.d, m.tx, m.ty};
+    memcpy(to, all, sizeof all);
+    return 1;
+}
+int w_ModifyWorldTransform(handle dc, const float *f, uint32_t how) {
+    struct dc *d = object_of(dc, DC);
+    if (!d || (how != 1 && !f)) return 0;
+    d->world = how == 1 ? CGAffineTransformIdentity
+             : how == 2 ? CGAffineTransformConcat(transform_of(f), d->world)
+             : how == 3 ? CGAffineTransformConcat(d->world, transform_of(f)) : transform_of(f);
+    renew(d);
+    return 1;
+}
+int w_set_extent_by(handle dc, int x, int y, point *old) { return w_set_extent(dc, 1 + x, 1 + y, old); }
+int w_scale_extent(handle dc, int a, int b, int c, int e, point *old) { return w_set_extent(dc, a / (b ?: 1), c / (e ?: 1), old); }
+int w_ScaleWindowOrgEx(handle dc, int a, int b, int c, int e, point *old) {
+    struct dc *d = object_of(dc, DC);
+    return d && b && e ? w_SetWindowOrgEx(dc, d->window_origin.x * a / b, d->window_origin.y * c / e, old) : 0;
+}
+int w_ScaleViewportOrgEx(handle dc, int a, int b, int c, int e, point *old) {
+    struct dc *d = object_of(dc, DC);
+    return d && b && e ? w_SetViewportOrgEx(dc, d->viewport_origin.x * a / b, d->viewport_origin.y * c / e, old) : 0;
+}
+
+// ---- Regions from and as data --------------------------------------------------
+
+handle w_CreatePolyPolygonRgn(const point *p, const int *counts, int n, int mode) {
+    return n > 0 ? region_from(polygons(p, counts, n), mode != 1) : 0;
+}
+// RGNDATA: a header of 32 bytes and then the rectangles.
+int w_GetRegionData(handle h, uint32_t size, uint32_t *to) {
+    struct region *r = object_of(h, REGION);
+    if (!r) return 0;
+    int need = 32 + 16 * r->n;
+    if (!to) return need;
+    if (size < (uint32_t)need) return 0;
+    uint32_t header[4] = {32, 1, r->n, 16 * r->n};
+    memcpy(to, header, sizeof header);
+    memcpy(to + 4, &r->box, sizeof r->box);
+    if (r->n) memcpy(to + 8, r->parts, r->n * sizeof *r->parts);
+    return need;
+}
+handle w_ExtCreateRegion(const float *transform, uint32_t size, const uint32_t *data) {
+    if (!data || data[0] != 32) return 0;
+    rect *parts = malloc((data[2] + 1) * sizeof *parts);
+    memcpy(parts, data + 8, data[2] * sizeof *parts);
+    for (uint32_t i = 0; transform && i < data[2]; i++) {
+        CGRect to = CGRectApplyAffineTransform(cg_rect(parts[i]), transform_of(transform));
+        parts[i] = (rect){to.origin.x, to.origin.y, CGRectGetMaxX(to), CGRectGetMaxY(to)};
+    }
+    struct region made = region_of(parts, data[2], NULL, 0, 2);
+    free(parts);
+    return new_region(made);
+}
+
+// ---- Slanted and scrolled copies -----------------------------------------------
+
+// The source's corners go to the first three points: upper left, upper right and
+// lower left.
+int w_PlgBlt(handle to, const point *at, handle from, int x, int y, int w, int h, handle mask, int mx, int my) {
+    WITH_DC(d, to);
+    struct dc *s = object_of(from, DC);
+    if (!s || !s->bitmap || w <= 0 || h <= 0) return 0;
+    CGImageRef image = part_of(s, x, y, w, h);
+    if (!image) return 0;
+    CGContextSaveGState(d->cg);
+    CGContextConcatCTM(d->cg, CGAffineTransformMake((double)(at[1].x - at[0].x) / w, (double)(at[1].y - at[0].y) / w,
+                                                    (double)(at[2].x - at[0].x) / h, (double)(at[2].y - at[0].y) / h, at[0].x, at[0].y));
+    CGContextTranslateCTM(d->cg, 0, h);
+    CGContextScaleCTM(d->cg, 1, -1);
+    CGContextDrawImage(d->cg, CGRectMake(0, 0, w, h), image);
+    CGContextRestoreGState(d->cg);
+    CGImageRelease(image);
+    return 1;
+}
+int w_ScrollDC(handle dc, int x, int y, const rect *area, const rect *clip, handle region, rect *updated) {
+    WITH_DC(d, dc);
+    rect whole;
+    if (!area) w_GetClipBox(dc, &whole), area = &whole;
+    rect moved = intersect((rect){area->left + x, area->top + y, area->right + x, area->bottom + y}, clip ? *clip : *area);
+    if (complexity(moved) == 2) w_BitBlt(dc, moved.left, moved.top, moved.right - moved.left, moved.bottom - moved.top, dc, moved.left - x, moved.top - y, 0xcc0020);
+    struct region bare = region_of(area, 1, &moved, complexity(moved) == 2, 4);
+    if (updated) *updated = bare.box;
+    struct region *to = object_of(region, REGION);
+    if (to) set_region(to, bare);
+    else free(bare.parts);
+    return 1;
+}
+
+// ---- Text by the numbers of glyphs ---------------------------------------------
+
+int w_DrawTextExA(handle dc, const char *s, int n, rect *area, uint32_t flags, const void *more) { return w_DrawTextA(dc, s, n, area, flags); }
+int w_DrawTextExW(handle dc, const utf16 *s, int n, rect *area, uint32_t flags, const void *more) { return w_DrawTextW(dc, s, n, area, flags); }
+static int advance_of(struct dc *d, CGGlyph g) { return lround(CTFontGetAdvancesForGlyphs(font_of(d), kCTFontOrientationHorizontal, &g, NULL, 1)); }
+int w_GetCharABCWidthsI(handle dc, uint32_t first, uint32_t count, const uint16_t *which, int *to) {
+    WITH_DC(d, dc);
+    for (uint32_t i = 0; i < count && i < 0x10000; i++, to += 3) {
+        CGGlyph g = which ? which[i] : first + i;
+        CGRect box = CTFontGetBoundingRectsForGlyphs(font_of(d), kCTFontOrientationHorizontal, &g, NULL, 1);
+        int left = floor(box.origin.x), width = ceil(CGRectGetMaxX(box)) - left;
+        to[0] = left, to[1] = width, to[2] = advance_of(d, g) - left - width;
+    }
+    return 1;
+}
+int w_GetCharWidthI(handle dc, uint32_t first, uint32_t count, const uint16_t *which, int *to) {
+    WITH_DC(d, dc);
+    for (uint32_t i = 0; i < count && i < 0x10000; i++) to[i] = advance_of(d, which ? which[i] : first + i);
+    return 1;
+}
+int w_GetTextExtentExPointI(handle dc, const uint16_t *glyphs, int n, int room, int *fits, int *widths, point *size) {
+    WITH_DC(d, dc);
+    int along = 0, count = 0;
+    for (int i = 0; i < n; i++) {
+        along += advance_of(d, glyphs[i]);
+        if (along <= room || !fits) {
+            if (widths) widths[count] = along;
+            count++;
+        }
+    }
+    if (fits) *fits = count;
+    *size = (point){along, height_of(d)};
+    return 1;
+}
+int w_GetTextExtentPointI(handle dc, const uint16_t *glyphs, int n, point *size) { return w_GetTextExtentExPointI(dc, glyphs, n, 0, NULL, NULL, size); }
+// GCP_RESULTSW: the string, its order, how far each moves, the caret, the
+// classes and the glyphs, then how many there are room for.
+struct placement { uint32_t size; stored text, order, distances, caret, classes, glyphs; uint32_t room; int fit; };
+int w_GetCharacterPlacementW(handle dc, const utf16 *s, int count, int extent, struct placement *to, uint32_t flags) {
+    WITH_DC(d, dc);
+    uint32_t n = count > 0 ? count : 0;
+    if (to && n > to->room) n = to->room;
+    int along = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        CGGlyph g = 0;
+        CTFontGetGlyphsForCharacters(font_of(d), s + i, &g, 1);
+        int advance = advance_of(d, g);
+        if (to && to->text) ((utf16 *)unstored(to->text))[i] = s[i];
+        if (to && to->order) ((uint32_t *)unstored(to->order))[i] = i;
+        if (to && to->distances) ((int *)unstored(to->distances))[i] = advance;
+        if (to && to->caret) ((int *)unstored(to->caret))[i] = along;
+        if (to && to->glyphs) ((uint16_t *)unstored(to->glyphs))[i] = g;
+        along += advance;
+    }
+    if (to) to->room = n, to->fit = n;
+    return height_of(d) << 16 | (along & 0xffff);
+}
+// Latin: of a GLYPHSET, its size, flags, count, and where each run starts and
+// how long it is.
+int w_GetFontUnicodeRanges(handle dc, uint8_t *to) {
+    static const uint16_t runs[] = {0x20, 95, 0xa0, 96, 0x100, 0x180};
+    uint32_t head[4] = {28, 0, 95 + 96 + 0x180, 3};
+    if (to) memcpy(to, head, sizeof head), memcpy(to + 16, runs, sizeof runs);
+    return 28;
+}
+
+// ---- Uniscribe -----------------------------------------------------------------
+// Text from left to right only: one run, a glyph for each character, which has
+// the character's number. D3DX's fonts are drawn through this.
+
+int w_ScriptItemize(const utf16 *s, int count, int most, const void *control, const void *state, int *items, int *n) {
+    // The run, and where it ends.
+    int made[4] = {0, 0, count, 0};
+    memcpy(items, made, sizeof made);
+    if (n) *n = 1;
+    return 0;
+}
+int w_ScriptShape(handle dc, uint32_t *cache, const utf16 *s, int count, int most, const void *analysis, uint16_t *glyphs,
+                  uint16_t *clusters, uint16_t *attributes, int *n) {
+    if (count > most) return 0x8007000e;
+    if (dc && cache) *cache = (uint32_t)dc;
+    // Each begins a cluster.
+    for (int i = 0; i < count; i++) glyphs[i] = s[i], clusters[i] = i, attributes[i] = 0x10;
+    *n = count;
+    return 0;
+}
+int w_ScriptPlace(handle dc, uint32_t *cache, const utf16 *glyphs, int count, const void *attributes, const void *analysis,
+                  int *advances, uint64_t *offsets, int *abc) {
+    if (!dc && cache) dc = *cache;
+    struct dc *d = object_of(dc, DC);
+    // E_PENDING: it asks again with a device.
+    if (!d) return 0x8000000a;
+    if (cache) *cache = (uint32_t)dc;
+    int sum = 0;
+    for (int i = 0; i < count; i++) sum += advances[i] = width_of(d, glyphs + i, 1), offsets[i] = 0;
+    if (abc) abc[0] = 0, abc[1] = sum, abc[2] = 0;
+    return 0;
+}
+int w_ScriptTextOut(handle dc, void *cache, int x, int y, uint32_t options, const rect *area, const void *analysis, const void *reserved,
+                    int length, const utf16 *glyphs, int count, const int *advances, const int *justified, const void *offsets) {
+    w_ExtTextOutW(dc, x, y, options, area, glyphs, count, justified ?: advances);
+    return 0;
+}
+int w_ScriptBreak(const utf16 *s, int count, const void *analysis, uint8_t *to) {
+    bool spaced = false;
+    for (int i = 0; i < count; i++) {
+        bool space = s[i] == 32, word = spaced && !space;
+        // May break before, is white space, and may stop at the character and
+        // at the word.
+        to[i] = word | space << 1 | 4 | word << 3;
+        spaced = space;
+    }
+    return 0;
+}
+// One script, with nothing to say of it.
+int w_ScriptGetProperties(stored *to, int *count) {
+    static stored *all;
+    // One address, of the two words of nothing that follow it.
+    if (!all) all = calloc(1, sizeof *all + 8), all[0] = as_stored(all + 1);
+    if (to) *to = as_stored(all);
+    if (count) *count = 1;
+    return 0;
+}
+// The glyphs that are blank, missing, wrong and a stretcher, and its width.
+int w_ScriptGetFontProperties(handle dc, void *cache, uint8_t *to) {
+    uint16_t glyphs[4] = {32, 0, 0, 32};
+    memcpy(to + 4, glyphs, sizeof glyphs);
+    memset(to + 12, 0, 4);
+    return 0;
+}
+int w_ScriptFreeCache(uint32_t *cache) {
+    if (cache) *cache = 0;
+    return 0;
 }
 
 // ---- As 32-bit programs have them too --------------------------------------

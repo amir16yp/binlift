@@ -29,6 +29,7 @@ extern char *bl_windows_path(const char *) __asm("_bl.windows_path");
 extern int bl_ddraw_instance(const void *, const void *, uint32_t *);
 extern int bl_dsound_instance(uint32_t, uint32_t *);
 extern int bl_quartz_instance(uint32_t, const void *, uint32_t *);
+extern int bl_games_instance(uint32_t *);
 
 //= i32 CoCreateInstance(ptr, ptr, i32, ptr, ptr)
 int x_CoCreateInstance(const void *class, void *outer, uint32_t context, const void *interface, uint32_t *to) {
@@ -38,6 +39,8 @@ int x_CoCreateInstance(const void *class, void *outer, uint32_t context, const v
     if (to && (first == 0xd7b70ee0 || first == 0x3c305196 || first == 0x593817a0)) return bl_ddraw_instance(class, interface, to);
     // DirectShow's graph of filters.
     if (to && (first == 0xe436ebb3 || first == 0xe436ebb8)) return bl_quartz_instance(first, interface, to);
+    // The Games Explorer, which the games of Windows 7 ask whether they may run.
+    if (to && first == 0x9a5ea990) return bl_games_instance(to);
     // DirectSound's, and otherwise the class is not registered.
     return to ? bl_dsound_instance(first, to) : (int)0x80040154;
 }

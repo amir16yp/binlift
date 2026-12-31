@@ -423,6 +423,7 @@ int64_t x_GetModuleHandleA(const char *name);
 // The system's own libraries that there is something for.
 static const char *const libraries[] = {"kernel32", "user32", "gdi32", "advapi32", "shell32", "d3d8", "dinput8", "dsound", "ddraw", "opengl32", "glu32",
     "d3d9",
+    "wmvcore", "cabinet",
     "dpnhpast"};   // DirectPlay's, which installers of DirectX are checked for by
 #define LIBRARY 0x70000000
 static int64_t library(const char *name) {
@@ -764,7 +765,7 @@ int x_PostThreadMessage(uint32_t id, uint32_t message, uint32_t wparam, uint32_t
             if (!objects[i].posted) objects[i].posted = calloc(1, sizeof *p);
             p = objects[i].posted;
         }
-    if (!p || p->last - p->first >= 64) return 0;
+    if (!p || p->last - p->first >= 64) return bl_error(1444), 0;
     p->all[p->last % 64].message = message, p->all[p->last % 64].wparam = wparam, p->all[p->last % 64].lparam = lparam;
     p->last++;
     bl_changed_signal();
@@ -2114,3 +2115,64 @@ int64_t x_FindFirstFileExW(const char *path, int level, struct find_data_wide *t
     return x_FindFirstFileW(path, to);
 }
 //= i64 CreateFileMappingW(i64, ptr, i32, i32, i32, wstr) = x_CreateFileMappingA
+
+// ---- What programs for Vista and later ask of the locale, disks and strings ----
+extern int x_SetEvent(int64_t), x_ReleaseMutex(int64_t), x_WaitForSingleObject(int64_t, uint32_t);
+extern _Thread_local void *bl_cpu __asm("_bl.cpu");
+
+//= i32 GetSystemDefaultUILanguage() => 1033
+//= i32 EnumCalendarInfoW(i32, i32, i32, i32) => 1
+//= i32 GetDiskFreeSpaceW(path, ptr, ptr, ptr, ptr) = w_GetDiskFreeSpaceA
+//= i32 AreFileApisANSI() => 1
+//= i32 PeekNamedPipe(i64, ptr, i32, ptr, ptr, ptr) => 0
+//= ptr CharNextW(ptr)
+utf16 *x_CharNextW(utf16 *s) { return *s ? s + 1 : s; }
+//= i32 InterlockedCompareExchange(ptr, i32, i32)
+int x_InterlockedCompareExchange(int *at, int to, int expected) {
+    __atomic_compare_exchange_n(at, &expected, to, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return expected;
+}
+//= i32 SignalObjectAndWait(i64, i64, i32, i32) blocks
+int x_SignalObjectAndWait(int64_t signal, int64_t wait, uint32_t milliseconds, int alertable) {
+    if (!x_SetEvent(signal)) x_ReleaseMutex(signal);
+    return x_WaitForSingleObject(wait, milliseconds);
+}
+//= i32 EnumSystemLocalesW(i32, i32)
+int x_EnumSystemLocalesW(uint32_t callback, uint32_t flags) {
+    utf16 *name = bl_widen("00000409");
+    bl_callback(bl_cpu, callback, bl_guest(name), 0, 0, 0);
+    guest_free(name);
+    return 1;
+}
+// A SYSTEMTIME of universal time as the local one.
+//= i32 SystemTimeToTzSpecificLocalTime(ptr, ptr, ptr)
+int x_SystemTimeToTzSpecificLocalTime(const void *zone, const uint16_t *from, uint16_t *to) {
+    struct tm m = {.tm_year = from[0] - 1900, .tm_mon = from[1] - 1, .tm_mday = from[3], .tm_hour = from[4], .tm_min = from[5], .tm_sec = from[6]};
+    time_t t = timegm(&m);
+    uint16_t milliseconds = from[7];
+    localtime_r(&t, &m);
+    uint16_t all[8] = {m.tm_year + 1900, m.tm_mon + 1, m.tm_wday, m.tm_mday, m.tm_hour, m.tm_min, m.tm_sec, milliseconds};
+    memcpy(to, all, sizeof all);
+    return 1;
+}
+// A string of COM has its length in bytes before it, and room of 8 bytes.
+static utf16 *string_of(const utf16 *from, uint32_t length) {
+    uint8_t *all = guest_calloc(1, 8 + (size_t)length * 2 + 2);
+    uint32_t bytes = length * 2;
+    memcpy(all + 4, &bytes, 4);
+    if (from) memcpy(all + 8, from, bytes);
+    return (utf16 *)(all + 8);
+}
+//= ptr SysAllocString#2(ptr)
+utf16 *x_SysAllocString(const utf16 *from) { return from ? string_of(from, bl_wcslen(from)) : NULL; }
+//= ptr SysAllocStringLen#4(ptr, i32)
+utf16 *x_SysAllocStringLen(const utf16 *from, uint32_t length) { return string_of(from, length); }
+//= i32 SysReAllocStringLen#5(ptr, ptr, i32)
+int x_SysReAllocStringLen(uint32_t *string, const utf16 *from, uint32_t length) {
+    utf16 *made = string_of(from, length);
+    if (*string) guest_free((uint8_t *)H(*string) - 8);
+    *string = bl_guest(made);
+    return 1;
+}
+//= i32 SysStringLen#7(ptr)
+int x_SysStringLen(const uint32_t *s) { return s ? s[-1] / 2 : 0; }

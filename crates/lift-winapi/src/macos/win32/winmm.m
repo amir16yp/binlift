@@ -454,11 +454,6 @@ int x_mciGetErrorStringA(uint32_t error, char *to, uint32_t room) { return snpri
 
 // ---- RIFF files ----------------------------------------------------------------
 
-#define FILES 32
-static FILE *files[FILES];
-#define MMIO 0x4d000000
-static FILE *file(uint32_t h) { return h - MMIO < FILES ? files[h - MMIO] : NULL; }
-struct open_information { uint32_t flags, procedure_type; guest procedure; uint16_t error; };
 // As on Windows, a file to be read whose name is not a full path is looked for
 // in the program's folder first, and only then in the current one.
 static FILE *beside_program(const char *name) {
@@ -472,79 +467,314 @@ static FILE *beside_program(const char *name) {
         if (*p == '\\') *p = '/';
     return fopen(path, "rb");
 }
+// A stream is in a file, in memory, or behind a procedure of the program's.
+#define STREAM_COUNT 32
+#define MMIO 0x4d000000
+// MMIOINFO, as 32-bit programs have it.
+struct open_information {
+    uint32_t flags, procedure_type;
+    guest procedure;
+    uint32_t error, task, size;
+    guest buffer, next, end_read, end_write;
+    uint32_t buffer_offset, disk_offset, more[5], self;
+};
+struct stream {
+    bool used, own;
+    FILE *file;
+    // In memory: the bytes, how many are written, and what there is room for.
+    guest memory;
+    uint32_t filled, room, grow;
+    bool own_memory;
+    // Of a procedure: it, and the MMIOINFO that it is given.
+    guest procedure;
+    struct open_information *info;
+    uint32_t position, flags, type;
+    // What a program sees of a file by `mmioGetInfo`.
+    guest buffer;
+    uint32_t buffer_size, buffer_start, buffer_filled;
+};
+static struct stream streams[STREAM_COUNT];
+static struct { uint32_t type; guest procedure; } procedures[16];
+extern _Thread_local void *bl_cpu __asm("_bl.cpu");
+static struct stream *stream_of(uint32_t h) { return h - MMIO < STREAM_COUNT && streams[h - MMIO].used ? &streams[h - MMIO] : NULL; }
+static uint32_t tell_procedure(struct stream *s, uint32_t message, uint32_t a, uint32_t b) {
+    return bl_callback(bl_cpu, s->procedure, bl_guest(s->info), message, a, b);
+}
+static int take(struct stream *s, void *to, uint32_t length) {
+    int done;
+    if (s->file) {
+        fseek(s->file, s->position, SEEK_SET);
+        done = fread(to, 1, length, s->file);
+    } else if (s->procedure) {
+        done = tell_procedure(s, 0, bl_guest(to), length);
+    } else {
+        uint32_t left = s->filled > s->position ? s->filled - s->position : 0;
+        done = length < left ? length : left;
+        memcpy(to, (uint8_t *)H(s->memory) + s->position, done);
+    }
+    if (done > 0) s->position += done;
+    return done;
+}
+static int give(struct stream *s, const void *from, uint32_t length) {
+    int done = length;
+    if (s->file) {
+        fseek(s->file, s->position, SEEK_SET);
+        done = fwrite(from, 1, length, s->file);
+    } else if (s->procedure) {
+        done = tell_procedure(s, 1, bl_guest(from), length);
+    } else {
+        uint32_t end = s->position + length;
+        if (end > s->room) {
+            if (!s->grow || !s->own_memory) return -1;
+            s->room += (end - s->room + s->grow - 1) / s->grow * s->grow;
+            s->memory = bl_guest(guest_realloc(H(s->memory), s->room));
+        }
+        if (end > s->filled) s->filled = end;
+        memcpy((uint8_t *)H(s->memory) + s->position, from, length);
+    }
+    if (done > 0) s->position += done;
+    return done;
+}
+static int seek(struct stream *s, int by, int from) {
+    int64_t end = s->filled;
+    if (s->file) {
+        fseek(s->file, 0, SEEK_END);
+        end = ftell(s->file);
+    } else if (s->procedure) {
+        // Where it is, it knows without the procedure.
+        if (!by && from == 1) return s->position;
+        // From the place that this knows, as the program may have read ahead.
+        if (from == 1) by += s->position, from = 0;
+        else if (from == 2) by = tell_procedure(s, 2, 0, 2) - by, from = 0;
+        int at = tell_procedure(s, 2, by, from);
+        if (at >= 0) s->position = at;
+        return at;
+    }
+    // Windows takes the distance from the end away, whatever is written of it.
+    int64_t to = from == 0 ? by : from == 1 ? (int64_t)s->position + by : from == 2 ? end - by : -1;
+    if (to < 0 || (!s->file && to > end)) return -1;
+    return s->position = to;
+}
+//= i32 mmioSetBuffer(i32, ptr, i32, i32)
+int x_mmioSetBuffer(uint32_t h, void *at, uint32_t size, uint32_t flags) {
+    struct stream *s = stream_of(h);
+    if (!s) return 5;
+    if (s->own) guest_free(H(s->buffer));
+    s->own = !at && size;
+    s->buffer = s->own ? bl_guest(guest_malloc(size)) : bl_guest(at);
+    s->buffer_size = size, s->buffer_start = s->position, s->buffer_filled = 0;
+    return 0;
+}
 //= i64 mmioOpenA(ptr, ptr, i32)
 int64_t x_mmioOpenA(const char *name, struct open_information *info, uint32_t flags) {
-    int i = 0;
-    while (i < FILES && files[i]) i++;
-    if (i < FILES && name) {
-        char *path = bl_path(name);
-        if (!(flags & 0x1003)) files[i] = beside_program(name);
-        if (!files[i]) files[i] = fopen(path, flags & 0x1000 ? "w+b" : flags & 3 ? "r+b" : "rb");
+    uint32_t type = info ? info->procedure_type : 0, error = 257;
+    guest procedure = info ? info->procedure : 0;
+    for (int i = 0; !procedure && type && i < 16; i++)
+        if (procedures[i].type == type) procedure = procedures[i].procedure;
+    char *path = name && !procedure ? bl_path(name) : NULL;
+    // To ask whether there is such a file, or to delete it.
+    if (path && flags & 0x4200) {
+        int64_t found = flags & 0x4000 ? access(path, F_OK) == 0 : unlink(path) == 0;
         guest_free(path);
-        if (files[i]) return MMIO + i;
+        return found;
     }
-    if (info) info->error = 257;
-    return 0;
+    int i = 0;
+    while (i < STREAM_COUNT && streams[i].used) i++;
+    struct stream *s = i < STREAM_COUNT ? &streams[i] : NULL;
+    if (s) {
+        *s = (struct stream){.used = true, .flags = flags, .type = type};
+        if (procedure) {
+            s->procedure = procedure;
+            s->info = guest_calloc(1, sizeof *s->info);
+            if (info) *s->info = *info;
+            s->info->flags = flags, s->info->procedure = procedure, s->info->disk_offset = 0;
+            error = tell_procedure(s, 3, name ? bl_guest(name) : 0, 0);
+            if (error) guest_free(s->info);
+            s->used = !error;
+        } else if (type == 0x204d454d || (!name && info && type != 0x20534f44)) {
+            // "MEM ", or "DOS " for a file.
+            s->room = info->size, s->grow = info->more[0];
+            s->memory = info->buffer;
+            s->filled = flags & 0x1000 ? 0 : info->size;
+            if (!s->memory) s->memory = bl_guest(guest_calloc(s->room ?: 1, 1)), s->own_memory = true, s->filled = 0;
+            else s->grow = 0;
+        } else if (path) {
+            if (!(flags & 0x1003)) s->file = beside_program(name);
+            if (!s->file) s->file = fopen(path, flags & 0x1000 ? "w+b" : flags & 3 ? "r+b" : "rb");
+            s->used = s->file != NULL;
+        } else s->used = false;
+    }
+    guest_free(path);
+    if (!s || !s->used) {
+        if (info) info->error = error;
+        return 0;
+    }
+    if (info) info->error = 0;
+    if (flags & 0x10000 || (info && info->size && s->file))
+        x_mmioSetBuffer(MMIO + i, info && info->buffer ? H(info->buffer) : NULL, info && info->size ? info->size : 8192, 0);
+    return MMIO + i;
 }
 //= i32 mmioClose(i32, i32)
 int x_mmioClose(uint32_t h, uint32_t flags) {
-    if (!file(h)) return 5;
-    fclose(files[h - MMIO]);
-    files[h - MMIO] = NULL;
-    return 0;
+    struct stream *s = stream_of(h);
+    if (!s) return 5;
+    int result = 0;
+    if (s->own) guest_free(H(s->buffer));
+    if (s->file) fclose(s->file);
+    else if (s->procedure) {
+        result = tell_procedure(s, 4, flags, 0);
+        guest_free(s->info);
+    } else if (s->own_memory) guest_free(H(s->memory));
+    s->used = false;
+    return result;
 }
 //= i32 mmioRead(i32, ptr, i32)
-int x_mmioRead(uint32_t h, void *to, int n) { return file(h) && n >= 0 ? (int)fread(to, 1, n, file(h)) : -1; }
+int x_mmioRead(uint32_t h, void *to, int n) { return stream_of(h) && n >= 0 ? take(stream_of(h), to, n) : -1; }
 //= i32 mmioWrite(i32, ptr, i32)
-int x_mmioWrite(uint32_t h, const void *from, int n) { return file(h) && n >= 0 ? (int)fwrite(from, 1, n, file(h)) : -1; }
+int x_mmioWrite(uint32_t h, const void *from, int n) { return stream_of(h) && n >= 0 ? give(stream_of(h), from, n) : -1; }
 //= i32 mmioSeek(i32, i32, i32)
-int x_mmioSeek(uint32_t h, int to, int how) { return file(h) && !fseek(file(h), to, how) ? (int)ftell(file(h)) : -1; }
+int x_mmioSeek(uint32_t h, int to, int how) { return stream_of(h) ? seek(stream_of(h), to, how) : -1; }
+//= i32 mmioFlush(i32, i32)
+int x_mmioFlush(uint32_t h, uint32_t flags) {
+    struct stream *s = stream_of(h);
+    if (!s) return 5;
+    if (s->file) fflush(s->file);
+    return 0;
+}
+
+#define DIRTY 0x10000000
+//= i32 mmioGetInfo(i32, ptr, i32)
+int x_mmioGetInfo(uint32_t h, struct open_information *to, uint32_t flags) {
+    struct stream *s = stream_of(h);
+    if (!s) return 5;
+    guest at = s->memory;
+    uint32_t size = s->room, start = 0, filled = s->filled;
+    if (s->file || s->procedure) {
+        // A place that is not in the buffer is one before it is filled.
+        if (s->position < s->buffer_start || s->position > s->buffer_start + s->buffer_filled)
+            s->buffer_start = s->position, s->buffer_filled = 0;
+        at = s->buffer, size = s->buffer_size, start = s->buffer_start, filled = s->buffer_filled;
+    }
+    *to = (struct open_information){.flags = s->flags, .procedure_type = s->type, .procedure = s->procedure, .size = size, .buffer = at,
+        .next = at ? at + s->position - start : 0, .end_read = at + filled, .end_write = s->flags & 3 ? at + size : at,
+        .buffer_offset = start, .disk_offset = s->position, .self = h};
+    return 0;
+}
+//= i32 mmioSetInfo(i32, ptr, i32)
+int x_mmioSetInfo(uint32_t h, const struct open_information *from, uint32_t flags) {
+    struct stream *s = stream_of(h);
+    if (!s) return 5;
+    uint32_t start = s->file || s->procedure ? s->buffer_start : 0;
+    if (from->buffer) {
+        // What the program wrote into it goes to the file.
+        if (from->flags & DIRTY && (s->file || s->procedure)) {
+            s->position = start;
+            give(s, H(from->buffer), from->next - from->buffer);
+        }
+        s->position = start + (from->next - from->buffer);
+    }
+    return 0;
+}
+//= i32 mmioAdvance(i32, ptr, i32)
+int x_mmioAdvance(uint32_t h, struct open_information *info, uint32_t flags) {
+    struct stream *s = stream_of(h);
+    if (!s) return 5;
+    if (info) x_mmioSetInfo(h, info, 0);
+    if (s->file || s->procedure) {
+        if (!s->buffer) return 266;
+        uint32_t start = s->position;
+        // One that is written begins empty.
+        int filled = flags & 1 ? 0 : take(s, H(s->buffer), s->buffer_size);
+        if (filled < 0) return 261;
+        s->position = start, s->buffer_start = start, s->buffer_filled = filled;
+    }
+    if (info) x_mmioGetInfo(h, info, 0);
+    return 0;
+}
+//= i32 mmioInstallIOProcA(i32, ptr, i32) = x_mmioInstallIOProcA
+int x_mmioInstallIOProcA(uint32_t type, void *procedure, uint32_t flags) {
+    int i = 0, free_one = -1;
+    for (; i < 16 && procedures[i].type != type; i++)
+        if (!procedures[i].type && free_one < 0) free_one = i;
+    switch (flags & 0xf0000) {
+    case 0x10000:
+        if (i == 16) i = free_one;
+        if (i < 0 || i == 16) return 0;
+        procedures[i].type = type, procedures[i].procedure = bl_guest(procedure);
+        return bl_guest(procedure);
+    case 0x20000: {
+        if (i == 16) return 0;
+        guest old = procedures[i].procedure;
+        procedures[i].type = 0, procedures[i].procedure = 0;
+        return old;
+    }
+    default: return i == 16 ? 0 : procedures[i].procedure;
+    }
+}
+
 struct chunk { uint32_t id, size, type, offset, flags; };
 #define FOURCC(a, b, c, d) ((uint32_t)(a) | (b) << 8 | (c) << 16 | (uint32_t)(d) << 24)
 //= i32 mmioDescend(i32, ptr, ptr, i32)
 int x_mmioDescend(uint32_t h, struct chunk *to, const struct chunk *parent, uint32_t flags) {
-    FILE *f = file(h);
-    if (!f) return 5;
+    struct stream *s = stream_of(h);
+    if (!s) return 5;
     uint32_t wanted_id = flags & 0x10 ? to->id : flags & 0x20 ? FOURCC('R', 'I', 'F', 'F') : flags & 0x40 ? FOURCC('L', 'I', 'S', 'T') : 0;
     uint32_t wanted_type = flags & 0x60 ? to->type : 0;
-    long end = parent ? (long)parent->offset + parent->size : 0x7fffffff;
+    uint64_t end = parent ? (uint64_t)parent->offset + parent->size : UINT64_MAX;
+    uint32_t *head = guest_calloc(3, 4);
+    int result = 265;
     for (;;) {
-        long at = ftell(f);
-        uint32_t head[2], type = 0;
-        if (at < 0 || at + 8 > end || fread(head, 4, 2, f) != 2) return 265;
+        uint32_t at = s->position;
+        if (at >= end || take(s, head, 8) != 8) break;
+        head[2] = 0;
         bool list = head[0] == FOURCC('R', 'I', 'F', 'F') || head[0] == FOURCC('L', 'I', 'S', 'T');
-        if (list && fread(&type, 4, 1, f) != 1) return 265;
-        if ((!wanted_id || head[0] == wanted_id) && (!wanted_type || type == wanted_type)) {
-            *to = (struct chunk){head[0], head[1], type, at + 8, 0};
-            return 0;
+        if (list && take(s, head + 2, 4) != 4) head[2] = 0;
+        *to = (struct chunk){head[0], head[1], head[2], at + 8, 0};
+        if ((!wanted_id || head[0] == wanted_id) && (!wanted_type || head[2] == wanted_type)) {
+            result = 0;
+            break;
         }
-        if (fseek(f, at + 8 + head[1] + (head[1] & 1), SEEK_SET)) return 265;
+        uint64_t next = (uint64_t)at + 8 + head[1] + (head[1] & 1);
+        if (next > INT32_MAX || seek(s, next, 0) == -1) break;
     }
+    guest_free(head);
+    return result;
 }
 //= i32 mmioAscend(i32, ptr, i32)
 int x_mmioAscend(uint32_t h, struct chunk *c, uint32_t flags) {
-    FILE *f = file(h);
-    if (!f) return 5;
-    // A chunk that was written gets its size.
-    if (c->flags & 0x10000000) {
-        long end = ftell(f);
-        c->size = end - c->offset;
-        fseek(f, (long)c->offset - 4, SEEK_SET);
-        fwrite(&c->size, 4, 1, f);
-        if (c->size & 1) fseek(f, end, SEEK_SET), fputc(0, f);
+    struct stream *s = stream_of(h);
+    if (!s) return 5;
+    uint32_t size = c->size;
+    if (c->flags & DIRTY) {
+        // Its size is known now.
+        uint32_t now = s->position - c->offset;
+        uint32_t *word = guest_calloc(1, 4);
+        bool failed = now & 1 && give(s, word, 1) != 1;
+        if (!failed && now != size) {
+            size = c->size = *word = now;
+            seek(s, c->offset - 4, 0);
+            failed = give(s, word, 4) != 4;
+        }
+        guest_free(word);
+        if (failed) return 262;
+        c->flags &= ~DIRTY;
     }
-    return fseek(f, (long)c->offset + c->size + (c->size & 1), SEEK_SET) ? 263 : 0;
+    uint64_t end = (uint64_t)c->offset + size + (size & 1);
+    return end > INT32_MAX || seek(s, end, 0) == -1 ? 263 : 0;
 }
 //= i32 mmioCreateChunk(i32, ptr, i32)
 int x_mmioCreateChunk(uint32_t h, struct chunk *c, uint32_t flags) {
-    FILE *f = file(h);
-    if (!f) return 5;
+    struct stream *s = stream_of(h);
+    if (!s) return 5;
     if (flags & 0x20) c->id = FOURCC('R', 'I', 'F', 'F');
     if (flags & 0x40) c->id = FOURCC('L', 'I', 'S', 'T');
-    fwrite(c, 4, 2, f);
-    c->offset = ftell(f), c->flags = 0x10000000;
-    if (flags & 0x60) fwrite(&c->type, 4, 1, f);
-    return 0;
+    c->offset = s->position + 8, c->flags = DIRTY;
+    int length = flags & 0x60 ? 12 : 8;
+    uint32_t *head = guest_calloc(3, 4);
+    memcpy(head, c, 12);
+    int r = give(s, head, length) == length ? 0 : 262;
+    guest_free(head);
+    return r;
 }
 //= i32 mmioStringToFOURCCA(ptr, i32)
 int x_mmioStringToFOURCCA(const char *s, uint32_t flags) {
@@ -563,9 +793,10 @@ int x_timeGetDevCaps(struct time_capabilities *to, uint32_t size) { return *to =
 int x_timeSetEvent(uint32_t delay, uint32_t resolution, guest function, guest user, uint32_t how) {
     int i = 0;
     while (i < 16 && timers[i]) i++;
-    if (i == 16) return 0;
+    // Delays of a millisecond up to 1000000.
+    if (i == 16 || !delay || delay > 1000000) return 0;
     dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
-    uint64_t period = (delay ? delay : 1) * NSEC_PER_MSEC;
+    uint64_t period = delay * NSEC_PER_MSEC;
     dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, period), how & 1 ? period : DISPATCH_TIME_FOREVER, NSEC_PER_MSEC / 2);
     uint32_t id = i + 1;
     dispatch_source_set_event_handler(t, ^{

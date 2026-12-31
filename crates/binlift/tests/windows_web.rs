@@ -4,20 +4,12 @@
 //! Windows and WebAssembly targets, LLVM's tools, Node, and win-web built:
 //! `cargo build --release --target wasm32-unknown-unknown -p win-web`.
 
+mod shop;
+
+use shop::{guest, run, Shop};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-
-fn run(c: &mut Command) -> String {
-    let out = c.output().unwrap_or_else(|e| panic!("cannot run {c:?}: {e}"));
-    let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{c:?} failed: {text}");
-    text
-}
-
-fn guest(file: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/guest").join(file)
-}
 
 /// Why the tests cannot be run here, if they cannot.
 fn missing() -> Option<String> {
@@ -35,86 +27,18 @@ fn missing() -> Option<String> {
     (!String::from_utf8_lossy(&targets.stdout).contains("wasm32")).then(|| "clang has no wasm32".into())
 }
 
-/// A folder to compile Windows programs in, with import libraries.
-struct Shop(PathBuf);
-
-impl Shop {
-    fn new(name: &str) -> Shop {
-        let dir = std::env::temp_dir().join(format!("binlift-{name}-{}", std::process::id()));
-        fs::create_dir_all(dir.join("game")).unwrap();
-        let shop = Shop(dir);
-        let mut libraries = std::collections::BTreeMap::<String, Vec<String>>::new();
-        for line in fs::read_to_string(guest("winweb/libraries.txt")).unwrap().lines() {
-            let mut words = line.split(' ').map(String::from);
-            libraries.entry(words.next().unwrap()).or_default().extend(words);
-        }
-        for (name, exports) in libraries {
-            // A number after `#` is what it is imported by.
-            let exports = exports.iter().map(|e| match e.split_once('#') {
-                Some((name, ordinal)) => format!("{name} @{ordinal} NONAME\n"),
-                None => format!("{e}\n"),
-            });
-            shop.library(&name, &format!("LIBRARY {name}.dll\nEXPORTS\n{}", exports.collect::<String>()));
-        }
-        shop
-    }
-
-    fn library(&self, name: &str, definition: &str) {
-        let def = self.0.join(format!("{name}.def"));
-        fs::write(&def, definition).unwrap();
-        run(Command::new("llvm-dlltool").args(["-m", "i386", "-k", "-d"]).arg(def).arg("-l").arg(self.at(name, "lib")));
-    }
-
-    fn at(&self, name: &str, extension: &str) -> PathBuf {
-        self.0.join(format!("{name}.{extension}"))
-    }
-
-    fn compile(&self, source: &str) -> PathBuf {
-        let object = self.at(Path::new(source).file_stem().unwrap().to_str().unwrap(), "obj");
-        run(Command::new("clang")
-            .args(["--target=i686-pc-windows-msvc", "-O2", "-std=c++17", "-ffreestanding", "-fno-exceptions", "-fno-rtti"])
-            .args(["-mno-sse2", "-mno-stack-arg-probe", "-fno-threadsafe-statics", "-c"])
-            .arg(guest(source))
-            .arg("-o")
-            .arg(&object));
-        object
-    }
-
-    /// Link `file` of the game from an object, with libraries by name.
-    fn link(&self, file: &str, object: &Path, libraries: &[&str], flags: &[&str]) {
-        run(Command::new("lld-link")
-            .args(["/entry:start", "/subsystem:windows", "/safeseh:no", "/nodefaultlib"])
-            .args(flags)
-            .arg(format!("/out:{}", self.0.join("game").join(file).display()))
-            .arg(object)
-            .args(libraries.iter().map(|l| self.at(l, "lib"))));
-    }
-
-    /// Rebuild a program of the game for the browser and run that. Returns what
-    /// it logged; what it wrote is in `written`.
-    fn play(&self, program: &str, include: &[&str]) -> String {
-        let (web, written) = (self.0.join("web"), self.0.join("written"));
-        fs::create_dir_all(&written).unwrap();
-        let mut build = Command::new(env!("CARGO_BIN_EXE_binlift"));
-        build.arg("build").arg(self.0.join("game").join(program)).args(["--web", "-o"]).arg(&web);
-        include.iter().for_each(|i| {
-            build.args(["--include", i]);
-        });
-        run(build.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")));
-        run(Command::new("node").arg(guest("winweb/run.js")).arg(web).arg(written))
-    }
-
-    fn report(&self) -> String {
-        fs::read_to_string(self.0.join("written/report.txt")).unwrap().replace("\r\n", "\n")
-    }
-}
-
-impl Drop for Shop {
-    fn drop(&mut self) {
-        if !std::thread::panicking() {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+/// Rebuild a program of the game for the browser and run that. Returns what it
+/// logged; what it wrote is in `written`.
+fn play(shop: &Shop, program: &str, include: &[&str]) -> String {
+    let (web, written) = (shop.0.join("web"), shop.0.join("written"));
+    fs::create_dir_all(&written).unwrap();
+    let mut build = Command::new(env!("CARGO_BIN_EXE_binlift"));
+    build.arg("build").arg(shop.0.join("game").join(program)).args(["--web", "-o"]).arg(&web);
+    include.iter().for_each(|i| {
+        build.args(["--include", i]);
+    });
+    run(build.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")));
+    run(Command::new("node").arg(guest("winweb/run.js")).arg(web).arg(written))
 }
 
 /// Files, DLLs, threads, resources, text, COM and input.
@@ -149,7 +73,7 @@ fn windows_functions() {
         assert_eq!(native, same, "on Windows");
     }
     fs::write(shop.0.join("game/input.txt"), "yes").unwrap();
-    let log = shop.play("system.exe", &[]);
+    let log = play(&shop, "system.exe", &[]);
     assert_eq!(shop.report(), format!("{same}input {input}"), "rebuilt, which logged: {log}");
     assert_eq!(fs::read(shop.0.join("written/made.txt")).unwrap(), b"0123xy6789");
 }
@@ -163,7 +87,7 @@ fn opengl() {
     }
     let shop = Shop::new("opengl");
     shop.link("opengl.exe", &shop.compile("opengl/opengl.cpp"), &["kernel32", "user32", "gdi32"], &[]);
-    let log = shop.play("opengl.exe", &[]);
+    let log = play(&shop, "opengl.exe", &[]);
     let expected = "window formats 1\nset 1\ncurrent 1\n0 200 0 0 -300 0 0 0 0 0 400 0 100 200 300 100 \n\
         matrix mode 5888\nviewport 1\nbound 1\nwidth of a level 16\nblending 0\nerror 0\n";
     assert_eq!(shop.report(), expected, "{log}");
@@ -178,7 +102,7 @@ fn rest_of_opengl() {
     }
     let shop = Shop::new("rest");
     shop.link("rest.exe", &shop.compile("opengl/rest.cpp"), &["kernel32", "user32", "gdi32"], &[]);
-    let log = shop.play("rest.exe", &[]);
+    let log = play(&shop, "rest.exe", &[]);
     let expected = fs::read_to_string(guest("opengl/rest.txt")).unwrap().replace("\r\n", "\n");
     assert_eq!(shop.report(), expected, "{log}");
 }
@@ -192,7 +116,7 @@ fn extensions_of_opengl() {
     }
     let shop = Shop::new("more");
     shop.link("more.exe", &shop.compile("opengl/more.cpp"), &["kernel32", "user32", "gdi32"], &[]);
-    let log = shop.play("more.exe", &[]);
+    let log = play(&shop, "more.exe", &[]);
     let expected = fs::read_to_string(guest("opengl/more.txt")).unwrap().replace("\r\n", "\n");
     assert_eq!(shop.report(), expected, "{log}");
     let shaders = log.lines().find_map(|l| l.strip_prefix("shaders: ")).and_then(|n| n.parse::<u32>().ok());
@@ -216,7 +140,7 @@ fn media() {
         let same = if native.contains("\nmidi ") { &expected[..] } else { expected.split("midi ").next().unwrap() };
         assert_eq!(native, same, "on Windows");
     }
-    let log = shop.play("media.exe", &[]);
+    let log = play(&shop, "media.exe", &[]);
     assert_eq!(shop.report(), expected, "{log}");
 }
 
@@ -229,7 +153,7 @@ fn direct3d9() {
     }
     let shop = Shop::new("d3d9");
     shop.link("d3d9.exe", &shop.compile("d3d9/d3d9.cpp"), &["d3d9", "kernel32", "user32"], &[]);
-    let log = shop.play("d3d9.exe", &[]);
+    let log = play(&shop, "d3d9.exe", &[]);
     let shaders = log.lines().find_map(|l| l.strip_prefix("shaders: ")).and_then(|n| n.parse::<u32>().ok());
     assert!(shaders.is_some_and(|n| n > 10), "{log}");
     let report = shop.report();
@@ -247,7 +171,7 @@ fn gdi() {
     let object = shop.compile("winweb/gdi.cpp");
     shop.link("game.exe", &object, &["kernel32", "user32", "gdi32", "gdiplus"], &[]);
     fs::copy(guest("winweb/dot.png"), shop.0.join("game/dot.png")).unwrap();
-    shop.play("game.exe", &["dot.png"]);
+    play(&shop, "game.exe", &["dot.png"]);
     // As Windows has it: colors are `0x00BBGGRR`, those of a DIB's bits the
     // other way round.
     let expected = [
@@ -303,7 +227,7 @@ fn c_library() {
     let shop = Shop::new("crt");
     let object = shop.compile("winweb/crt.cpp");
     shop.link("game.exe", &object, &["msvcrt"], &[]);
-    let log = shop.play("game.exe", &[]);
+    let log = play(&shop, "game.exe", &[]);
     assert!(log.contains("printed 1"), "{log}");
     let expected: &[(&str, u32)] = &[
         ("sprintf.length", 41),

@@ -65,6 +65,9 @@ target/release/binlift build game.exe -o game   # on a Mac
 ./game                                          # run it beside the game's files
 ```
 
+A 32-bit program that uses SDL 2 is built against the Mac's own, in place of
+its `SDL2.dll`: install it first with `brew install sdl2`.
+
 Another program may stop at a Windows function that has no replacement yet, or
 at code that binlift did not find; the message says which. The
 [reference](docs/REFERENCE.md#on-macos) has the details.
@@ -105,13 +108,13 @@ arguments are added by themselves. The
 | Direct3D 9 | Yes | Yes | Yes |
 | OpenGL | The system's, up to 4.1 | The system's, up to 4.1 | 1.3 |
 | DirectSound, waveOut, MIDI | Yes | Yes | Yes |
-| Windows Media audio, `WMVCore.dll` | No | No | Its synchronous reader; the sounds are converted when building, which needs `ffmpeg` |
-| Cabinets, `cabinet.dll` | No | No | Unpacks stored and MSZIP files |
+| Windows Media audio, `WMVCore.dll` | Its synchronous reader; needs `ffmpeg` | No | Its synchronous reader; the sounds are converted when building, which needs `ffmpeg` |
+| Cabinets, `cabinet.dll` | Unpacks stored and MSZIP files | No | Unpacks stored and MSZIP files |
 | DirectInput | Keyboard and mouse | Keyboard and mouse | Keyboard and mouse |
 | Game controllers through winmm | Yes | Yes | The first gamepad |
-| SDL 2 | No replacement | No replacement | Yes, in place of `SDL2.dll` |
+| SDL 2 | The Mac's own, in place of `SDL2.dll` | No replacement | Yes, in place of `SDL2.dll` |
 | DirectShow videos | Passed over | No | Passed over |
-| Functions of Windows Vista and 7 | No | No | Those Purble Place asks for; its edition and parental-control checks always allow |
+| Functions of Windows Vista and 7 | The same as the browser | No | Those Purble Place asks for; its edition and parental-control checks always allow |
 | Networking | No | No | No; programs are told nobody answers |
 | Direct3D 10 and later, Vulkan | No | No | No |
 

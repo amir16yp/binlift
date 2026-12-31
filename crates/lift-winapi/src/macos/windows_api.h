@@ -100,6 +100,9 @@ struct dc {
     rect limits;
     bool clipped;
     rect clip;
+    // What a clip that is not one rectangle is made of; `clip` is around them.
+    int clip_count;
+    rect *clip_parts;
     point viewport;
     uint32_t text, back;
     int mode, color_space;
@@ -108,6 +111,11 @@ struct dc {
     uint32_t align, brush_color, pen_color;
     int stretch, rop, fill, gap;
     handle palette;
+    // The path that is being or has been recorded, and the one that clips.
+    CGMutablePathRef path, clip_path;
+    bool recording, clockwise;
+    float miter;
+    CGAffineTransform world;
 };
 struct bitmap *new_bitmap(int width, int height, void *bits, int stride, bool bottom_up);
 void free_bitmap(struct bitmap *);
@@ -118,6 +126,8 @@ CGContextRef independent_context(struct dc *);
 handle new_dc(struct bitmap *, point origin, rect limits, handle window);
 void delete_dc(handle);
 CTFontRef make_font(const utf16 *face, int height, int weight, bool italic);
+// What a handle of a font is, and the LOGFONTW it was made of.
+struct font { CTFontRef font; uint8_t description[92]; };
 // The scale of the main screen: the pixels per point.
 double screen_scale(void);
 extern int bl_mode_width, bl_mode_height;
