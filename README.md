@@ -95,9 +95,9 @@ arguments are added by themselves. The
 | The program uses | macOS, 32-bit | macOS, 64-bit | Browser (32-bit) |
 | --- | --- | --- | --- |
 | Windows, messages, files, threads | Yes | Yes | Yes, in one window that fills the page |
-| Dialogs and controls | Yes | Yes | Message boxes are only shown as a line of text |
+| Dialogs and controls | Yes | Yes | Modal dialogs from the program's resources, with buttons, check boxes, text and progress bars; no typing into fields. Message boxes are only shown as a line of text |
 | The C library, `msvcrt.dll` | Yes | Yes | Yes, its C functions; not its C++ classes |
-| GDI drawing | Yes | Yes | Yes, without metafiles or printing |
+| GDI drawing | Yes | Yes | Yes, without metafiles or printing; Uniscribe for left-to-right text only |
 | GDI+ | Yes | Yes | Shapes, paths, images and text |
 | DirectDraw | Yes | Yes | Only reports video memory; draws nothing |
 | Direct3D 1 to 7 | Yes | No | No |
@@ -105,10 +105,13 @@ arguments are added by themselves. The
 | Direct3D 9 | Yes | Yes | Yes |
 | OpenGL | The system's, up to 4.1 | The system's, up to 4.1 | 1.3 |
 | DirectSound, waveOut, MIDI | Yes | Yes | Yes |
+| Windows Media audio, `WMVCore.dll` | No | No | Its synchronous reader; the sounds are converted when building, which needs `ffmpeg` |
+| Cabinets, `cabinet.dll` | No | No | Unpacks stored and MSZIP files |
 | DirectInput | Keyboard and mouse | Keyboard and mouse | Keyboard and mouse |
 | Game controllers through winmm | Yes | Yes | The first gamepad |
 | SDL 2 | No replacement | No replacement | Yes, in place of `SDL2.dll` |
 | DirectShow videos | Passed over | No | Passed over |
+| Functions of Windows Vista and 7 | No | No | Those Purble Place asks for; its edition and parental-control checks always allow |
 | Networking | No | No | No; programs are told nobody answers |
 | Direct3D 10 and later, Vulkan | No | No | No |
 
@@ -123,8 +126,9 @@ The games tried get in-game, but some might crash at certain points.
 | --- | --- | --- |
 | Call of Duty (2003), single player | Works | Gets in-game |
 | Tank-O-Box | Works | Gets in-game |
-| Grand Theft Auto: San Andreas | Not listed | Gets in-game |
+| Grand Theft Auto: San Andreas | Works | Gets in-game |
 | 3D Pinball for Windows, with its installer | Works | Gets in-game; installer not tried |
+| Purble Place | Not listed | Gets in-game |
 | [LiberNT](https://github.com/LiberNT/LiberNT)'s default programs, such as Paint, Notepad and Calculator | Work | Not listed |
 
 "Not listed" means that no result is recorded here, not that it fails.
