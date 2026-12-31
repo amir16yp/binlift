@@ -312,7 +312,7 @@ fn pop(cpu: *mut State) -> f64 {
         _ => sign * scale(m as f64, e - 16383 - 63),
     }
 }
-//= void _ftol|_ftol2(cpu) = x__ftol
+//= void _ftol|_ftol2|_ftol2_sse(cpu) = x__ftol
 #[no_mangle]
 pub extern "C" fn x__ftol(cpu: *mut State) {
     let v = pop(cpu);

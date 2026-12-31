@@ -148,6 +148,7 @@ onmessage = ({ data: { module, memory, control, files, left, began, thread } }) 
     },
     blw_mouse: (held) => postMessage({ type: "mouse", held: !!held }),
     blw_cursor: (shown) => postMessage({ type: "cursor", shown: !!shown }),
+    blw_dialog: (at, length) => postMessage({ type: "dialog", spec: length ? JSON.parse(text(at, length)) : null }),
     blw_file_save: (at, length, data, size) => {
       const name = text(at, length);
       const now = size < 0 ? null : bytes(data, size).slice();

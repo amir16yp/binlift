@@ -261,6 +261,7 @@ pub fn pump() {
                 post(window, 6, e[1], 0);
             }
             9 => crate::joystick::seen(e[1], e[2], e[3]),
+            10 => crate::dialog::clicked(e[1]),
             _ => {}
         }
     }
@@ -277,9 +278,29 @@ pub fn pump() {
     }
 }
 
+/// A window that is not shown on its own: a dialog, or a control of one.
+pub fn make(procedure: u32, parent: u32, size: [i32; 2]) -> u32 {
+    let u = user();
+    u.next += 4;
+    let window = u.next;
+    let words = BTreeMap::from([(-4, procedure as i32), (-8, parent as i32), (-16, 0), (-20, 0), (-21, 0)]);
+    let [width, height] = size;
+    u.windows.insert(window, Window { procedure, words, width, height, thread: current().id, background: 0 });
+    window
+}
+
+pub fn forget(window: u32) {
+    paint::forget(window);
+    user().windows.remove(&window);
+}
+
 pub fn send(window: u32, message: u32, w: u32, l: u32) -> u32 {
     match user().windows.get(&window).map(|x| x.procedure) {
         Some(f) if f != 0 => call(f, &[window, message, w, l]),
+        Some(_) if crate::dialog::owns(window) => crate::dialog::message(window, message, w, l),
+        // A window of a class that is not the program's, as the controls of
+        // Windows are: what to paint of it is taken as painted.
+        Some(_) if message == 0xf => x_DefWindowProcA(window, message, w, l) as u32,
         _ => 0,
     }
 }
@@ -408,7 +429,8 @@ pub extern "C" fn x_EnableWindow(_window: u32, _enable: i32) -> i32 {
 }
 //= i32 SetWindowTextA(i32, ptr)
 #[no_mangle]
-pub extern "C" fn x_SetWindowTextA(_window: u32, _text: u32) -> i32 {
+pub extern "C" fn x_SetWindowTextA(window: u32, text: u32) -> i32 {
+    crate::dialog::set_text(window, text);
     1
 }
 //= i32 SetWindowLongA(i32, i32, i32)
@@ -910,22 +932,6 @@ pub extern "C" fn x_MessageBoxA(_window: u32, text: u32, caption: u32, _kind: u3
 #[no_mangle]
 pub extern "C" fn x_MessageBoxW(window: u32, text: u32, caption: u32, kind: u32) -> i32 {
     x_MessageBoxA(window, text, caption, kind)
-}
-//= i32 DialogBoxParamA(ptr, ptr, i32, i32, i32)
-#[no_mangle]
-pub extern "C" fn x_DialogBoxParamA(_module: u32, _name: u32, _parent: u32, _procedure: u32, _parameter: u32) -> i32 {
-    log("binlift: a dialog of the program was not shown");
-    1
-}
-//= i32 EndDialog(i32, i32)
-#[no_mangle]
-pub extern "C" fn x_EndDialog(_dialog: u32, _result: u32) -> i32 {
-    1
-}
-//= i32 GetDlgItem(i32, i32)
-#[no_mangle]
-pub extern "C" fn x_GetDlgItem(_dialog: u32, _id: i32) -> i32 {
-    0
 }
 
 // ---- The registry --------------------------------------------------------------

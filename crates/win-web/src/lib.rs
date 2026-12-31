@@ -16,6 +16,7 @@
 #![allow(clippy::missing_safety_doc, clippy::not_unsafe_ptr_arg_deref, clippy::too_many_arguments)]
 
 mod acm;
+mod cabinet;
 mod com;
 mod crt;
 pub mod core;
@@ -23,6 +24,7 @@ mod d3d8;
 mod d3d9;
 mod ddraw;
 mod dinput;
+mod dialog;
 mod dsound;
 mod eh;
 mod files;
@@ -39,6 +41,8 @@ mod quartz;
 mod sdl;
 mod text;
 mod user;
+mod vista;
+mod wmv;
 mod waveout;
 mod winmm;
 

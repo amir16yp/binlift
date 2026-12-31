@@ -39,6 +39,9 @@ pub static WEB32: System = System {
         "win32-crt-math", "crt/math.rs", "msvcrt's mathematics";
         "win32-crt-stdio", "crt/stdio.rs", "msvcrt's files and formatted text";
         "win32-crt-time", "crt/time.rs", "msvcrt's time";
+        // Named as the C library is, as its functions too leave their arguments
+        // to the caller.
+        "win32-crt-cabinet", "cabinet.rs", "cabinet.dll's unpacking";
         "win32-com", "com.rs", "COM's reference counts";
         "win32-d3d8", "d3d8.rs", "Direct3D 8 to WebGPU";
         "win32-d3d9", "d3d9.rs", "Direct3D 9 to WebGPU";
@@ -59,6 +62,7 @@ pub static WEB32: System = System {
         "win32-dinput", "dinput.rs", "DirectInput 8 in a browser";
         "win32-quartz", "quartz.rs", "COM's classes, and DirectShow that passes videos over";
         "win32-ddraw", "ddraw.rs", "DirectDraw 7 without pictures";
+        "win32-wmv", "wmv.rs", "The Windows Media reader, of sounds converted when building";
         "win32-winmm", "winmm.rs", "winmm's timers";
         "win32-mmio", "mmio.rs", "winmm's files of chunks";
         "win32-exceptions", "eh.rs", "exceptions of 32-bit programs";
@@ -68,6 +72,8 @@ pub static WEB32: System = System {
         "win32-joystick", "joystick.rs", "winmm's joysticks, from a gamepad";
         "win32-acm", "acm.rs", "msacm32's converters";
         "win32-net", "net.rs", "Sockets that reach nobody";
+        "win32-vista", "vista.rs", "what programs of Windows Vista and 7 ask for";
+        "win32-dialog", "dialog.rs", "dialogs from the program's templates";
         "win32-sdl2", "sdl/mod.rs", "SDL 2: its start, errors, time and messages";
         "win32-sdl2-stdlib", "sdl/stdlib.rs", "SDL 2's copy of the C library";
         "win32-sdl2-video", "sdl/video.rs", "SDL 2's window, display and OpenGL";

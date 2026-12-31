@@ -59,6 +59,8 @@ extern "C" {
     /// Read a PNG, JPEG or GIF of `len` bytes into `width` by `height` pixels of
     /// `0xAARRGGBB` at `to`, and wait for it.
     pub fn blw_decode(data: u32, len: u32, to: u32, width: u32, height: u32);
+    /// Show the dialog that this JSON describes, or none if it is empty.
+    pub fn blw_dialog(json: *const u8, len: usize);
     /// The ramp of the screen: 256 words for red, for green and for blue.
     pub fn blw_gamma(ramp: *const u16);
 }

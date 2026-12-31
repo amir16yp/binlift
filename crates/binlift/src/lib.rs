@@ -231,7 +231,8 @@ pub fn rebase(bytes: Vec<u8>, system: &System) -> Result<Vec<u8>> {
 
 /// The DLLs and plugins that a 32-bit program at `file` brings with it, to be
 /// lifted into one image with it. Each stays at the address it was linked for
-/// if that is free and below `end`, and is moved otherwise.
+/// if that is free, above the program and below `end`, and is moved otherwise.
+/// The program stays first: its headers are those of the image.
 pub fn together(file: &Path, bytes: &[u8], end: u64, replaced: &[&str]) -> Result<Vec<(String, Vec<u8>)>> {
     use lift_formats::pe::{Pe, MACHINE_I386};
     let folder = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -260,7 +261,7 @@ pub fn together(file: &Path, bytes: &[u8], end: u64, replaced: &[&str]) -> Resul
         let mut bytes = std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
         let Some(pe) = Pe::parse(&bytes).filter(|pe| pe.machine == MACHINE_I386) else { continue };
         let free = |r: &std::ops::Range<u64>, taken: &[std::ops::Range<u64>]| {
-            r.end <= end && taken.iter().all(|t| r.end <= t.start || t.end <= r.start)
+            r.start >= taken[0].start && r.end <= end && taken.iter().all(|t| r.end <= t.start || t.end <= r.start)
         };
         let mut at = span(&pe);
         if !free(&at, &taken) {

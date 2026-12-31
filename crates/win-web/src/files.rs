@@ -125,8 +125,16 @@ fn load(name: &str) -> Option<File> {
     Some(File { name: name.to_string(), data, length, at: 0, written: false })
 }
 
+/// All that is in a file.
+pub fn contents(name: &str) -> Option<Vec<u8>> {
+    let file = load(name)?;
+    let mut all = vec![0; file.length() as usize];
+    file.read_at(0, &mut all);
+    Some(all)
+}
+
 /// Every file's name.
-fn names() -> Vec<String> {
+pub fn names() -> Vec<String> {
     let n = unsafe { host::blw_file_list(std::ptr::null_mut(), 0) };
     let mut all = vec![0; n];
     unsafe { host::blw_file_list(all.as_mut_ptr(), n) };

@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// Files from this size on go into the build in pieces, of which the page fetches
 /// only those that the program reads. `worker.js` knows the size of a piece too.
@@ -202,6 +203,83 @@ fn cut(from: &Path, to: &Path) -> Result<u64> {
     }
 }
 
+/// The header of an ASF file, which holds Windows Media audio.
+const ASF: [u8; 16] = [0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11, 0xa6, 0xd9, 0, 0xaa, 0, 0x62, 0xce, 0x6c];
+const ASF_PROPERTIES: [u8; 16] =
+    [0xa1, 0xdc, 0xab, 0x8c, 0x47, 0xa9, 0xcf, 0x11, 0x8e, 0xe4, 0, 0xc0, 0x0c, 0x20, 0x53, 0x65];
+const ASF_VIDEO: [u8; 16] =
+    [0xc0, 0xef, 0x19, 0xbc, 0x4d, 0x5b, 0xcf, 0x11, 0xa8, 0xfd, 0, 0x80, 0x5f, 0x5c, 0x44, 0x2b];
+
+/// The ASF audio files that are somewhere in `bytes`: whole files, or
+/// resources of a program or a library.
+fn asf(bytes: &[u8]) -> Vec<&[u8]> {
+    let find = |within: &[u8], what: &[u8; 16]| within.windows(16).position(|w| w == what);
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(start) = find(&bytes[at..], &ASF).map(|n| at + n) {
+        at = start + 16;
+        let number = |o: usize| Some(u64::from_le_bytes(bytes.get(o..o + 8)?.try_into().ok()?) as usize);
+        let Some(header) = number(start + 16).and_then(|n| bytes.get(start..start.checked_add(n)?)) else {
+            continue;
+        };
+        let length = find(header, &ASF_PROPERTIES).and_then(|p| number(start + p + 40));
+        let Some(whole) = length.and_then(|n| bytes.get(start..start.checked_add(n)?)) else { continue };
+        if whole.len() >= header.len() && find(header, &ASF_VIDEO).is_none() {
+            found.push(whole);
+            at = start + whole.len();
+        }
+    }
+    found
+}
+
+/// The name of a sound by what is in it, as the runtime finds it: FNV-1a.
+fn media_name(data: &[u8]) -> String {
+    let hash = data.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3));
+    format!("binlift/wma/{hash:016x}.wav")
+}
+
+/// No browser decodes Windows Media, so every such sound is converted with
+/// `ffmpeg` and bundled, for the runtime to give the program in its place.
+/// Returns how many bytes were added.
+fn windows_media(sources: &[Vec<u8>], files: &Path, list: &mut Vec<serde_json::Value>) -> Result<u64> {
+    let sounds: BTreeMap<String, &[u8]> =
+        sources.iter().flat_map(|s| asf(s)).map(|data| (media_name(data), data)).collect();
+    if sounds.is_empty() {
+        return Ok(0);
+    }
+    progress::step(format_args!("converting {} Windows Media sounds", sounds.len()));
+    fs::create_dir_all(files.join("binlift/wma"))?;
+    let mut size = 0;
+    for (name, data) in &sounds {
+        let to = files.join(name);
+        let source = to.with_extension("wma");
+        fs::write(&source, data)?;
+        let status = Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-y", "-f", "asf", "-i"])
+            .arg(&source)
+            .args(["-vn", "-c:a", "adpcm_ima_wav"])
+            .arg(&to)
+            .status();
+        fs::remove_file(&source)?;
+        match status {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                progress::step(format_args!("warning: ffmpeg is not installed, so these sounds will be silent"));
+                return Ok(size);
+            }
+            Err(e) => return Err(e).context("cannot run ffmpeg"),
+            Ok(status) if !status.success() => {
+                progress::step(format_args!("warning: a sound could not be converted and will be silent"));
+                let _ = fs::remove_file(&to);
+            }
+            _ => {
+                size += fs::metadata(&to)?.len();
+                list.push(serde_json::json!([name, name]));
+            }
+        }
+    }
+    Ok(size)
+}
+
 /// Put the files of the program at `file`, whose contents are `bytes`, into
 /// `dir/files`, and their list into `dir/files.json`. `include` names more, as
 /// files, folders or patterns, relative to the program's folder or not.
@@ -277,6 +355,12 @@ pub fn collect(file: &Path, bytes: &[u8], include: &[String], dir: &Path) -> Res
         }
         list.push(serde_json::Value::Array(entry));
     }
+    let libraries = all.iter().filter(|(n, _)| n.to_ascii_lowercase().ends_with(".dll"));
+    let mut sources = vec![bytes.to_vec()];
+    for path in chosen.values().chain(libraries.map(|(_, path)| path)).collect::<BTreeSet<_>>() {
+        sources.push(fs::read(path)?);
+    }
+    size += windows_media(&sources, &files, &mut list)?;
     fs::write(dir.join("files.json"), serde_json::to_string_pretty(&list)?)?;
     // What stays behind, so that the page can say when one of these is missed.
     let left: Vec<String> = all.keys().filter(|n| !chosen.contains_key(*n)).map(|n| n.to_ascii_lowercase()).collect();

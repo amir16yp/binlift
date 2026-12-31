@@ -137,6 +137,13 @@ pub extern "C" fn x___set_app_type(_type: i32) {
 //= void __setusermatherr(ptr) => 0
 //= i32 _XcptFilter(i32, ptr) => 0
 //= i32 _except_handler3(ptr, ptr, ptr, ptr) => 1
+//= i32 _except_handler4_common(ptr, ptr, ptr, ptr, ptr, ptr) => 1
+//= i32 __CxxFrameHandler3(ptr, ptr, ptr, ptr) => 1
+//= i32 ?_set_new_mode@@YAHH@Z(i32) => 0
+//= i32 ?_set_new_handler@@YAP6AHI@ZP6AHI@Z@Z(ptr) => 0
+//= i32 _ismbblead(i32) => 0
+//= void ?terminate@@YAXXZ() = x_abort
+//= void _CxxThrowException(ptr, ptr) = x__CxxThrowException
 //= i32 _configure_narrow_argv|_configure_wide_argv(i32) => 0
 //= i32 _initialize_narrow_environment|_initialize_wide_environment() => 0
 //= i32 _set_fmode(i32) => 0
@@ -576,3 +583,9 @@ pub extern "C" fn x_localeconv() -> u32 {
 }
 //= i32 ___lc_codepage_func() => 1252
 //= i32 ___mb_cur_max_func() => 1
+
+// C++ exceptions are not carried to their handlers here.
+#[no_mangle]
+pub extern "C" fn x__CxxThrowException(_object: u32, _info: u32) {
+    crate::core::die("binlift: the program threw a C++ exception, which is not carried out on the web");
+}

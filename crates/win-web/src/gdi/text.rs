@@ -267,10 +267,9 @@ fn out(d: &mut Dc, x: i32, y: i32, text: &[u32], options: u32, area: Option<[i32
         let (p, q) = (d.point(r[0], r[1]), d.point(r[2], r[3]));
         [p.0.min(q.0), p.1.min(q.1), p.0.max(q.0), p.1.max(q.1)]
     });
-    if options & 2 != 0 {
-        if let Some(r) = area {
-            fill_spans(d, &rect_spans(d, r[0], r[1], r[2], r[3]), &Ink::Color(d.back_color), 13);
-        }
+    // `ETO_OPAQUE` fills the rectangle; with none, the background mode says.
+    if let Some(r) = area.filter(|_| options & 2 != 0) {
+        fill_spans(d, &rect_spans(d, r[0], r[1], r[2], r[3]), &Ink::Color(d.back_color), 13);
     } else if d.opaque && !text.is_empty() {
         let top = at.1.round() as i32 - m.ascent;
         let l = at.0.round() as i32;
@@ -299,7 +298,8 @@ fn ext(handle: u32, x: i32, y: i32, options: u32, area: u32, text: u32, count: u
     let Some(d) = dc(handle) else { return 0 };
     let area = (area != 0).then(|| std::array::from_fn(|i| read::<i32>(area + 4 * i as u32)));
     // Glyph numbers, which are not the page's, are left out.
-    let text = if options & 0x10 != 0 { Vec::new() } else { chars(text, count as i32, wide) };
+    // With `ETO_GLYPH_INDEX` they are glyphs, whose numbers here are the characters.
+    let text = chars(text, count as i32, wide || options & 0x10 != 0);
     out(d, x, y, &text, options, area, dx)
 }
 //= i32 ExtTextOutA(i32, i32, i32, i32, ptr, ptr, i32, ptr)
@@ -561,6 +561,248 @@ pub extern "C" fn x_GetCharABCWidthsA(handle: u32, first: u32, last: u32, to: u3
 pub extern "C" fn x_GetCharABCWidthsW(handle: u32, first: u32, last: u32, to: u32) -> i32 {
     abc(handle, first, last, to, true)
 }
+// The number of a character's glyph is the character's own, so that what asks
+// by numbers, as D3DX's fonts do, gets the same.
+//= i32 GetCharABCWidthsI(i32, i32, i32, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_GetCharABCWidthsI(handle: u32, first: u32, count: u32, which: u32, to: u32) -> i32 {
+    let Some(d) = dc(handle) else { return 0 };
+    let set = set_of(d);
+    let font = loaded(&set.font, set.scale);
+    for i in 0..count.min(0x1_0000) {
+        let code = if which == 0 { first + i } else { read::<u16>(which + 2 * i) as u32 };
+        let g = glyph(font, code);
+        let at = to + 12 * i;
+        write(at, g.left);
+        write(at + 4, g.width);
+        write(at + 8, g.advance - g.left - g.width);
+    }
+    1
+}
+//= i32 GetCharacterPlacementW(i32, ptr, i32, i32, ptr, i32)
+#[no_mangle]
+pub extern "C" fn x_GetCharacterPlacementW(handle: u32, text: u32, count: i32, _extent: i32, to: u32, _flags: u32) -> i32 {
+    let Some(d) = dc(handle) else { return 0 };
+    let set = set_of(d);
+    let tall = metrics(d);
+    let font = loaded(&set.font, set.scale);
+    // `GCP_RESULTSW`: the string, its order, how far each moves, the caret,
+    // the classes and the glyphs, then how many there are room for.
+    let [out, order, dx, caret, glyphs]: [u32; 5] =
+        std::array::from_fn(|i| if to == 0 { 0 } else { read(to + [4, 8, 12, 16, 24][i]) });
+    let room = if to == 0 { u32::MAX } else { read::<u32>(to + 28) };
+    let n = (count.max(0) as u32).min(room).min(0x1_0000);
+    let mut along = 0;
+    for i in 0..n {
+        let code: u16 = read(text + 2 * i);
+        let advance = glyph(font, code as u32).advance;
+        if out != 0 {
+            write(out + 2 * i, code);
+        }
+        if order != 0 {
+            write(order + 4 * i, i);
+        }
+        if dx != 0 {
+            write(dx + 4 * i, advance);
+        }
+        if caret != 0 {
+            write(caret + 4 * i, along);
+        }
+        if glyphs != 0 {
+            write(glyphs + 2 * i, code);
+        }
+        along += advance;
+    }
+    if to != 0 {
+        write(to + 28, n);
+        write(to + 32, n);
+    }
+    (tall.ascent + tall.descent) << 16 | (along & 0xffff)
+}
+//= i32 GetCharWidthI(i32, i32, i32, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_GetCharWidthI(handle: u32, first: u32, count: u32, which: u32, to: u32) -> i32 {
+    let Some(d) = dc(handle) else { return 0 };
+    let set = set_of(d);
+    let font = loaded(&set.font, set.scale);
+    for i in 0..count.min(0x1_0000) {
+        let code = if which == 0 { first + i } else { read::<u16>(which + 2 * i) as u32 };
+        write(to + 4 * i, glyph(font, code).advance);
+    }
+    1
+}
+//= i32 GetTextExtentPointI(i32, ptr, i32, ptr) = x_GetTextExtentPoint32W
+//= i32 GetTextExtentExPointI(i32, ptr, i32, i32, ptr, ptr, ptr) = x_GetTextExtentExPointW
+//= i32 GetFontUnicodeRanges(i32, ptr)
+#[no_mangle]
+pub extern "C" fn x_GetFontUnicodeRanges(_handle: u32, to: u32) -> i32 {
+    // Latin: of a `GLYPHSET`, its size, flags, count, and where each run
+    // starts and how long it is.
+    const RUNS: [(u16, u16); 3] = [(0x20, 95), (0xa0, 96), (0x100, 0x180)];
+    if to != 0 {
+        let all: u32 = RUNS.iter().map(|r| r.1 as u32).sum();
+        for (i, v) in [28, 0, all, RUNS.len() as u32].iter().enumerate() {
+            write(to + 4 * i as u32, *v);
+        }
+        for (i, (first, count)) in RUNS.iter().enumerate() {
+            write(to + 16 + 4 * i as u32, *first);
+            write(to + 18 + 4 * i as u32, *count);
+        }
+    }
+    28
+}
+
+// ---- Uniscribe ----------------------------------------------------------------
+// Text from left to right only: one run, a glyph for each character, which has
+// the character's number. D3DX's fonts are drawn through this.
+
+//= i32 ScriptItemize(ptr, i32, i32, ptr, ptr, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_ScriptItemize(_text: u32, count: u32, _most: u32, _control: u32, _state: u32, items: u32, n: u32) -> i32 {
+    // The run, and where it ends.
+    for (i, v) in [0, 0, count, 0].iter().enumerate() {
+        write(items + 4 * i as u32, *v);
+    }
+    put(n, 1u32);
+    0
+}
+//= i32 ScriptShape(i32, ptr, ptr, i32, i32, ptr, ptr, ptr, ptr, ptr)
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn x_ScriptShape(
+    handle: u32,
+    cache: u32,
+    text: u32,
+    count: u32,
+    most: u32,
+    _analysis: u32,
+    glyphs: u32,
+    clusters: u32,
+    attributes: u32,
+    n: u32,
+) -> i32 {
+    if count > most {
+        return 0x8007_000eu32 as i32;
+    }
+    if handle != 0 {
+        put(cache, handle);
+    }
+    for i in 0..count {
+        write(glyphs + 2 * i, read::<u16>(text + 2 * i));
+        write(clusters + 2 * i, i as u16);
+        // Each begins a cluster.
+        write(attributes + 2 * i, 0x10u16);
+    }
+    write(n, count);
+    0
+}
+//= i32 ScriptPlace(i32, ptr, ptr, i32, ptr, ptr, ptr, ptr, ptr)
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn x_ScriptPlace(
+    handle: u32,
+    cache: u32,
+    glyphs: u32,
+    count: u32,
+    _attributes: u32,
+    _analysis: u32,
+    advances_to: u32,
+    offsets: u32,
+    abc: u32,
+) -> i32 {
+    let handle = if handle != 0 || cache == 0 { handle } else { read(cache) };
+    // `E_PENDING`: it asks again with a device.
+    let Some(d) = dc(handle) else { return 0x8000_000au32 as i32 };
+    put(cache, handle);
+    let text: Vec<u32> = (0..count).map(|i| read::<u16>(glyphs + 2 * i) as u32).collect();
+    let mut sum = 0;
+    for (i, a) in advances(d, &text).into_iter().enumerate() {
+        write(advances_to + 4 * i as u32, a);
+        write(offsets + 8 * i as u32, 0u64);
+        sum += a;
+    }
+    if abc != 0 {
+        for (i, v) in [0, sum, 0].iter().enumerate() {
+            write(abc + 4 * i as u32, *v);
+        }
+    }
+    0
+}
+//= i32 ScriptTextOut(i32, ptr, i32, i32, i32, ptr, ptr, ptr, i32, ptr, i32, ptr, ptr, ptr)
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn x_ScriptTextOut(
+    handle: u32,
+    _cache: u32,
+    x: i32,
+    y: i32,
+    options: u32,
+    area: u32,
+    _analysis: u32,
+    _reserved: u32,
+    _length: i32,
+    glyphs: u32,
+    count: u32,
+    advances: u32,
+    justified: u32,
+    _offsets: u32,
+) -> i32 {
+    let steps = if justified != 0 { justified } else { advances };
+    x_ExtTextOutW(handle, x, y, options, area, glyphs, count, steps);
+    0
+}
+//= i32 ScriptBreak(ptr, i32, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_ScriptBreak(text: u32, count: u32, _analysis: u32, to: u32) -> i32 {
+    let mut spaced = false;
+    for i in 0..count {
+        let space = read::<u16>(text + 2 * i) == 32;
+        // May break before, is white space, and may stop at the character and
+        // at the word.
+        let word = spaced && !space;
+        write(to + i, (word as u8) | (space as u8) << 1 | 4 | (word as u8) << 3);
+        spaced = space;
+    }
+    0
+}
+//= i32 ScriptGetProperties(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_ScriptGetProperties(to: u32, count: u32) -> i32 {
+    // One script, with nothing to say of it.
+    let at = global!(PROPERTIES: u32 = 0);
+    if *at == 0 {
+        *at = alloc(12);
+        bytes(*at, 12).fill(0);
+        write(*at, *at + 4);
+    }
+    put(to, *at);
+    put(count, 1u32);
+    0
+}
+//= i32 ScriptGetFontProperties(i32, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_ScriptGetFontProperties(_handle: u32, _cache: u32, to: u32) -> i32 {
+    // The glyphs that are blank, missing, wrong and a stretcher, and its width.
+    for (i, v) in [32u16, 0, 0, 32].iter().enumerate() {
+        write(to + 4 + 2 * i as u32, *v);
+    }
+    write(to + 12, 0u32);
+    0
+}
+//= i32 ScriptFreeCache(ptr)
+#[no_mangle]
+pub extern "C" fn x_ScriptFreeCache(cache: u32) -> i32 {
+    put(cache, 0u32);
+    0
+}
+//= i32 ScriptApplyDigitSubstitution(ptr, ptr, ptr) => 0
+//= i32 ScriptRecordDigitSubstitution(i32, ptr) => 0
+//= i32 ScriptJustify(ptr, ptr, i32, i32, i32, ptr) => 0
+//= i32 ScriptStringAnalyse(i32, ptr, i32, i32, i32, i32, i32, ptr, ptr, ptr, ptr, ptr, ptr) => -2147467263
+//= i32 ScriptStringOut(ptr, i32, i32, i32, ptr, i32, i32, i32) => -2147467263
+//= i32 ScriptStringFree(ptr) => 0
+//= i32 ScriptStringCPtoX(ptr, i32, i32, ptr) => -2147467263
+//= ptr ScriptString_pSize(ptr) => 0
 fn face_name(handle: u32, room: u32, to: u32, wide: bool) -> i32 {
     let Some(d) = dc(handle) else { return 0 };
     let face = gdi().font(d.font).face;

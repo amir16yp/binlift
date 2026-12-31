@@ -80,6 +80,8 @@ pub extern "C" fn x_CoCreateInstance(class: u32, _outer: u32, _context: u32, iid
         0xe436_ebb3 | 0xe436_ebb8 => new_graph(),
         // DirectSound, and DirectSound 8.
         0x47d4_d946 | 0x3901_cc3f => crate::dsound::device(),
+        // Game Explorer, which the games of Windows 7 ask of parental controls.
+        0x9a5e_a990 => com::create("IGameExplorer"),
         _ => return 0x8004_0154u32 as i32,
     };
     let result = com::x_IUnknown_QueryInterface(object, iid, to);

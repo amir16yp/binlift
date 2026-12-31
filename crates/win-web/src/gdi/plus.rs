@@ -261,13 +261,26 @@ fn oval(x: f32, y: f32, w: f32, h: f32) -> Points {
 
 //= i32 GdiplusStartup(ptr, ptr, ptr)
 #[no_mangle]
-pub extern "C" fn x_GdiplusStartup(token: u32, _input: u32, output: u32) -> i32 {
+pub extern "C" fn x_GdiplusStartup(token: u32, input: u32, output: u32) -> i32 {
     put(token, 1u32);
     if output != 0 {
         bytes(output, 8).fill(0);
+        // A program that asks for no thread of GDI+'s own is given what to
+        // call before and after its messages instead.
+        if input != 0 && read::<u32>(input + 8) != 0 {
+            write(output, crate::core::named("GdiplusNotificationHook"));
+            write(output + 4, crate::core::named("GdiplusNotificationUnhook"));
+        }
     }
     OK
 }
+//= i32 GdiplusNotificationHook(ptr)
+#[no_mangle]
+pub extern "C" fn x_GdiplusNotificationHook(token: u32) -> i32 {
+    put(token, 1u32);
+    OK
+}
+//= void GdiplusNotificationUnhook(ptr) => 0
 //= void GdiplusShutdown(ptr)
 #[no_mangle]
 pub extern "C" fn x_GdiplusShutdown(_token: u32) {}
@@ -1048,6 +1061,11 @@ fn decode(data: u32, length: u32, to: u32) -> i32 {
         let Some(dib) = blit::from_info(data + 14, data + read::<u32>(data + 10), 0, 0) else { return UNKNOWN_IMAGE };
         let from = dib.surface;
         let new = new_image(from.width, from.height, if from.bpp == 32 { RGB32 } else { RGB24 });
+        // The numbers of an 8-bit image are kept, which a lock may ask for.
+        if from.bpp == 8 {
+            let all = (0..from.height).flat_map(|y| (0..from.width).map(move |x| (x, y)));
+            indices().insert(new, all.map(|(x, y)| from.raw(x, y) as u8).collect());
+        }
         if let Some((s, _)) = image(new) {
             for y in 0..from.height {
                 for x in 0..from.width {
@@ -1157,6 +1175,7 @@ pub extern "C" fn x_GdipCloneImage(picture: u32, to: u32) -> i32 {
 //= i32 GdipDisposeImage(ptr)
 #[no_mangle]
 pub extern "C" fn x_GdipDisposeImage(picture: u32) -> i32 {
+    indices().remove(&picture);
     match things().remove(&picture) {
         Some(Thing::Image { bitmap, .. }) => {
             delete(bitmap);
@@ -1221,15 +1240,75 @@ pub extern "C" fn x_GdipBitmapSetPixel(picture: u32, x: i32, y: i32, color: u32)
 fn locks() -> &'static mut BTreeMap<u32, (u32, [i32; 4])> {
     global!(LOCKS: BTreeMap<u32, (u32, [i32; 4])> = BTreeMap::new())
 }
+/// The palette numbers of the pixels of 8-bit images, row by row.
+fn indices() -> &'static mut BTreeMap<u32, Vec<u8>> {
+    global!(INDICES: BTreeMap<u32, Vec<u8>> = BTreeMap::new())
+}
+/// The copies of those that are locked, to be freed.
+fn index_locks() -> &'static mut BTreeMap<u32, u32> {
+    global!(LOCKS: BTreeMap<u32, u32> = BTreeMap::new())
+}
+/// Locks that are to be written back from the program's own buffer: where it
+/// is, how far apart its rows are, the bytes of a pixel and what part.
+fn user_locks() -> &'static mut std::collections::BTreeMap<u32, (u32, i32, u32, [i32; 4])> {
+    crate::core::global!(LOCKS: std::collections::BTreeMap<u32, (u32, i32, u32, [i32; 4])> = std::collections::BTreeMap::new())
+}
 //= i32 GdipBitmapLockBits(ptr, ptr, i32, i32, ptr)
 #[no_mangle]
-pub extern "C" fn x_GdipBitmapLockBits(picture: u32, area: u32, _flags: u32, format: u32, data: u32) -> i32 {
+pub extern "C" fn x_GdipBitmapLockBits(picture: u32, area: u32, flags: u32, format: u32, data: u32) -> i32 {
     let Some((s, own)) = image(picture) else { return INVALID };
     let [x, y, w, h]: [i32; 4] = if area == 0 { [0, 0, s.width, s.height] } else { std::array::from_fn(|i| read(area + 4 * i as u32)) };
     if x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > s.width || y + h > s.height {
         return INVALID;
     }
     let format = if format == 0 { own } else { format };
+    // `ImageLockModeUserInputBuf`: the pixels go where the program says.
+    if flags & 4 != 0 {
+        let (stride, to): (i32, u32) = (read(data + 8), read(data + 16));
+        let size = (format >> 8 & 255) / 8;
+        if size != 3 && size != 4 {
+            return NOT_DONE;
+        }
+        for row in 0..h {
+            for col in 0..w {
+                let mut c = s.raw(x + col, y + row);
+                if size == 4 && s.bpp != 32 {
+                    c |= 0xff00_0000;
+                }
+                // `PixelFormat32bppPARGB` has the colours times the alpha.
+                if format == 0x000e_200b {
+                    let a = c >> 24;
+                    let part = |at: u32| ((c >> at & 255) * a / 255) << at;
+                    c = a << 24 | part(16) | part(8) | part(0);
+                }
+                let at = to.wrapping_add((row * stride + size as i32 * col) as u32);
+                bytes(at, size).copy_from_slice(&c.to_le_bytes()[..size as usize]);
+            }
+        }
+        // To be read back when it is unlocked, if it is to be written.
+        if flags & 2 != 0 {
+            user_locks().insert(data, (to, stride, size, [x, y, w, h]));
+        }
+        for (i, v) in [w as u32, h as u32, stride as u32, format].iter().enumerate() {
+            write(data + 4 * i as u32, *v);
+        }
+        return OK;
+    }
+    // `PixelFormat8bppIndexed`, to read.
+    if format == 0x0003_0803 {
+        let Some(all) = indices().get(&picture) else { return NOT_DONE };
+        let stride = (w + 3) & !3;
+        let copy = alloc((stride * h) as u32);
+        for row in 0..h {
+            let from = ((y + row) * s.width + x) as usize;
+            bytes(copy + (row * stride) as u32, w as u32).copy_from_slice(&all[from..from + w as usize]);
+        }
+        index_locks().insert(data, copy);
+        for (i, v) in [w as u32, h as u32, stride as u32, format, copy, 0].iter().enumerate() {
+            write(data + 4 * i as u32, *v);
+        }
+        return OK;
+    }
     // 32 bits are the image's own; 24 are a copy.
     let scan = match format >> 8 & 255 {
         32 => s.top + (y * s.stride + 4 * x) as u32,
@@ -1257,6 +1336,19 @@ pub extern "C" fn x_GdipBitmapLockBits(picture: u32, area: u32, _flags: u32, for
 #[no_mangle]
 pub extern "C" fn x_GdipBitmapUnlockBits(picture: u32, data: u32) -> i32 {
     let Some((s, _)) = image(picture) else { return INVALID };
+    if let Some((from, stride, size, [x, y, w, h])) = user_locks().remove(&data) {
+        for row in 0..h {
+            for col in 0..w {
+                let mut c = [0, 0, 0, 0xff];
+                let at = from.wrapping_add((row * stride + size as i32 * col) as u32);
+                c[..size as usize].copy_from_slice(bytes(at, size));
+                s.set_raw(x + col, y + row, u32::from_le_bytes(c));
+            }
+        }
+    }
+    if let Some(copy) = index_locks().remove(&data) {
+        free(copy);
+    }
     if let Some((copy, [x, y, w, h])) = locks().remove(&data) {
         let stride = row_bytes(w, 24);
         for row in 0..h {
@@ -1559,3 +1651,16 @@ pub extern "C" fn x_GdipMeasureString(g_handle: u32, narrow: u32, count: i32, fo
     delete(temporary);
     OK
 }
+
+// Regions of GDI are not made into GDI+'s: what is drawn is not clipped by one.
+//= i32 GdipCreateRegionHrgn(ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_GdipCreateRegionHrgn(_region: u32, to: u32) -> i32 {
+    write(to, 1u32);
+    0
+}
+//= i32 GdipSetClipRegion(ptr, ptr, i32) => 0
+//= i32 GdipFillRegion(ptr, ptr, ptr) => 0
+//= i32 GdipDeleteRegion(ptr) => 0
+//= i32 GdipCreateFontFromLogfontA(ptr, ptr, ptr) => 3
+//= i32 GdipImageRotateFlip(ptr, i32) => 0

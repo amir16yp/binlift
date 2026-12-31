@@ -150,6 +150,8 @@ async function start() {
         gamma(m.ramp);
       } else if (m.type === "cursor") {
         canvas.style.cursor = m.shown ? "" : "none";
+      } else if (m.type === "dialog") {
+        dialog(m.spec);
       } else if (m.type === "mouse") {
         hold(m.held);
       } else if (m.type === "file") {
@@ -185,6 +187,73 @@ async function start() {
   run(null);
 
   // Events: four words each, in a ring that the program reads.
+  // A dialog of the program, over the picture. What is clicked in it goes to the
+  // program, which says what it is like after.
+  let box = null;
+  function dialog(spec) {
+    box?.remove();
+    box = null;
+    if (!spec) return;
+    // Pixels of a dialog unit, as Windows has them with its usual font.
+    const across = 1.75, down = 1.875;
+    const element = (tag, style, words) => {
+      const made = document.createElement(tag);
+      made.style.cssText = style;
+      if (words !== undefined) made.textContent = words;
+      return made;
+    };
+    const click = (id) => () => send(10, id);
+    box = element("div", "position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#0006;z-index:1");
+    const width = spec.width * across, height = spec.height * down;
+    const scale = Math.min(1.25, (innerWidth - 16) / width, (innerHeight - 48) / height);
+    const frame = element("div", `background:#f0f0f0;color:#111;border-radius:8px;box-shadow:0 8px 32px #0009;overflow:hidden;zoom:${scale};font:12px "Segoe UI",system-ui,sans-serif`);
+    const bar = element("div", "display:flex;justify-content:space-between;padding:6px 10px;background:#fff", spec.title);
+    const close = element("button", "border:0;background:none;cursor:pointer", "\u2715");
+    close.onclick = click(2);
+    bar.append(close);
+    const body = element("div", `position:relative;width:${width}px;height:${height}px`);
+    let first = null;
+    for (const c of spec.controls) {
+      // `&` marks the letter of a key, and `&&` is one.
+      const words = c.text.replace(/&(.)/g, "$1");
+      const place = `position:absolute;left:${c.x * across}px;top:${c.y * down}px;width:${c.w * across}px;height:${c.h * down}px;box-sizing:border-box;white-space:pre-line;overflow:hidden;margin:0;`;
+      let made;
+      if (c.kind === "button" || c.kind === "default") {
+        // What has more lines has its name on the first.
+        const [name, ...rest] = words.split("\n");
+        made = element("button", place + "cursor:pointer;font:inherit;line-height:1.2", name);
+        if (rest.length) made.append(element("small", "display:block;color:#555", rest.join("\n")));
+        made.onclick = click(c.id);
+        if (c.kind === "default") first = made;
+      } else if (c.kind === "check" || c.kind === "radio") {
+        made = element("label", place + "display:flex;gap:4px;align-items:center;cursor:pointer");
+        const mark = element("input", "margin:0;flex:none");
+        mark.type = c.kind === "check" ? "checkbox" : "radio";
+        mark.checked = c.checked;
+        mark.disabled = !c.enabled;
+        mark.onclick = click(c.id);
+        made.append(mark, element("span", "line-height:1.2", words));
+      } else if (c.kind === "group") {
+        made = element("fieldset", place + "border:1px solid #ccc;pointer-events:none;padding:0 4px");
+        made.append(element("legend", "", words));
+      } else if (c.kind === "progress") {
+        made = element("progress", place);
+      } else {
+        made = element("div", place + "line-height:1.2", words);
+      }
+      made.disabled = !c.enabled;
+      body.append(made);
+    }
+    frame.append(bar, body);
+    box.append(frame);
+    box.onkeydown = (e) => {
+      if (e.key === "Escape") send(10, 2);
+      e.stopPropagation();
+    };
+    box.onkeyup = (e) => e.stopPropagation();
+    document.body.append(box);
+    (first || body.querySelector("button"))?.focus();
+  }
   function send(type, a = 0, b = 0, c = 0) {
     const head = Atomics.load(control, EVENT_HEAD);
     if (head - Atomics.load(control, TAIL) >= EVENTS) return;

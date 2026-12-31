@@ -382,9 +382,9 @@ fn cut(length: u32, capacity: u32) -> u32 {
 /// The libraries of Windows that a program may load: their handles are numbers
 /// that are never memory.
 /// `dpnhpast` is DirectPlay's, by which programs know a complete DirectX.
-const LIBRARIES: [&str; 16] = [
+const LIBRARIES: [&str; 19] = [
     "kernel32", "user32", "gdi32", "advapi32", "d3d8", "dsound", "dinput8", "winmm", "d3d9", "shell32", "ole32", "ws2_32",
-    "ddraw", "dpnhpast", "opengl32", "msacm32",
+    "ddraw", "dpnhpast", "opengl32", "msacm32", "usp10", "cabinet", "wmvcore",
 ];
 const LIBRARY: u32 = 0x7fff_0000;
 
@@ -1103,6 +1103,63 @@ fn base_of(module: u32) -> u32 {
 /// The entry of a resource: where it is and its size.
 fn resource(module: u32, name: Name, kind: Name) -> Option<u32> {
     let base = base_of(module);
+    let own = resource_in(base, &name, &kind);
+    if own.is_none() && base == rt::core().image_base && mui() != 0 {
+        return resource_in(mui(), &name, &kind);
+    }
+    own
+}
+
+/// The program's resources of its language, which Windows keeps in a file of
+/// their own: `<program>.exe.mui`, laid out in memory, or 0. What its entries
+/// say of where the data is counts from the program's start, as `LoadResource`
+/// expects.
+fn mui() -> u32 {
+    let at = global!(MUI: Option<u32> = None);
+    *at.get_or_insert_with(|| load_mui().unwrap_or(0))
+}
+
+fn load_mui() -> Option<u32> {
+    let name = crate::files::names().into_iter().find(|n| n.ends_with(".exe.mui"))?;
+    let path = alloc(name.len() as u32 + 1);
+    put_str(path, name.len() as u32 + 1, name.as_bytes());
+    let file = crate::files::x_CreateFileA(path, 0x8000_0000, 1, 0, 3, 0, 0);
+    free(path);
+    let length = u32::try_from(crate::files::x_GetFileSize(file, 0)).ok()?;
+    let (all, done) = (alloc(length), alloc(4));
+    crate::files::x_ReadFile(file, all, length, done, 0);
+    free(done);
+    x_CloseHandle(file);
+    let header = all + read::<u32>(all + 0x3c);
+    let (sections, optional) = (read::<u16>(header + 6) as u32, read::<u16>(header + 20) as u32);
+    let image = alloc(read(header + 24 + 56));
+    let headers: u32 = read(header + 24 + 60);
+    bytes(image, headers).copy_from_slice(bytes(all, headers));
+    for i in 0..sections {
+        let s = header + 24 + optional + 40 * i;
+        let (rva, raw, from): (u32, u32, u32) = (read(s + 12), read(s + 16), read(s + 20));
+        bytes(image + rva, raw).copy_from_slice(bytes(all + from, raw));
+    }
+    free(all);
+    let root = image + read::<u32>(image + read::<u32>(image + 0x3c) + 24 + 96 + 16);
+    let by = image.wrapping_sub(rt::core().image_base);
+    // Types, names and languages; an entry without the top bit is data.
+    let mut folders = vec![root];
+    while let Some(folder) = folders.pop() {
+        let count = read::<u16>(folder + 12) as u32 + read::<u16>(folder + 14) as u32;
+        for i in 0..count {
+            let to: u32 = read(folder + 16 + 8 * i + 4);
+            if to >> 31 != 0 {
+                folders.push(root + (to & 0x7fff_ffff));
+            } else {
+                write(root + to, read::<u32>(root + to).wrapping_add(by));
+            }
+        }
+    }
+    Some(image)
+}
+
+fn resource_in(base: u32, name: &Name, kind: &Name) -> Option<u32> {
     let directory = read::<u32>(base + read::<u32>(base + 0x3c) + 24 + 96 + 16);
     if directory == 0 {
         return None;
@@ -1126,7 +1183,7 @@ fn resource(module: u32, name: Name, kind: Name) -> Option<u32> {
         })
     };
     // Of its languages, the first.
-    inside(inside(inside(root, Some(&kind))?, Some(&name))?, None)
+    inside(inside(inside(root, Some(kind))?, Some(name))?, None)
 }
 fn find_resource(module: u32, name: u32, kind: u32, wide: bool) -> u32 {
     resource(module, name_of(name, wide), name_of(kind, wide)).unwrap_or_else(|| {
@@ -1150,7 +1207,7 @@ pub extern "C" fn x_LoadResource(module: u32, entry: u32) -> u32 {
     if entry == 0 {
         return 0;
     }
-    base_of(module) + read::<u32>(entry)
+    base_of(module).wrapping_add(read::<u32>(entry))
 }
 //= ptr LockResource(ptr)
 #[no_mangle]
