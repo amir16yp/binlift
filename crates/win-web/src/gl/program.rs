@@ -35,7 +35,9 @@ struct Programs {
     wide: usize,
     /// Shaders by their text, and declarations by their attributes.
     shaders: BTreeMap<String, u32>,
-    declarations: BTreeMap<u32, u32>,
+    declarations: BTreeMap<(u32, u32), u32>,
+    /// The attributes that were last set as whole numbers, a bit each.
+    wholes: u32,
     /// Whether the program is left aside for the moment.
     aside: bool,
 }
@@ -52,6 +54,7 @@ fn state() -> &'static mut Programs {
         wide: 0,
         shaders: BTreeMap::new(),
         declarations: BTreeMap::new(),
+        wholes: 0,
         aside: false,
     })
 }
@@ -73,25 +76,35 @@ fn bound(pixel: bool) -> Option<&'static mut Program> {
 }
 /// The program for vertices, if it is used.
 pub fn vertex_code() -> Option<Rc<Code>> {
-    if !on(VERTEX) || state().aside {
+    if state().aside {
+        return None;
+    }
+    // A program of GLSL takes the place of those of the extensions.
+    if let Some(code) = shaders::vertex_code() {
+        return Some(code);
+    }
+    if !on(VERTEX) {
         return None;
     }
     bound(false)?.code.clone()
 }
 pub fn vertex_on() -> bool {
-    on(VERTEX) && !state().aside && bound(false).is_some_and(|p| p.code.is_some())
+    vertex_code().is_some()
 }
 /// Whether something else than OpenGL's own stage makes the pixels.
 pub fn pixels_on() -> bool {
-    on(FRAGMENT) || on(shade::SHADER) || on(combine::COMBINERS)
+    on(FRAGMENT) || on(shade::SHADER) || on(combine::COMBINERS) || shaders::pixel_code().is_some()
 }
 /// Whether nothing can be drawn, as a program that is used is wrong.
 pub fn broken() -> bool {
+    if shaders::on() {
+        return false;
+    }
     [(VERTEX, false), (FRAGMENT, true)].into_iter().any(|(what, pixel)| on(what) && bound(pixel).is_none_or(|p| p.code.is_none()))
 }
 /// Whether the stage for pixels has fog of its own.
 pub fn fogs() -> bool {
-    on(FRAGMENT) || (on(combine::COMBINERS) && !on(shade::SHADER))
+    shaders::pixel_code().is_some() || on(FRAGMENT) || (on(combine::COMBINERS) && !on(shade::SHADER))
 }
 /// Whether the planes of `glClipPlane` cut what is drawn.
 pub fn cuts() -> bool {
@@ -352,7 +365,7 @@ fn row_of(m: &Matrix, row: usize) -> [f32; 4] {
 }
 
 /// What a constant is now.
-fn constant(slot: &Slot, pixel: bool, own: Option<&BTreeMap<u32, [f32; 4]>>) -> [f32; 4] {
+pub(super) fn constant(slot: &Slot, pixel: bool, own: Option<&BTreeMap<u32, [f32; 4]>>) -> [f32; 4] {
     let s = set();
     let four = |v: &[f32]| -> [f32; 4] { std::array::from_fn(|i| v.get(i).copied().unwrap_or((i == 3) as u8 as f32)) };
     // Diffuse, ambient, specular and emission lie in this order.
@@ -443,6 +456,7 @@ fn common(n: usize) -> [f32; 4] {
         1 => [1.0, 0.0, 0.0, 0.0],
         2 => [now.normal[0], now.normal[1], now.normal[2], 1.0],
         3 => color(now.color),
+        5 => [now.fog, 0.0, 0.0, 1.0],
         4 => {
             let [r, g, b, _] = color(now.second);
             [r, g, b, 1.0]
@@ -451,17 +465,33 @@ fn common(n: usize) -> [f32; 4] {
         _ => [0.0, 0.0, 0.0, 1.0],
     }
 }
+/// What an attribute is now, for a shader that takes whole numbers there or not:
+/// one that was never set so is 0, 0, 0 and 1.
+fn for_slot(whole: u32, n: usize) -> [f32; 4] {
+    if whole >> n & 1 != 0 && state().wholes >> n & 1 == 0 {
+        return [0, 0, 0, 1].map(f32::from_bits);
+    }
+    current(n)
+}
 fn current(n: usize) -> [f32; 4] {
     let (value, then) = state().set[n];
     let now = common(n);
     if now == then { value } else { now }
 }
 /// Set the attribute of a number; the first makes a vertex.
+/// `glVertexAttribI*`: the numbers are kept as their bits.
+pub fn whole(n: u32, v: [u32; 4]) {
+    attribute(n, v.map(f32::from_bits));
+    if n < 16 {
+        lists::record(move || state().wholes |= 1 << n);
+    }
+}
 fn attribute(n: u32, v: [f32; 4]) {
     if n >= 16 {
         return wrong(INVALID_VALUE);
     }
     lists::record(move || {
+        state().wholes &= !(1 << n);
         if n == 0 {
             corner(v);
         } else {
@@ -480,6 +510,7 @@ fn source(n: usize) -> Option<Array> {
         0 => &g.position,
         2 => &g.normal,
         3 => &g.color,
+        5 => &g.fog,
         8..=15 => &g.uv[n - 8],
         _ => return None,
     };
@@ -504,7 +535,14 @@ pub fn row(at: [f32; 4]) -> u32 {
     s.wide = code.attributes.len();
     let n = s.rows.len() / s.wide.max(1);
     for &a in &code.attributes {
-        s.rows.push(if a == 0 { at } else { current(a) });
+        s.rows.push(match a {
+            0 => at,
+            // `gl_VertexID`, which is no attribute of OpenGL's.
+            16 => [n as f32, 0.0, 0.0, 0.0],
+            // Where transform feedback puts it.
+            17 => [0.0; 4],
+            _ => for_slot(code.whole, a),
+        });
     }
     n as u32
 }
@@ -516,10 +554,18 @@ pub fn rows(first: u32, count: u32) -> u32 {
     s.rows.resize(s.wide * count as usize, [0.0; 4]);
     for (k, &a) in code.attributes.iter().enumerate() {
         let values = s.rows.iter_mut().skip(k).step_by(s.wide);
+        if a == 17 {
+            values.for_each(|v| *v = [0.0; 4]);
+            continue;
+        }
+        if a == 16 {
+            values.zip(first..).for_each(|(v, i)| *v = [i as f32, 0.0, 0.0, 0.0]);
+            continue;
+        }
         match source(a) {
             Some(from) => values.zip(first..).for_each(|(v, i)| *v = numbers(&from, i, from.part)),
             None => {
-                let now = current(a);
+                let now = for_slot(code.whole, a);
                 values.for_each(|v| *v = now);
             }
         }
@@ -568,40 +614,75 @@ macro_rules! vectors {
     )*};
 }
 //= void glVertexAttrib1fARB(i32, float)
+//= void glVertexAttrib1f(i32, float) = x_glVertexAttrib1fARB
 //= void glVertexAttrib1fvARB(i32, ptr)
+//= void glVertexAttrib1fv(i32, ptr) = x_glVertexAttrib1fvARB
 //= void glVertexAttrib1dARB(i32, double)
+//= void glVertexAttrib1d(i32, double) = x_glVertexAttrib1dARB
 //= void glVertexAttrib1dvARB(i32, ptr)
+//= void glVertexAttrib1dv(i32, ptr) = x_glVertexAttrib1dvARB
 //= void glVertexAttrib1sARB(i32, s16)
+//= void glVertexAttrib1s(i32, s16) = x_glVertexAttrib1sARB
 //= void glVertexAttrib1svARB(i32, ptr)
+//= void glVertexAttrib1sv(i32, ptr) = x_glVertexAttrib1svARB
 //= void glVertexAttrib2fARB(i32, float, float)
+//= void glVertexAttrib2f(i32, float, float) = x_glVertexAttrib2fARB
 //= void glVertexAttrib2fvARB(i32, ptr)
+//= void glVertexAttrib2fv(i32, ptr) = x_glVertexAttrib2fvARB
 //= void glVertexAttrib2dARB(i32, double, double)
+//= void glVertexAttrib2d(i32, double, double) = x_glVertexAttrib2dARB
 //= void glVertexAttrib2dvARB(i32, ptr)
+//= void glVertexAttrib2dv(i32, ptr) = x_glVertexAttrib2dvARB
 //= void glVertexAttrib2sARB(i32, s16, s16)
+//= void glVertexAttrib2s(i32, s16, s16) = x_glVertexAttrib2sARB
 //= void glVertexAttrib2svARB(i32, ptr)
+//= void glVertexAttrib2sv(i32, ptr) = x_glVertexAttrib2svARB
 //= void glVertexAttrib3fARB(i32, float, float, float)
+//= void glVertexAttrib3f(i32, float, float, float) = x_glVertexAttrib3fARB
 //= void glVertexAttrib3fvARB(i32, ptr)
+//= void glVertexAttrib3fv(i32, ptr) = x_glVertexAttrib3fvARB
 //= void glVertexAttrib3dARB(i32, double, double, double)
+//= void glVertexAttrib3d(i32, double, double, double) = x_glVertexAttrib3dARB
 //= void glVertexAttrib3dvARB(i32, ptr)
+//= void glVertexAttrib3dv(i32, ptr) = x_glVertexAttrib3dvARB
 //= void glVertexAttrib3sARB(i32, s16, s16, s16)
+//= void glVertexAttrib3s(i32, s16, s16, s16) = x_glVertexAttrib3sARB
 //= void glVertexAttrib3svARB(i32, ptr)
+//= void glVertexAttrib3sv(i32, ptr) = x_glVertexAttrib3svARB
 //= void glVertexAttrib4fARB(i32, float, float, float, float)
+//= void glVertexAttrib4f(i32, float, float, float, float) = x_glVertexAttrib4fARB
 //= void glVertexAttrib4fvARB(i32, ptr)
+//= void glVertexAttrib4fv(i32, ptr) = x_glVertexAttrib4fvARB
 //= void glVertexAttrib4dARB(i32, double, double, double, double)
+//= void glVertexAttrib4d(i32, double, double, double, double) = x_glVertexAttrib4dARB
 //= void glVertexAttrib4dvARB(i32, ptr)
+//= void glVertexAttrib4dv(i32, ptr) = x_glVertexAttrib4dvARB
 //= void glVertexAttrib4sARB(i32, s16, s16, s16, s16)
+//= void glVertexAttrib4s(i32, s16, s16, s16, s16) = x_glVertexAttrib4sARB
 //= void glVertexAttrib4svARB(i32, ptr)
+//= void glVertexAttrib4sv(i32, ptr) = x_glVertexAttrib4svARB
 //= void glVertexAttrib4bvARB(i32, ptr)
+//= void glVertexAttrib4bv(i32, ptr) = x_glVertexAttrib4bvARB
 //= void glVertexAttrib4ivARB(i32, ptr)
+//= void glVertexAttrib4iv(i32, ptr) = x_glVertexAttrib4ivARB
 //= void glVertexAttrib4ubvARB(i32, ptr)
+//= void glVertexAttrib4ubv(i32, ptr) = x_glVertexAttrib4ubvARB
 //= void glVertexAttrib4uivARB(i32, ptr)
+//= void glVertexAttrib4uiv(i32, ptr) = x_glVertexAttrib4uivARB
 //= void glVertexAttrib4usvARB(i32, ptr)
+//= void glVertexAttrib4usv(i32, ptr) = x_glVertexAttrib4usvARB
 //= void glVertexAttrib4NbvARB(i32, ptr)
+//= void glVertexAttrib4Nbv(i32, ptr) = x_glVertexAttrib4NbvARB
 //= void glVertexAttrib4NivARB(i32, ptr)
+//= void glVertexAttrib4Niv(i32, ptr) = x_glVertexAttrib4NivARB
 //= void glVertexAttrib4NsvARB(i32, ptr)
+//= void glVertexAttrib4Nsv(i32, ptr) = x_glVertexAttrib4NsvARB
 //= void glVertexAttrib4NubvARB(i32, ptr)
+//= void glVertexAttrib4Nubv(i32, ptr) = x_glVertexAttrib4NubvARB
 //= void glVertexAttrib4NuivARB(i32, ptr)
+//= void glVertexAttrib4Nuiv(i32, ptr) = x_glVertexAttrib4NuivARB
 //= void glVertexAttrib4NusvARB(i32, ptr)
+//= void glVertexAttrib4Nusv(i32, ptr) = x_glVertexAttrib4NusvARB
 attributes! {
     x_glVertexAttrib1fARB x_glVertexAttrib1fvARB (x: f32);
     x_glVertexAttrib1dARB x_glVertexAttrib1dvARB (x: f64);
@@ -630,18 +711,20 @@ vectors! {
     x_glVertexAttrib4NusvARB: u16, parts;
 }
 //= void glVertexAttrib4NubARB(i32, i8, i8, i8, i8)
+//= void glVertexAttrib4Nub(i32, i8, i8, i8, i8) = x_glVertexAttrib4NubARB
 #[no_mangle]
 pub extern "C" fn x_glVertexAttrib4NubARB(n: u32, x: u8, y: u8, z: u8, w: u8) {
     attribute(n, [x, y, z, w].map(|v| v as f32 / 255.0));
 }
 
 //= void glVertexAttribPointerARB(i32, i32, i32, i8, i32, ptr)
+//= void glVertexAttribPointer(i32, i32, i32, i8, i32, ptr) = x_glVertexAttribPointerARB
 #[no_mangle]
 pub extern "C" fn x_glVertexAttribPointerARB(n: u32, size: u32, kind: u32, part: u8, stride: i32, at: u32) {
     if n >= 16 || !(1..=4).contains(&size) || stride < 0 {
         return wrong(INVALID_VALUE);
     }
-    if !matches!(kind, 0x1400..=0x1406 | 0x140a) {
+    if !matches!(kind, 0x1400..=0x1406 | 0x140a | 0x140b) {
         return wrong(INVALID_ENUM);
     }
     let a = &mut buffers::arrays()[n as usize];
@@ -655,11 +738,13 @@ fn enable(n: u32, on: bool) {
     }
 }
 //= void glEnableVertexAttribArrayARB(i32)
+//= void glEnableVertexAttribArray(i32) = x_glEnableVertexAttribArrayARB
 #[no_mangle]
 pub extern "C" fn x_glEnableVertexAttribArrayARB(n: u32) {
     enable(n, true);
 }
 //= void glDisableVertexAttribArrayARB(i32)
+//= void glDisableVertexAttribArray(i32) = x_glDisableVertexAttribArrayARB
 #[no_mangle]
 pub extern "C" fn x_glDisableVertexAttribArrayARB(n: u32) {
     enable(n, false);
@@ -681,6 +766,8 @@ fn asked(n: u32, what: u32) -> Option<Vec<f64>> {
             wrong(INVALID_OPERATION);
             return None;
         }
+        // Those that were set as whole numbers are read as the numbers.
+        0x8626 if state().wholes >> n & 1 != 0 => current(n as usize).map(|v| v.to_bits() as i32 as f64).to_vec(),
         0x8626 => current(n as usize).map(f64::from).to_vec(),
         _ => {
             wrong(INVALID_ENUM);
@@ -689,21 +776,25 @@ fn asked(n: u32, what: u32) -> Option<Vec<f64>> {
     })
 }
 //= void glGetVertexAttribdvARB(i32, i32, ptr)
+//= void glGetVertexAttribdv(i32, i32, ptr) = x_glGetVertexAttribdvARB
 #[no_mangle]
 pub extern "C" fn x_glGetVertexAttribdvARB(n: u32, what: u32, to: u32) {
     asked(n, what).into_iter().flatten().enumerate().for_each(|(i, v)| write(to + 8 * i as u32, v));
 }
 //= void glGetVertexAttribfvARB(i32, i32, ptr)
+//= void glGetVertexAttribfv(i32, i32, ptr) = x_glGetVertexAttribfvARB
 #[no_mangle]
 pub extern "C" fn x_glGetVertexAttribfvARB(n: u32, what: u32, to: u32) {
     asked(n, what).into_iter().flatten().enumerate().for_each(|(i, v)| write(to + 4 * i as u32, v as f32));
 }
 //= void glGetVertexAttribivARB(i32, i32, ptr)
+//= void glGetVertexAttribiv(i32, i32, ptr) = x_glGetVertexAttribivARB
 #[no_mangle]
 pub extern "C" fn x_glGetVertexAttribivARB(n: u32, what: u32, to: u32) {
     asked(n, what).into_iter().flatten().enumerate().for_each(|(i, v)| write(to + 4 * i as u32, v.round() as i32));
 }
 //= void glGetVertexAttribPointervARB(i32, i32, ptr)
+//= void glGetVertexAttribPointerv(i32, i32, ptr) = x_glGetVertexAttribPointervARB
 #[no_mangle]
 pub extern "C" fn x_glGetVertexAttribPointervARB(n: u32, what: u32, to: u32) {
     match buffers::arrays().get(n as usize) {
@@ -731,7 +822,7 @@ pub fn shader(code: &Code, pixel: bool) -> u32 {
     }
     gl().next += 1;
     let id = gl().next;
-    let flags = code.depth as u32 | (code.sum as u32) << 1 | (code.invariant as u32) << 2;
+    let flags = code.depth as u32 | (code.sum as u32) << 1 | (code.invariant as u32) << 2 | (code.colors as u32) << 3;
     let mut w = vec![id, u32::from_le_bytes(*b"WGSL"), pixel as u32, flags, code.needs.len() as u32];
     w.extend(code.needs.iter().map(|(usage, index)| usage << 8 | index));
     w.push(code.samples.len() as u32);
@@ -744,6 +835,10 @@ pub fn shader(code: &Code, pixel: bool) -> u32 {
 }
 /// The stage for pixels, if OpenGL's own is not used.
 pub fn pixels() -> Option<Pixels> {
+    if let Some(code) = shaders::pixel_code() {
+        let (shader, constants) = (shader(&code, true), shaders::constants(1));
+        return Some(Pixels { code, constants, shader });
+    }
     if on(FRAGMENT) {
         let p = bound(true)?;
         let code = p.code.clone()?;
@@ -769,6 +864,8 @@ fn tell_constants(kind: u32, values: impl Iterator<Item = f32>) {
 /// Say what a stage for pixels reads.
 pub fn say_pixels(p: &Pixels) {
     let mut colored = [1.0f32; 8];
+    // The planes of `glClipPlane` that are on, for `gl_ClipDistance`.
+    let planes = (0..8).filter(|i| on(0x3000 + i)).map(|i| 1 << i).sum::<u32>() as f32;
     for &(unit, kind, _) in &p.code.samples {
         match texture_of(unit, kind) {
             Some(t) => {
@@ -780,7 +877,11 @@ pub fn say_pixels(p: &Pixels) {
     }
     let high = gl().size.1 as f32;
     tell_constants(1, p.constants.iter().flatten().copied());
-    tell_constants(3, [high, 0.0, 0.0, 0.0].into_iter().chain(colored));
+    // GLSL asks which side of a polygon it is on.
+    let turned = !set().clockwise as u32 as f32;
+    // Which way the rows are, for derivatives.
+    let rows = if super::framebuffers::flipped() { 1.0 } else { -1.0 };
+    tell_constants(3, [high, turned, rows, planes].into_iter().chain(colored));
     if on(0xb60) {
         // Also where the fog of the page is off.
         super::state(34, set().fog.4);
@@ -794,10 +895,31 @@ pub fn say_sides(own: Option<&Code>, primitive: u32) {
     super::state(SIZES, (own.is_some() && on(0x8642)) as u32);
 }
 
+/// Vertices again in an order, each knowing its place in that.
+pub fn renumbered(vertices: &[Vertex], order: &[u32]) -> Vec<Vertex> {
+    let attributes = vertex_code().map_or_else(Vec::new, |c| c.attributes.clone());
+    let s = state();
+    let wide = attributes.len().max(1);
+    let out = order.iter().enumerate().map(|(k, &i)| {
+        let mut v = vertices[i as usize];
+        let from = v.row as usize * wide;
+        let mut row = s.rows[from..from + wide].to_vec();
+        if let Some(at) = attributes.iter().position(|&a| a == 17) {
+            row[at] = [k as f32, 0.0, 0.0, 0.0];
+        }
+        v.row = (s.rows.len() / wide) as u32;
+        s.rows.extend(row);
+        v
+    });
+    out.collect()
+}
+
 /// Draw with a program for vertices, whose attributes are kept in rows.
 pub fn draw(code: &Code, primitive: u32, vertices: &[Vertex], indices: &[u32]) {
-    let s = state();
+    let own = shaders::vertex_code().is_some();
+    let constant_values = if own { shaders::constants(0) } else { constants(code, false) };
     let shader = match bound(false) {
+        _ if own => shader(code, false),
         Some(p) => {
             if p.shader == 0 {
                 p.shader = shader(code, false);
@@ -806,13 +928,16 @@ pub fn draw(code: &Code, primitive: u32, vertices: &[Vertex], indices: &[u32]) {
         }
         None => return,
     };
+    let s = state();
     let mask: u32 = code.attributes.iter().map(|a| 1 << a).sum();
-    let declaration = *s.declarations.entry(mask).or_insert_with(|| {
+    let declaration = *s.declarations.entry((mask, code.whole)).or_insert_with(|| {
         gl().next += 1;
         let mut w = vec![gl().next];
         for (k, a) in code.attributes.iter().enumerate() {
             // Four numbers of the first stream, for a use that is no other's.
-            w.extend([(16 * k as u32) << 16, 3 | 13 << 16 | (*a as u32) << 24]);
+            // Type 17 is the page's, of four whole numbers.
+            let kind = if code.whole >> a & 1 != 0 { 17 } else { 3 };
+            w.extend([(16 * k as u32) << 16, kind | 13 << 16 | (*a as u32) << 24]);
         }
         command(op::DECLARATION, &w);
         gl().next
@@ -820,7 +945,15 @@ pub fn draw(code: &Code, primitive: u32, vertices: &[Vertex], indices: &[u32]) {
     tell(op::USE, 1, &[0, 0]);
     tell(op::USE, 1, &[1, declaration]);
     tell(op::USE, 1, &[2, shader]);
-    tell_constants(0, constants(code, false).into_iter().flatten());
+    tell_constants(0, constant_values.into_iter().flatten());
+    if own {
+        for &(unit, kind, _) in &code.samples {
+            match texture_of(unit, kind) {
+                Some(t) => sampled(16 + unit as u32, unit, t),
+                None => tell(op::TEXTURE_AT, 1, &[16 + unit as u32, 0]),
+            }
+        }
+    }
     // Lines between two rows or columns of pixels are of the lower one.
     let [_, _, width, height] = set().viewport.map(|v| if primitive == 2 { 0.008 / v.max(1) as f32 } else { 0.0 });
     tell_constants(2, [width, height, 0.0, 0.0].into_iter());

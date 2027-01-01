@@ -189,6 +189,7 @@ dependencies = [
  "lift-formats",
  "lift-gb",
  "lift-gba",
+ "lift-jvm",
  "lift-llvm",
  "lift-lynx",
  "lift-m68k",
@@ -197,6 +198,7 @@ dependencies = [
  "lift-n64",
  "lift-nes",
  "lift-pce",
+ "lift-pico8",
  "lift-ps1",
  "lift-ps2",
  "lift-runtime",
@@ -1127,6 +1129,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lift-jvm"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+]
+
+[[package]]
 name = "lift-llvm"
 version = "0.1.0"
 dependencies = [
@@ -1183,6 +1192,13 @@ version = "0.1.0"
 dependencies = [
  "lift-6502",
  "lift-core",
+]
+
+[[package]]
+name = "lift-pico8"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
 ]
 
 [[package]]

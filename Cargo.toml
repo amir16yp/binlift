@@ -16,6 +16,8 @@ lift-snes = { path = "crates/lift-snes" }
 snes-machine = { path = "crates/snes-machine" }
 lift-sm83 = { path = "crates/lift-sm83" }
 lift-gb = { path = "crates/lift-gb" }
+lift-jvm = { path = "crates/lift-jvm" }
+lift-pico8 = { path = "crates/lift-pico8" }
 gb-runtime = { path = "crates/gb-runtime" }
 lift-z80 = { path = "crates/lift-z80" }
 lift-m68k = { path = "crates/lift-m68k" }

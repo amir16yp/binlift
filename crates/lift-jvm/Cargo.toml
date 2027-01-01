@@ -1,0 +1,11 @@
+[package]
+name = "lift-jvm"
+description = "Lift Java bytecode to LLVM IR, with AWT drawn by Metal and WebGPU"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = "1"
+
+[lints]
+workspace = true

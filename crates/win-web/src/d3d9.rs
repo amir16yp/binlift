@@ -45,7 +45,7 @@ const NOT_AVAILABLE: i32 = 0x8876_086au32 as i32;
 const NOT_FOUND: i32 = 0x8876_0866u32 as i32;
 
 /// Where each kind of state begins in the array.
-mod at {
+pub(crate) mod at {
     pub const RENDER: u32 = 0;
     pub const STAGE: u32 = 256;
     /// Sixteen samplers of pixels, then four of vertices, 14 words each.
@@ -2386,3 +2386,79 @@ pub extern "C" fn x_IDirect3DSurface9_GetPriority(_this: u32) -> i32 {
 }
 #[no_mangle]
 pub extern "C" fn x_IDirect3DSurface9_PreLoad(_this: u32) {}
+
+// ---- For Direct3D 1 to 7, which draws with this device ---------------------------
+
+/// A state's first word, as `at` numbers them, and what is there.
+pub(crate) mod older {
+    use super::*;
+
+    pub(crate) use super::at;
+
+    /// A device with no window of its own: what it draws to is read back.
+    pub(crate) fn device_without_window(width: u32, height: u32) {
+        if device().object == 0 {
+            device().object = com::create("IDirect3DDevice9");
+        }
+        command(op::DEVICE, &[width, height]);
+        // The page has made its canvas this large.
+        crate::sdl::render::redraw();
+        defaults();
+    }
+    pub(crate) fn state(word: u32) -> u32 {
+        get(word)
+    }
+    pub(crate) fn change(word: u32, values: &[u32]) {
+        set(word, values);
+    }
+    /// Colors to draw to, or a depth and stencil.
+    pub(crate) fn target(width: u32, height: u32, depth: bool) -> u32 {
+        let (format, usage) = if depth { (75, 2) } else { (22, 1) };
+        new_surface(0, width, height, format, usage, 0)
+    }
+    pub(crate) fn draw_to(color: u32, depth: u32) {
+        set_target(0, color);
+        set_target(4, depth);
+    }
+    /// What was drawn, brought to memory: where it is, and the bytes of a row.
+    pub(crate) fn fetch(surface: u32) -> Option<(u32, u32)> {
+        let p = piece(surface)?;
+        let from = *p;
+        read_into(&from, p);
+        Some((p.bytes(), p.pitch()))
+    }
+    pub(crate) fn memory_of(surface: u32) -> Option<(u32, u32)> {
+        piece(surface).map(|p| (p.bytes(), p.pitch()))
+    }
+    /// Send all of a surface's memory to the page.
+    pub(crate) fn push(surface: u32) {
+        let Some(p) = piece(surface).map(|p| *p) else { return };
+        upload(&p, p.all(), &p, [0, 0, 0]);
+    }
+    /// A texture of `levels` sizes, a cube of six faces or flat.
+    pub(crate) fn texture(width: u32, height: u32, levels: u32, cube: bool, format: u32) -> u32 {
+        let to = alloc(4);
+        let shape = if cube { Shape::Cube } else { Shape::Flat };
+        let made = create_texture(shape, [width, height, 1], levels, 0, format, 1, to);
+        let texture = if made == 0 { read(to) } else { 0 };
+        free(to);
+        texture
+    }
+    /// Where a level of a face is, the bytes of a row, and its size.
+    pub(crate) fn level(texture: u32, face: u32, level: u32) -> Option<(u32, u32, u32, u32)> {
+        let t = device().textures.get_mut(&texture)?;
+        let p = t.pieces.iter_mut().find(|p| p.face == face && p.level == level)?;
+        Some((p.bytes(), p.pitch(), p.width, p.height))
+    }
+    pub(crate) fn push_texture(texture: u32) {
+        let Some(pieces) = device().textures.get(&texture).map(|t| t.pieces.clone()) else { return };
+        for p in pieces.iter().filter(|p| p.data != 0) {
+            upload(p, p.all(), p, [0, 0, 0]);
+        }
+    }
+    pub(crate) fn drop_object(object: u32) {
+        if object != 0 {
+            com::x_IUnknown_Release(object);
+        }
+    }
+}

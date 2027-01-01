@@ -29,11 +29,14 @@ function given9(words) {
   let at = 3;
   const list = (read) => Array.from({ length: words[at++] }, () => read(words[at++]));
   const needs = list((w) => semantic(w >> 8, w & 255));
-  const samples = list((w) => [w & 255, w >> 8 & 255, w >> 16 ? "b" : ""]);
+  const samples = list((w) => [w & 255, w >> 8 & 255, ["", "b", "l", "g", "u", "i"][w >> 16]]);
   const length = words[at++];
-  const text = new TextDecoder().decode(new Uint8Array(words.buffer, words.byteOffset + 4 * at, length).slice());
+  const all = new TextDecoder().decode(new Uint8Array(words.buffer, words.byteOffset + 4 * at, length).slice());
+  // What GLSL declares for the module comes before what the stage does.
+  const cut = all.indexOf("//@body\n");
+  const head = cut < 0 ? "" : all.slice(0, cut), text = cut < 0 ? all : all.slice(cut);
   return {
-    given: true, pixel: words[1] !== 0, major: 0, needs, samples, text, samplers: new Map(samples), written: new Set(), outputs: [],
+    given: true, pixel: words[1] !== 0, major: 0, needs, samples, head, colors: (words[2] >> 3) & 127, text, samplers: new Map(samples), written: new Set(), outputs: [],
     depth: (words[2] & 1) !== 0, sum: (words[2] & 2) !== 0, invariant: (words[2] & 4) !== 0,
   };
 }
@@ -446,7 +449,23 @@ class Writer9 {
 function texture9(n, kind, slot, how, helpers) {
   const name = `tex${n}${how}`;
   if (helpers.has(name)) return name;
-  const size = kind ? 3 : 2, at = kind ? "at.xyz" : "at.xy";
+  // Layers of pictures of two dimensions: the third coordinate says which.
+  const layered = kind === 3;
+  const size = kind && !layered ? 3 : 2, at = layered ? "at.xy, i32(floor(at.z + 0.5))" : kind ? "at.xyz" : "at.xy";
+  // Whole numbers are read as they are, the one that is nearest, and come out
+  // as their bits in the places of floating numbers.
+  if (how === "u" || how === "i") {
+    const parts = size === 3 ? "xyz" : "xy";
+    const along = (k) => {
+      const of = `at.${parts[k]}`, wrap = k === 2 ? slot.wrap?.[1] : slot.wrap?.[k];
+      const place = wrap === 3 || wrap === 4 ? `clamp(${of}, 0.0, 1.0)` : wrap === 2 ? `abs(${of} - 2.0 * floor(${of} * 0.5 + 0.5))` : `fract(${of})`;
+      return `min(i32((${place}) * f32(s.${parts[k]})), i32(s.${parts[k]}) - 1)`;
+    };
+    const place = Array.from({ length: size }, (_, k) => along(k)).join(", ");
+    const read = kind === 1 ? "vec4u(0u)" : `textureLoad(tx${n}, vec${size}i(${place}), ${layered ? "i32(floor(at.z + 0.5)), " : ""}0)`;
+    helpers.set(name, `fn ${name}(at: vec4f) -> vec4f { let s = textureDimensions(tx${n}); return bitcast<vec4f>(${read}); }`);
+    return name;
+  }
   const more = { "": "", b: ", bias: f32", l: ", level: f32", g: ", dx: vec4f, dy: vec4f" }[how];
   const bias = `u.bias[${n >> 2}][${n & 3}]`;
   let read;
@@ -455,9 +474,30 @@ function texture9(n, kind, slot, how, helpers) {
   else if (how === "b" || slot.bias) read = `textureSampleBias(tx${n}, sm${n}, ${at}, clamp(${[how && "bias", slot.bias && bias].filter(Boolean).join(" + ")}, -15.99, 15.99))`;
   else read = `textureSample(tx${n}, sm${n}, ${at})`;
   // What the format does not have is 1.
-  const whole = ["c", "vec4f(c.r, 1.0, 1.0, 1.0)", "vec4f(c.rg, 1.0, 1.0)", "vec4f(c.rrr, 1.0)"][slot.fix ?? 0];
+  let whole = ["c", "vec4f(c.r, 1.0, 1.0, 1.0)", "vec4f(c.rg, 1.0, 1.0)", "vec4f(c.rrr, 1.0)"][slot.fix ?? 0];
+  // A texture of depths of OpenGL: state 41 has how it is compared with the
+  // third coordinate, what becomes of the one number, and that it is one.
+  if (slot.shadow) {
+    const how = slot.shadow & 15, reference = layered ? "clamp(at.w, 0.0, 1.0)" : "clamp(at.z, 0.0, 1.0)";
+    const operator = [null, null, "<", "==", "<=", ">", "!=", ">="][how];
+    const v = how === 0 ? "c.r" : how === 1 ? "0.0" : how === 8 ? "1.0" : `select(0.0, 1.0, ${reference} ${operator} c.r)`;
+    whole = [`vec4f(vec3f(${v}), 1.0)`, `vec4f(${v})`, `vec4f(0.0, 0.0, 0.0, ${v})`][slot.shadow >> 4 & 3];
+  }
   const outside = slot.border && n < 16 && kind === 0
     ? `if (${[0, 1].filter((i) => slot.border >> i & 1).map((i) => `at.${"xy"[i]} < 0.0 || at.${"xy"[i]} > 1.0`).join(" || ")}) { return u.border[${n}]; }` : "";
+  // Four depths around the place are compared, and what comes of them is mixed
+  // by how near each is, as cards do.
+  if (slot.shadow & 128 && size === 2) {
+    const how = slot.shadow & 15, operator = [null, null, "<", "==", "<=", ">", "!=", ">="][how];
+    if (operator) {
+      const reference = layered ? "clamp(at.w, 0.0, 1.0)" : "clamp(at.z, 0.0, 1.0)";
+      read = `vec4f(0.0); let r = textureGather(0, tx${n}, sm${n}, ${at});
+        let f = fract(at.xy * vec2f(textureDimensions(tx${n})) - 0.5);
+        let p = select(vec4f(0.0), vec4f(1.0), vec4f(${reference}) ${operator} r);
+        let v = mix(mix(p.w, p.z, f.x), mix(p.x, p.y, f.x), f.y)`;
+      whole = [`vec4f(vec3f(v), 1.0)`, `vec4f(v)`, `vec4f(0.0, 0.0, 0.0, v)`][slot.shadow >> 4 & 3];
+    }
+  }
   helpers.set(name, `fn ${name}(at: vec4f${more}) -> vec4f { let c = ${read}; ${outside} return ${whole}; }`);
   return name;
 }
@@ -466,7 +506,8 @@ function texture9(n, kind, slot, how, helpers) {
 // of a point are then, and an expression for what the next stage reads.
 function vertex9(shader, have, slot, helpers) {
   if (shader.given) {
-    const find = (usage, index) => ({ 0: "oPos", 4: "oSize", 5: `oT${index}`, 10: `saturate(oD${index})`, 11: "oFog" }[usage]);
+    for (const [n, kind, how] of shader.samples) texture9(n + 16, kind, slot(n + 16), how, helpers);
+    const find = (usage, index) => ({ 0: "oPos", 4: "oSize", 5: `oT${index}`, 10: `saturate(oD${index})`, 11: "oFog", 12: `oV${index}`, 14: `oClip${index}`, 15: `oV${index}`, 16: `oV${index}` }[usage]);
     return { text: shader.text, find };
   }
   const writer = new Writer9(shader, slot, helpers), body = writer.body();
@@ -504,7 +545,7 @@ function vertex9(shader, have, slot, helpers) {
 function pixel9(shader, slot, helpers) {
   if (shader.given) {
     for (const [n, kind, how] of shader.samples) texture9(n, kind, slot(n), how, helpers);
-    return { text: shader.text, needs: new Set(shader.needs), colors: new Set([0]), depth: shader.depth };
+    return { text: shader.text, needs: new Set(shader.needs), colors: new Set([0, 1, 2, 3, 4, 5, 6, 7].filter((n) => n === 0 || shader.colors >> (n - 1) & 1)), depth: shader.depth };
   }
   const writer = new Writer9(shader, slot, helpers), body = writer.body();
   const { major, inputs, relative } = shader;

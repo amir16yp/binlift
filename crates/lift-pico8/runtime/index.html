@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TITLE</title>
+<style>
+  body { margin: 0; background: #111; color: #ccc; font: 14px system-ui; display: flex; flex-direction: column; align-items: center; }
+  canvas { width: min(100vw, 85vh); aspect-ratio: 1; image-rendering: pixelated; touch-action: none; }
+  #pad { display: none; justify-content: space-between; width: 100%; padding: 8px; box-sizing: border-box; user-select: none; touch-action: none; }
+  #pad button { width: 52px; height: 52px; font-size: 20px; touch-action: none; }
+  @media (pointer: coarse) { #pad { display: flex; } }
+</style>
+<canvas id="screen" width="128" height="128"></canvas>
+<div id="status"></div>
+<div id="pad">
+  <div>
+    <button data-key="ArrowLeft">←</button><button data-key="ArrowUp">↑</button><button data-key="ArrowDown">↓</button><button data-key="ArrowRight">→</button>
+  </div>
+  <div><button data-key="KeyP">II</button><button data-key="KeyZ">O</button><button data-key="KeyX">X</button></div>
+</div>
+<script type="module" src="page.js"></script>

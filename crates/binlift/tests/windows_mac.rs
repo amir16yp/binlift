@@ -168,3 +168,26 @@ fn sdl() {
     play(&shop, "sdl.exe");
     assert_eq!(report(&shop), fs::read_to_string(guest("winweb/sdl.txt")).unwrap().replace("\r\n", "\n"));
 }
+
+/// DirectDraw: surfaces at 8, 16 and 32 bits, as the browser's runtime is asked
+/// of them.
+#[test]
+fn directdraw() {
+    let shop = Shop::new("mac-ddraw");
+    shop.link("ddraw.exe", &shop.compile("winweb/ddraw.cpp"), &["ddraw", "ole32", "gdi32", "kernel32", "user32"], &[]);
+    // SAFETY: the tests are run one at a time.
+    unsafe { std::env::set_var("BINLIFT_HIDDEN", "1") };
+    play(&shop, "ddraw.exe");
+    assert_eq!(report(&shop), fs::read_to_string(guest("winweb/ddraw.txt")).unwrap().replace("\r\n", "\n"));
+}
+
+/// Direct3D 7, 3 and 1, and DirectInput before version 8.
+#[test]
+fn direct3d_of_old() {
+    let shop = Shop::new("mac-d3dim");
+    shop.link("d3dim.exe", &shop.compile("winweb/d3dim.cpp"), &["ddraw", "dinput", "kernel32", "user32"], &[]);
+    // SAFETY: the tests are run one at a time.
+    unsafe { std::env::set_var("BINLIFT_HIDDEN", "1") };
+    play(&shop, "d3dim.exe");
+    assert_eq!(report(&shop), fs::read_to_string(guest("winweb/d3dim.txt")).unwrap().replace("\r\n", "\n"));
+}

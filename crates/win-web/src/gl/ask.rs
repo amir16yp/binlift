@@ -22,6 +22,8 @@ pub fn array_on(what: u32) -> Option<bool> {
         0x8074 => g.position.on,
         0x8075 => g.normal.on,
         0x8076 => g.color.on,
+        0x8457 => g.fog.on,
+        0x845e => g.second.on,
         0x8077 => g.indices.on,
         0x8078 => g.uv[g.client].on,
         0x8079 => g.edge.on,
@@ -31,7 +33,7 @@ pub fn array_on(what: u32) -> Option<bool> {
 /// Whether a name stands for parts of 1, which are asked as whole numbers in
 /// the range of these.
 pub fn fraction(what: u32) -> bool {
-    matches!(what, 0xb00 | 0xb02 | 0xb04 | 0xb53 | 0xb66 | 0xb70 | 0xb73 | 0xb80 | 0xbc2 | 0xc22)
+    matches!(what, 0x8005 | 0x8459 | 0xb00 | 0xb02 | 0xb04 | 0xb53 | 0xb66 | 0xb70 | 0xb73 | 0xb80 | 0xbc2 | 0xc22)
 }
 pub fn to_whole(v: f64, part: bool) -> i32 {
     if part {
@@ -49,6 +51,28 @@ pub fn values(what: u32) -> Option<Vec<f64>> {
     let s = &g.settings;
     let array = |a: &Array| [a.size, a.kind, a.stride];
     Some(match what {
+        0x80c8 => whole(&[s.blend.1]),
+        0x80c9 => whole(&[s.blend.0]),
+        0x80ca => whole(&[s.blend_alpha.1]),
+        0x80cb => whole(&[s.blend_alpha.0]),
+        0x8005 => real(&s.blend_color),
+        0x8009 => whole(&[s.equation.0]),
+        0x883d => whole(&[s.equation.1]),
+        0x8459 => color(g.now.second),
+        0x845a => whole(&[g.second.size]),
+        0x845b => whole(&[g.second.kind]),
+        0x845c => whole(&[g.second.stride]),
+        0x845e => whole(&[g.second.on as u32]),
+        0x8458 | 0x8457 => vec![x_glIsEnabled(what) as f64],
+        0x8450 => whole(&[s.fog_source]),
+        0x8453 => real(&[g.now.fog]),
+        0x8454 => whole(&[g.fog.kind]),
+        0x8455 => whole(&[g.fog.stride]),
+        0x8126 => real(&[s.point_range.0]),
+        0x8127 => real(&[s.point_range.1]),
+        0x8128 => real(&[s.point_fade]),
+        0x8129 => real(&s.attenuation),
+        0x84fd => vec![15.0],
         0xb01 => real(&[g.index]),
         0xb02 => real(&g.now.normal),
         0xb03 => real(&g.now.uv[s.unit]),
@@ -84,6 +108,11 @@ pub fn values(what: u32) -> Option<Vec<f64>> {
         0xb93 => vec![s.stencil[2] as i32 as f64],
         0xb94..=0xb96 => whole(&[s.stencil[(4 + what - 0xb94) as usize]]),
         0xb97 => whole(&[s.stencil[1]]),
+        0x8800 => whole(&[s.stencil_back[0]]),
+        0x8801..=0x8803 => whole(&[s.stencil_back[(4 + what - 0x8801) as usize]]),
+        0x8ca3 => whole(&[s.stencil_back[1]]),
+        0x8ca4 => vec![s.stencil_back[2] as i32 as f64],
+        0x8ca5 => vec![s.stencil_back[3] as i32 as f64],
         0xb98 => vec![s.stencil[3] as i32 as f64],
         0xba3 => vec![g.stacks[0].len() as f64],
         0xba4 => vec![g.stacks[1].len() as f64],
@@ -272,6 +301,10 @@ fn texture(name: u32, what: u32) -> Option<Vec<f64>> {
         0x813a..=0x813d => real(&[t.levels_used[(what - 0x813a) as usize]]),
         0x84fe => whole(&[t.anisotropy]),
         0x8191 => whole(&[t.automatic as u32]),
+        0x884b => whole(&[if t.depth_mode == 0 { 0x1909 } else { t.depth_mode }]),
+        0x884c => whole(&[t.compare.0]),
+        0x884d => whole(&[if t.compare.1 == 0 { 0x203 } else { t.compare.1 }]),
+        0x8501 => real(&[t.bias]),
         _ => return None,
     })
 }
@@ -322,6 +355,8 @@ pub extern "C" fn x_glGetPointerv(what: u32, to: u32) {
         0x8090 => g.color.at,
         0x8091 => g.indices.at,
         0x8092 => g.uv[g.client].at,
+        0x845d => g.second.at,
+        0x8456 => g.fog.at,
         0x8093 => g.edge.at,
         0xdf0 => feedback,
         0xdf3 => select,

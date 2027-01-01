@@ -58,11 +58,24 @@ pub fn put_raster([x, y, z, w]: [f32; 4]) {
     }
     let [wx, wy, wz] = choose::window(place);
     (r.at, r.color, r.index) = ([wx, wy, wz, place[3]], choose::lit(&v[0], 0, &normals())[0], g.index);
-    r.distance = eye[2].abs();
+    r.distance = if set().fog_source == 0x8451 { g.now.fog } else { eye[2].abs() };
     for unit in 0..UNITS {
         coordinates(&g.settings.units[unit], g.stacks[2 + unit].last().unwrap_or(&IDENTITY), unit, &mut v);
         r.uv[unit] = v[0].uv[unit];
     }
+}
+
+/// Put the raster position in the window itself, with the current color.
+pub fn put_window(x: f32, y: f32, z: f32) {
+    if later(move || put_window(x, y, z)) {
+        return;
+    }
+    let g = gl();
+    let (near, far) = g.settings.range;
+    let r = raster();
+    let color = [16, 8, 0, 24].map(|shift| (g.now.color >> shift & 255) as f32 / 255.0);
+    (r.at, r.color, r.index) = ([x, y, near + z.clamp(0.0, 1.0) * (far - near), 1.0], color, g.index);
+    (r.uv, r.distance, r.valid) = (g.now.uv, 0.0, true);
 }
 
 /// A color with the fog that the raster position has.
@@ -113,7 +126,7 @@ fn pieces(all: &[Piece], picture: bool) {
         s.units.rotate_right(1);
         uv.rotate_right(1);
         let old = settings.units[0];
-        s.units[0] = Unit { on: [false, true, false, false], bound: [0, PICTURE, 0, 0], environment: Environment { mode: 0x1e01, ..old.environment }, ..old };
+        s.units[0] = Unit { on: [false, true, false, false, false, false], bound: [0, PICTURE, 0, 0, 0, 0], environment: Environment { mode: 0x1e01, ..old.environment }, ..old };
         s.units[0].environment.bias = 0.0;
     }
     let mut p = IDENTITY;
@@ -128,7 +141,7 @@ fn pieces(all: &[Piece], picture: bool) {
             if picture {
                 uv[0] = [u, v, 0.0, 1.0];
             }
-            vertices.push(Vertex { position: [x, y, piece.depth], normal: [0.0, 0.0, 1.0], color: piece.color, uv, w: 1.0, edge: true, second: 0, row: 0 });
+            vertices.push(Vertex { position: [x, y, piece.depth], normal: [0.0, 0.0, 1.0], color: piece.color, uv, w: 1.0, edge: true, second: 0, fog: 0.0, row: 0 });
         }
         order.extend([0, 1, 2, 0, 2, 3].map(|i| n + i));
     }
@@ -145,7 +158,7 @@ pub fn fill_color() {
     for what in [0xbc0, 0xb71, 0xb90, 0xbe2, 0xbf2] {
         s.on.remove(&what);
     }
-    s.units.iter_mut().for_each(|u| u.on = [false; 4]);
+    s.units.iter_mut().for_each(|u| u.on = [false; 6]);
     let color = s.clear.0;
     pieces(&[Piece { area: [0.0, 0.0, width as f32, height as f32], depth: 0.0, color }], false);
     gl().settings = old;
@@ -248,6 +261,7 @@ fn show_stencils(all: &[u32], width: u32) {
         s.on.insert(0xb90);
         s.mask = 0;
         s.stencil = [0x207, value, !0, old.stencil[3], 0x1e01, 0x1e01, 0x1e01];
+        s.stencil_back = s.stencil;
         pieces(&pieces_, false);
     }
     gl().settings = old;
@@ -406,7 +420,7 @@ pub extern "C" fn x_glAccum(what: u32, by: f32) {
             for on in [0xbc0, 0xb71, 0xb90, 0xbe2, 0xbf2, 0xb60] {
                 s.on.remove(&on);
             }
-            s.units.iter_mut().for_each(|u| u.on = [false; 4]);
+            s.units.iter_mut().for_each(|u| u.on = [false; 6]);
             s.transfer.zoom = [1.0; 2];
             *raster() = START;
             show(&now, width, height);

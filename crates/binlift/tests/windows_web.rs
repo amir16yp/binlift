@@ -123,6 +123,84 @@ fn extensions_of_opengl() {
     assert!(shaders.is_some_and(|n| n > 50), "{log}");
 }
 
+/// What came after 1.3 is found by name and answers for its state.
+#[test]
+fn newer_opengl() {
+    if let Some(why) = missing() {
+        return eprintln!("skipped: {why}");
+    }
+    let shop = Shop::new("newer");
+    shop.link("newer.exe", &shop.compile("opengl/newer.cpp"), &["kernel32", "user32", "gdi32"], &[]);
+    let log = play(&shop, "newer.exe", &[]);
+    let expected = fs::read_to_string(guest("opengl/newer.txt")).unwrap().replace("\r\n", "\n");
+    assert_eq!(shop.report(), expected, "{log}");
+}
+
+/// Shaders in GLSL compile, link and answer for their uniforms and attributes.
+#[test]
+fn shaders_of_opengl() {
+    if let Some(why) = missing() {
+        return eprintln!("skipped: {why}");
+    }
+    let shop = Shop::new("shaders");
+    shop.link("shaders.exe", &shop.compile("opengl/shaders.cpp"), &["kernel32", "user32", "gdi32"], &[]);
+    let log = play(&shop, "shaders.exe", &[]);
+    let expected = fs::read_to_string(guest("opengl/shaders.txt")).unwrap().replace("\r\n", "\n");
+    assert_eq!(shop.report(), expected, "{log}");
+}
+
+/// Framebuffer objects say whether they can be drawn to.
+#[test]
+fn framebuffers_of_opengl() {
+    if let Some(why) = missing() {
+        return eprintln!("skipped: {why}");
+    }
+    let shop = Shop::new("framebuffers");
+    shop.link("framebuffers.exe", &shop.compile("opengl/framebuffers.cpp"), &["kernel32", "user32", "gdi32"], &[]);
+    let log = play(&shop, "framebuffers.exe", &[]);
+    let expected = fs::read_to_string(guest("opengl/framebuffers.txt")).unwrap().replace("\r\n", "\n");
+    assert_eq!(shop.report(), expected, "{log}");
+}
+
+/// What there is of OpenGL 3.0.
+#[test]
+fn parts_of_opengl_3() {
+    if let Some(why) = missing() {
+        return eprintln!("skipped: {why}");
+    }
+    let shop = Shop::new("three");
+    shop.link("three.exe", &shop.compile("opengl/three.cpp"), &["kernel32", "user32", "gdi32"], &[]);
+    let log = play(&shop, "three.exe", &[]);
+    let expected = fs::read_to_string(guest("opengl/three.txt")).unwrap().replace("\r\n", "\n");
+    assert_eq!(shop.report(), expected, "{log}");
+}
+
+/// Transform feedback counts what it keeps.
+#[test]
+fn transform_feedback_of_opengl() {
+    if let Some(why) = missing() {
+        return eprintln!("skipped: {why}");
+    }
+    let shop = Shop::new("feedback");
+    shop.link("feedback.exe", &shop.compile("opengl/feedback.cpp"), &["kernel32", "user32", "gdi32"], &[]);
+    let log = play(&shop, "feedback.exe", &[]);
+    let expected = fs::read_to_string(guest("opengl/feedback.txt")).unwrap().replace("\r\n", "\n");
+    assert_eq!(shop.report(), expected, "{log}");
+}
+
+/// The limits that OpenGL 3.0 asks for are told.
+#[test]
+fn limits_of_opengl_3() {
+    if let Some(why) = missing() {
+        return eprintln!("skipped: {why}");
+    }
+    let shop = Shop::new("rest30");
+    shop.link("rest30.exe", &shop.compile("opengl/rest30.cpp"), &["kernel32", "user32", "gdi32"], &[]);
+    let log = play(&shop, "rest30.exe", &[]);
+    let expected = fs::read_to_string(guest("opengl/rest30.txt")).unwrap().replace("\r\n", "\n");
+    assert_eq!(shop.report(), expected, "{log}");
+}
+
 /// Timers, messages to threads, files of chunks, converters of sound and streams
 /// of notes.
 #[test]
@@ -278,4 +356,40 @@ fn c_library() {
     ];
     let expected: String = expected.iter().map(|(n, v)| format!("{n} {v:08x}\n")).collect();
     assert_eq!(shop.report(), expected, "{log}");
+}
+
+/// DirectDraw: surfaces at 8, 16 and 32 bits, as macOS's is asked of them.
+#[test]
+fn directdraw() {
+    if let Some(why) = missing() {
+        return eprintln!("skipped: {why}");
+    }
+    let shop = Shop::new("ddraw");
+    shop.link("ddraw.exe", &shop.compile("winweb/ddraw.cpp"), &["ddraw", "ole32", "gdi32", "kernel32", "user32"], &[]);
+    let log = play(&shop, "ddraw.exe", &[]);
+    let expected = fs::read_to_string(guest("winweb/ddraw.txt")).unwrap().replace("\r\n", "\n");
+    assert_eq!(shop.report(), expected, "{log}");
+}
+
+/// Direct3D 7, 3 and 1, and DirectInput before version 8.
+#[test]
+fn direct3d_of_old() {
+    if let Some(why) = missing() {
+        return eprintln!("skipped: {why}");
+    }
+    let shop = Shop::new("d3dim");
+    shop.link("d3dim.exe", &shop.compile("winweb/d3dim.cpp"), &["ddraw", "dinput", "kernel32", "user32"], &[]);
+    let log = play(&shop, "d3dim.exe", &[]);
+    let expected = fs::read_to_string(guest("winweb/d3dim.txt")).unwrap().replace("\r\n", "\n");
+    // Nothing is drawn without a browser, so what is read from pictures is
+    // left out here.
+    let drawn = [
+        "cleared", "left", "overlap", "right", "depthfill", "inside", "outside", "vb", "lit", "texel.", "background",
+        "middle", "immediate", "keyed.", "orange", "corner", "screen.corner", "screen.middle",
+    ];
+    let asked = |report: &str| {
+        let kept = |l: &&str| !drawn.iter().any(|d| l.split(' ').next().is_some_and(|n| n == *d || d.ends_with('.') && n.starts_with(d)));
+        report.lines().filter(kept).collect::<Vec<_>>().join("\n")
+    };
+    assert_eq!(asked(&shop.report()), asked(&expected), "{log}");
 }

@@ -1,4 +1,4 @@
-// DirectInput 8: the keyboard and the mouse. There are no
+// DirectInput 1 to 8: the keyboard and the mouse. There are no
 // game controllers.
 //
 // An interface is a table of functions in the program's memory, each entry one
@@ -19,7 +19,7 @@ extern uint32_t x_GetTickCount(void);
 extern uint64_t bl_callback6(void *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 
 // The first member is the table, as the program sees it.
-struct input { guest table; uint32_t refs; int kind; int32_t last[3]; uint8_t keys[256], buttons[8]; uint32_t sequence, buffered; bool exclusive, mapped; guest event, app[256]; };
+struct input { guest table; uint32_t refs; int kind; int32_t last[3]; uint8_t keys[256], buttons[8]; uint32_t sequence, buffered; bool exclusive, mapped, old; guest event, app[256]; };
 // The events to signal when something happens.
 static struct input *watched[16];
 static void happened(void) {
@@ -53,6 +53,30 @@ int x_DirectInput8Create(uint32_t instance, uint32_t version, const void *iid, g
     *to = bl_guest(input_new(table, FACTORY));
     return 0;
 }
+// The interfaces before version 8 have the methods of its first ones, so they
+// are the same functions. Only version 7 has one of its own.
+static int old_factory(guest *to) {
+    static const char *const names[] = {"IDirectInput8_QueryInterface", "IDirectInput8_AddRef", "IDirectInput8_Release",
+        "IDirectInput8_CreateDevice", "IDirectInput8_EnumDevices", "IDirectInput8_GetDeviceStatus", "IDirectInput8_RunControlPanel",
+        "IDirectInput8_Initialize", "IDirectInput8_FindDevice", "IDirectInput7_CreateDeviceEx"};
+    static guest table;
+    if (!table) {
+        guest *t = guest_calloc(10, sizeof *t);
+        for (int i = 0; i < 10; i++)
+            if (!(t[i] = bl_named(names[i]))) fprintf(stderr, "dinput: no entry for %s\n", names[i]);
+        table = bl_guest(t);
+    }
+    struct input *f = input_new(table, FACTORY);
+    f->old = true;
+    *to = bl_guest(f);
+    return 0;
+}
+//= i32 DirectInputCreateA|DirectInputCreateW(i32, i32, ptr, ptr)
+int x_DirectInputCreateA(uint32_t instance, uint32_t version, guest *to, void *outer) { return old_factory(to); }
+int x_DirectInputCreateW(uint32_t instance, uint32_t version, guest *to, void *outer) { return old_factory(to); }
+//= i32 DirectInputCreateEx(i32, i32, ptr, ptr, ptr)
+int x_DirectInputCreateEx(uint32_t instance, uint32_t version, const void *iid, guest *to, void *outer) { return old_factory(to); }
+
 //= i32 IDirectInput8_QueryInterface|IDirectInputDevice8_QueryInterface(ptr, ptr, ptr)
 int x_IDirectInput8_QueryInterface(struct input *o, const void *iid, guest *to) {
     o->refs++;
@@ -89,9 +113,16 @@ int x_IDirectInput8_CreateDevice(struct input *o, const uint32_t *guid, guest *t
     if (guid[0] != 0x6f1d2b60 && guid[0] != 0x6f1d2b61) return 0x80040154;
     struct input *d = input_new(table, guid[0] == 0x6f1d2b60 ? MOUSE : KEYBOARD);
     w_mouse_motion(d->last);
+    d->old = o->old;
     *to = bl_guest(d);
     return 0;
 }
+//= i32 IDirectInput7_CreateDeviceEx(ptr, ptr, ptr, ptr, ptr)
+int x_IDirectInput7_CreateDeviceEx(struct input *o, const uint32_t *guid, const void *iid, guest *to, void *outer) {
+    return x_IDirectInput8_CreateDevice(o, guid, to, outer);
+}
+// The type of the mouse or the keyboard, as the version numbers it.
+static uint32_t kind_of(int mouse, bool old) { return old ? (mouse ? 0x202 : 0x403) : (mouse ? 0x112 : 0x113); }
 
 // DIDEVICEINSTANCEA
 struct instance { uint32_t size, instance[4], product[4], type; char instance_name[260], product_name[260]; uint32_t ff[4]; uint16_t page, usage; };
@@ -105,7 +136,7 @@ int x_IDirectInput8_EnumDevices(struct input *o, uint32_t class, guest callback,
         i->size = sizeof *i;
         uint32_t guid[4] = {mouse ? 0x6f1d2b60 : 0x6f1d2b61, 0x11cfd5a0, 0x4544c7bf, 0x00005453};
         memcpy(i->instance, guid, 16), memcpy(i->product, guid, 16);
-        i->type = mouse ? 0x112 : 0x113;
+        i->type = kind_of(mouse, o->old);
         strcpy(i->instance_name, mouse ? "Mouse" : "Keyboard"), strcpy(i->product_name, i->instance_name);
         if (!bl_callback(bl_cpu, callback, bl_guest(i), reference, 0, 0)) break;
     }
@@ -224,7 +255,7 @@ int x_IDirectInputDevice8_GetDeviceData(struct input *d, uint32_t size, struct c
 //= i32 IDirectInputDevice8_GetCapabilities(ptr, ptr)
 int x_IDirectInputDevice8_GetCapabilities(struct input *d, uint32_t *c) {
     memset(c + 1, 0, c[0] - 4);
-    c[1] = 1, c[2] = d->kind == MOUSE ? 0x112 : 0x113;
+    c[1] = 1, c[2] = kind_of(d->kind == MOUSE, d->old);
     c[3] = d->kind == MOUSE ? 3 : 0, c[4] = d->kind == MOUSE ? 8 : 256;
     return 0;
 }
@@ -302,7 +333,7 @@ static void describe(const struct input *d, struct instance *i) {
     uint32_t size = i->size, guid[4] = {is ? 0x6f1d2b60 : 0x6f1d2b61, 0x11cfd5a0, 0x4544c7bf, 0x00005453};
     struct instance made = {sizeof made};
     memcpy(made.instance, guid, 16), memcpy(made.product, guid, 16);
-    made.type = is ? 0x112 : 0x113;
+    made.type = kind_of(is, d->old);
     strcpy(made.instance_name, is ? "Mouse" : "Keyboard"), strcpy(made.product_name, made.instance_name);
     memcpy(i, &made, size && size < sizeof made ? size : sizeof made);
 }

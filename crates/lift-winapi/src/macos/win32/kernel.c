@@ -421,7 +421,7 @@ int x_IsProcessorFeaturePresent(int feature) { return feature == 3 || feature ==
 static char *module_name(void) { return bl_argv[0]; }
 int64_t x_GetModuleHandleA(const char *name);
 // The system's own libraries that there is something for.
-static const char *const libraries[] = {"kernel32", "user32", "gdi32", "advapi32", "shell32", "d3d8", "dinput8", "dsound", "ddraw", "opengl32", "glu32",
+static const char *const libraries[] = {"kernel32", "user32", "gdi32", "advapi32", "shell32", "d3d8", "dinput8", "dinput", "dsound", "ddraw", "opengl32", "glu32",
     "d3d9",
     "wmvcore", "cabinet",
     "dpnhpast"};   // DirectPlay's, which installers of DirectX are checked for by

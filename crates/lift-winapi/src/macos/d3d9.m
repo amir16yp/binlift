@@ -3069,6 +3069,11 @@ static NSString *operation(uint32_t op, NSString *a, NSString *b, NSString *c) {
     f = [f stringByReplacingOccurrencesOfString:@"\3" withString:c];
     return [NSString stringWithFormat:@"saturate(%@)", f];
 }
+// Direct3D switches off what would combine a texture that is not there: what
+// came so far stays.
+static bool switched_off(uint32_t op, uint32_t a, uint32_t b, bool textured) {
+    return !textured && ((op != 3 && (a & 15) == 2) || (op != 2 && (b & 15) == 2));
+}
 static NSString *fixed_fragment(struct device *d, int stages, uint32_t textured, uint32_t shapes) {
     NSMutableString *out = [NSMutableString stringWithString:@"#include <metal_stdlib>\nusing namespace metal;\n" VARYINGS FINISH
         "fragment float4 shade(F in [[stage_in]], constant float4 *after [[buffer(11)]], constant float4 &tfactor [[buffer(12)]]"];
@@ -3091,9 +3096,10 @@ static NSString *fixed_fragment(struct device *d, int stages, uint32_t textured,
         } else {
             [out appendString:@"    float4 texel = current;\n"];
         }
-        NSString *color = operation(t[1], argument(t[2], has), argument(t[3], has), argument(t[26], has));
+        NSString *color = switched_off(t[1], t[2], t[3], has) ? @"current"
+            : operation(t[1], argument(t[2], has), argument(t[3], has), argument(t[26], has));
         // An alpha that is turned off keeps what was there.
-        NSString *alpha = t[4] == 1 ? @"current" : operation(t[4], argument(t[5], has), argument(t[6], has), argument(t[27], has));
+        NSString *alpha = t[4] == 1 || switched_off(t[4], t[5], t[6], has) ? @"current" : operation(t[4], argument(t[5], has), argument(t[6], has), argument(t[27], has));
         [out appendFormat:@"    %@ = float4((%@).rgb, (%@).a);\n  }\n", t[28] == 5 ? @"temp" : @"current", color, alpha];
     }
     if (d->s.states[29]) [out appendString:@"  current.rgb = saturate(current.rgb + in.color1.rgb);\n"];

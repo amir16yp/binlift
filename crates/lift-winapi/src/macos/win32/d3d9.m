@@ -366,12 +366,7 @@ int x_IDirect3DSurface9_LockRect(struct surface *s, struct locked32 *to, const r
 }
 
 //= i32 IDirect3DSurface9_GetDC(ptr, ptr)
-int x_IDirect3DSurface9_GetDC(struct surface *s, uint32_t *to) {
-    handle h = 0;
-    int r = w_IDirect3DSurface9_GetDC(s, &h);
-    *to = h;
-    return r;
-}
+int x_IDirect3DSurface9_GetDC(struct surface *s, uint32_t *to) { return w_IDirect3DSurface9_GetDC(s, to); }
 //= i32 IDirect3DCubeTexture9_GetDevice(ptr, ptr)
 int x_IDirect3DCubeTexture9_GetDevice(struct object *o, uint32_t *to) {
     void *p = NULL;

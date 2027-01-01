@@ -197,7 +197,7 @@ fn vtables(p: &Pe, b: &[u8], facts: &mut Facts) {
 }
 
 /// The PDB the program was built with: its GUID and path.
-fn codeview(p: &Pe, b: &[u8]) -> Option<(String, PathBuf)> {
+pub(crate) fn codeview(p: &Pe, b: &[u8]) -> Option<(String, PathBuf)> {
     let (at, size) = p.directory(6)?;
     (0..size / 28).find_map(|i| {
         let entry = p.offset(at + 28 * i)?;

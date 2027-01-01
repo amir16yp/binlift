@@ -1,0 +1,11 @@
+[package]
+name = "lift-pico8"
+description = "Lift PICO-8 carts to LLVM IR"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = "1"
+
+[lints]
+workspace = true

@@ -10,6 +10,7 @@ mod nasm;
 mod observe;
 pub mod output;
 mod overlays;
+pub mod pdb_symbols;
 pub mod progress;
 pub mod rebuild;
 pub mod registry;
@@ -368,6 +369,11 @@ impl Lifted {
             let options = Options { entries: vec![], pointers: vec![], ..options.clone() };
             let mut lifted = lift(&bytes, &options, transforms).with_context(|| format!("cannot lift {name}"))?;
             lifted.library = true;
+            match pdb_symbols::read(&bytes, Some(&file.with_file_name(&name)), None) {
+                Ok(Some(names)) => drop(names.apply(&mut lifted)),
+                Ok(None) => {}
+                Err(why) => progress::step(why),
+            }
             self.libraries.push((name, lifted));
         }
         Ok(())

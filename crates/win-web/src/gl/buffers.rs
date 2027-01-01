@@ -21,8 +21,8 @@ struct Buffer {
 #[derive(Clone, Copy, Default)]
 pub struct Client {
     arrays: [Array; 16],
-    /// For arrays and for indices.
-    bound: [u32; 2],
+    /// For arrays, for indices, and for pixels that are read and that come.
+    bound: [u32; 4],
     /// The indices of `glElementPointerATI`.
     elements: Array,
 }
@@ -33,8 +33,32 @@ struct Buffers {
     client: Client,
     /// Whether the range for arrays is on, without flushes, its length and place.
     range: (bool, bool, u32, u32),
+    /// Vertex array objects by name, and the one that is bound. What is bound is
+    /// kept where arrays are, and that of 0 while another is.
+    objects: BTreeMap<u32, Option<Box<Vertices>>>,
+    object: u32,
     /// Fences, with their condition once they are set.
     fences: BTreeMap<u32, Option<u32>>,
+}
+
+/// What a vertex array object keeps.
+#[derive(Clone, Copy, Default)]
+struct Vertices {
+    arrays: [Array; 16],
+    elements: u32,
+    fixed: [Array; 6],
+    uv: [Array; UNITS],
+}
+impl Vertices {
+    /// Change places with what is used now.
+    fn swap(&mut self, client: &mut Client) {
+        let g = gl();
+        std::mem::swap(&mut self.arrays, &mut client.arrays);
+        std::mem::swap(&mut self.elements, &mut client.bound[1]);
+        let fixed = [&mut g.position, &mut g.normal, &mut g.color, &mut g.second, &mut g.fog, &mut g.edge];
+        self.fixed.iter_mut().zip(fixed).for_each(|(a, b)| std::mem::swap(a, b));
+        std::mem::swap(&mut self.uv, &mut g.uv);
+    }
 }
 
 /// Those of ATI have names of their own.
@@ -64,12 +88,23 @@ pub fn arrays() -> &'static mut [Array; 16] {
 pub fn bound() -> u32 {
     state().client.bound[0]
 }
+pub fn size(name: u32) -> u32 {
+    state().all.get(&name).map_or(0, |b| b.size)
+}
 /// Where a place in a buffer is, or one that is in none.
 pub fn place(buffer: u32, at: u32) -> u32 {
     match buffer {
         0 => at,
         name => state().all.get(&name).map_or(0, |b| b.at).wrapping_add(at),
     }
+}
+/// Where pixels come from, and where those that are read go to: with a buffer
+/// bound for them, pointers are places in it.
+pub fn unpacked(at: u32) -> u32 {
+    place(state().client.bound[3], at)
+}
+pub fn packed(at: u32) -> u32 {
+    place(state().client.bound[2], at)
 }
 /// Where the indices of a draw are.
 pub fn elements_at(at: u32) -> u32 {
@@ -108,11 +143,17 @@ fn known(buffer: u32) -> u32 {
 pub fn values(what: u32) -> Option<Vec<f64>> {
     let (s, g) = (state(), gl());
     let name = match what {
+        // `GL_VERTEX_ARRAY_BINDING`.
+        0x85b5 => s.object,
         0x8894 => s.client.bound[0],
         0x8895 => s.client.bound[1],
+        0x88ed => s.client.bound[2],
+        0x88ef => s.client.bound[3],
         0x8896 => g.position.buffer,
         0x8897 => g.normal.buffer,
         0x8898 => g.color.buffer,
+        0x889c => g.second.buffer,
+        0x889d => g.fog.buffer,
         0x8899 => g.indices.buffer,
         0x889a => g.uv[g.client].buffer,
         0x889b => g.edge.buffer,
@@ -133,6 +174,9 @@ fn target(target: u32) -> Option<&'static mut Buffer> {
     let name = match target {
         ARRAYS => s.client.bound[0],
         ELEMENTS => s.client.bound[1],
+        0x88eb => s.client.bound[2],
+        0x88ec => s.client.bound[3],
+        0x8c8e => *feedback::plain(),
         _ => {
             wrong(INVALID_ENUM);
             return None;
@@ -173,10 +217,16 @@ pub extern "C" fn x_glBindBuffer(target: u32, name: u32) {
     let which = match target {
         ARRAYS => 0,
         ELEMENTS => 1,
+        0x88eb => 2,
+        0x88ec => 3,
+        0x8c8e => 4,
         _ => return wrong(INVALID_ENUM),
     };
     let name = known(name);
-    s.client.bound[which] = name;
+    match s.client.bound.get_mut(which) {
+        Some(bound) => *bound = name,
+        None => *feedback::plain() = name,
+    }
     if name != 0 {
         let b = s.all.entry(name).or_default();
         if !b.made {
@@ -201,7 +251,7 @@ fn remove(name: u32) -> bool {
         free(b.at);
     }
     s.client.bound.iter_mut().filter(|b| **b == name).for_each(|b| *b = 0);
-    let own = [&mut g.position, &mut g.normal, &mut g.color, &mut g.edge, &mut g.indices, &mut s.client.elements];
+    let own = [&mut g.position, &mut g.normal, &mut g.color, &mut g.second, &mut g.fog, &mut g.edge, &mut g.indices, &mut s.client.elements];
     let all = own.into_iter().chain(&mut g.uv).chain(&mut s.client.arrays);
     // They stay on, as programs that point them elsewhere count on.
     all.filter(|a| a.buffer == name).for_each(|a| a.buffer = 0);
@@ -313,6 +363,84 @@ pub extern "C" fn x_glGetBufferPointerv(which: u32, what: u32, to: u32) {
     }
     if let Some(b) = target(which) {
         write(to, if b.mapped != 0 { b.at } else { 0 });
+    }
+}
+
+// ---- OpenGL 3.0 -----------------------------------------------------------------------------
+
+//= void glGenVertexArrays(i32, ptr)
+#[no_mangle]
+pub extern "C" fn x_glGenVertexArrays(count: i32, to: u32) {
+    let all = &mut state().objects;
+    names(count, to, |n| {
+        let new = !all.contains_key(&n);
+        all.entry(n).or_default();
+        new
+    });
+}
+//= void glBindVertexArray(i32)
+#[no_mangle]
+pub extern "C" fn x_glBindVertexArray(name: u32) {
+    let s = state();
+    if name == s.object {
+        return;
+    }
+    if name != 0 && !s.objects.contains_key(&name) {
+        return wrong(INVALID_OPERATION);
+    }
+    // What is used goes back to the one that was bound, and the new one comes.
+    let mut now = Vertices::default();
+    now.swap(&mut s.client);
+    let next = s.objects.get_mut(&name).and_then(|o| o.take()).map(|object| *object);
+    let old = s.object;
+    s.objects.insert(old, Some(Box::new(now)));
+    if let Some(mut next) = next.or_else(|| (name == 0).then(Vertices::default)) {
+        next.swap(&mut s.client);
+    }
+    s.object = name;
+}
+//= void glDeleteVertexArrays(i32, ptr)
+#[no_mangle]
+pub extern "C" fn x_glDeleteVertexArrays(count: i32, names: u32) {
+    for i in 0..count.max(0) as u32 {
+        let name: u32 = read(names + 4 * i);
+        if name == 0 {
+            continue;
+        }
+        if state().object == name {
+            x_glBindVertexArray(0);
+        }
+        state().objects.remove(&name);
+    }
+}
+//= i8 glIsVertexArray(i32)
+#[no_mangle]
+pub extern "C" fn x_glIsVertexArray(name: u32) -> i8 {
+    (name != 0 && state().objects.contains_key(&name)) as i8
+}
+/// A buffer is the program's own memory, so a part of it is a place in it and
+/// there is nothing to flush.
+//= i32 glMapBufferRange(i32, i32, i32, i32)
+#[no_mangle]
+pub extern "C" fn x_glMapBufferRange(which: u32, at: i32, size: i32, access: u32) -> i32 {
+    let Some(b) = target(which) else { return 0 };
+    if at < 0 || size <= 0 || at as u64 + size as u64 > b.size as u64 {
+        wrong(INVALID_VALUE);
+        return 0;
+    }
+    if b.mapped != 0 || access & 3 == 0 {
+        wrong(INVALID_OPERATION);
+        return 0;
+    }
+    b.mapped = [0x88b8, 0x88b9, 0x88ba][(access & 3) as usize - 1];
+    b.access = b.mapped;
+    (b.at + at as u32) as i32
+}
+//= void glFlushMappedBufferRange(i32, i32, i32)
+#[no_mangle]
+pub extern "C" fn x_glFlushMappedBufferRange(which: u32, _at: i32, _size: i32) {
+    if target(which).is_some_and(|b| b.mapped == 0) {
+        wrong(INVALID_OPERATION);
     }
 }
 

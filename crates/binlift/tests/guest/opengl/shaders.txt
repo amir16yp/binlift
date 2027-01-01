@@ -1,0 +1,14 @@
+version 30
+shading language 130
+no such uniform -1
+uniforms 2
+first is long 4
+first is of 35666
+in use 1
+kept 5
+paint at 5
+linked 1
+error 0
+compiled 0
+has a log 1
+no such program 1281

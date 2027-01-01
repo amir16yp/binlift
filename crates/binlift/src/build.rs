@@ -500,17 +500,32 @@ if ($LASTEXITCODE -eq 0) {{ Copy-Item -LiteralPath "$root\image\@NAME@.exe" -Des
         .write_windows(dir, "build")
 }
 
+/// What clang is given for a level of `binlift build -O`: `none` to have the
+/// program soon, `max` for the fastest one on this machine, or clang's own
+/// `0` to `3`, `s` and `z`.
+pub fn clang_flags(level: &str, web: bool) -> Vec<String> {
+    let flags: &[&str] = match level {
+        "none" => &["-O0"],
+        // WebAssembly has no particular processor to build for.
+        "max" if web => &["-O3", "-flto=full"],
+        "max" if cfg!(target_arch = "aarch64") => &["-O3", "-mcpu=native", "-flto=full"],
+        "max" => &["-O3", "-march=native", "-flto=full"],
+        level => return vec![format!("-O{level}")],
+    };
+    flags.iter().map(|f| f.to_string()).collect()
+}
+
 /// Run the build script of an output directory.
 pub fn build(dir: &Path, output: &Path, opt_level: &str) -> Result<()> {
-    run_script(dir, "build", output, opt_level)
+    run_script(dir, "build", output, &clang_flags(opt_level, false))
 }
 
 /// Run its script for browsers, whose output is a folder.
 pub fn build_web(dir: &Path, output: &Path, opt_level: &str) -> Result<()> {
-    run_script(dir, "build-web", output, opt_level)
+    run_script(dir, "build-web", output, &clang_flags(opt_level, true))
 }
 
-fn run_script(dir: &Path, script: &str, output: &Path, opt_level: &str) -> Result<()> {
+fn run_script(dir: &Path, script: &str, output: &Path, flags: &[String]) -> Result<()> {
     let output = std::path::absolute(output)?;
     let dir = std::path::absolute(dir)?;
     let mut c = if cfg!(windows) {
@@ -523,7 +538,7 @@ fn run_script(dir: &Path, script: &str, output: &Path, opt_level: &str) -> Resul
     c.arg("-o").arg(output);
     // A disc is assembled, not compiled.
     if !dir.join("disc.json").exists() {
-        c.arg(format!("-O{opt_level}"));
+        c.args(flags);
     }
     // The script reports its own progress and errors.
     progress::step_beside("building");

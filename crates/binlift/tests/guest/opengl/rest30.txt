@@ -1,0 +1,23 @@
+window samples 4
+version 30
+major 3
+vertex textures 8
+colors 8
+samples 4
+eight status 36053
+its samples 4
+samples status 36053
+drawn samples 4
+whole attribute -6990
+short attribute 1004
+two of four 5601
+uniform 42
+blend of the third 1
+mask of the second 10
+bound by number 1
+from 16
+size 64
+filter 9728
+block status 36053
+big uniform 16777217
+error 0

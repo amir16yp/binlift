@@ -45,7 +45,8 @@ pub static WEB32: System = System {
         "win32-com", "com.rs", "COM's reference counts";
         "win32-d3d8", "d3d8.rs", "Direct3D 8 to WebGPU";
         "win32-d3d9", "d3d9.rs", "Direct3D 9 to WebGPU";
-        "win32-opengl", "gl.rs", "OpenGL 1.3 to WebGPU";
+        "win32-d3dim", "d3dim.rs", "Direct3D 1 to 7, drawn by that of version 9";
+        "win32-opengl", "gl.rs", "OpenGL 2.1 to WebGPU";
         "win32-opengl-buffers", "gl/buffers.rs", "OpenGL's buffers, arrays in them, and fences";
         "win32-opengl-combine", "gl/combine.rs", "OpenGL's register combiners of NVIDIA";
         "win32-opengl-patches", "gl/patches.rs", "OpenGL's rounded triangles of ATI";
@@ -56,12 +57,16 @@ pub static WEB32: System = System {
         "win32-opengl-evaluate", "gl/evaluate.rs", "OpenGL's evaluators";
         "win32-opengl-forms", "gl/forms.rs", "OpenGL's functions in the other types";
         "win32-opengl-lists", "gl/lists.rs", "OpenGL's display lists";
+        "win32-opengl-newer", "gl/newer.rs", "what OpenGL 1.4 and 1.5 added";
+        "win32-opengl-framebuffers", "gl/framebuffers.rs", "OpenGL's framebuffer objects";
+    "win32-opengl-feedback", "gl/feedback.rs", "OpenGL's transform feedback";
+        "win32-opengl-shaders", "gl/shaders.rs", "shaders in GLSL, of OpenGL 2.0";
         "win32-opengl-pixels", "gl/pixels.rs", "OpenGL's pixels in the program's memory";
         "win32-opengl-raster", "gl/raster.rs", "OpenGL's pictures without vertices";
         "win32-dsound", "dsound.rs", "DirectSound 8 to Web Audio";
         "win32-dinput", "dinput.rs", "DirectInput 8 in a browser";
         "win32-quartz", "quartz.rs", "COM's classes, and DirectShow that passes videos over";
-        "win32-ddraw", "ddraw.rs", "DirectDraw 7 without pictures";
+        "win32-ddraw", "ddraw.rs", "DirectDraw 1 to 7, drawn by the processor into the window";
         "win32-wmv", "wmv.rs", "The Windows Media reader, of sounds converted when building";
         "win32-winmm", "winmm.rs", "winmm's timers";
         "win32-mmio", "mmio.rs", "winmm's files of chunks";

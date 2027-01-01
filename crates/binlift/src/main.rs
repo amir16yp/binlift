@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Context as _, Result};
-use binlift::build::{build, build_web, Backend};
-use binlift::{disc, interpret, lift, lift_with, metadbs, output, rebuild, registry, select_transforms, symbols, unpack};
+use binlift::build::{build, build_web, clang_flags, Backend};
+use binlift::{disc, interpret, lift, lift_with, metadbs, output, pdb_symbols, rebuild, registry, select_transforms, symbols, unpack};
 use clap::{Args, Parser, Subcommand};
 use lift_analysis::transform::Context;
 use lift_analysis::{identify, Options, Transform, TRANSFORMS};
@@ -36,8 +36,9 @@ enum Command {
         /// Native program to create [default: <input>.exe, or no extension on Unix]
         #[arg(short, long)]
         output: Option<PathBuf>,
-        /// Optimisation level passed to clang
-        #[arg(short = 'O', default_value = "2")]
+        /// Optimisation: none (quickest to build, for debugging), 0, 1, 2, 3,
+        /// s, z, or max (3, for this machine's processor, with full LTO)
+        #[arg(short = 'O', long = "opt", default_value = "2", value_parser = ["none", "0", "1", "2", "3", "s", "z", "max"])]
         opt_level: String,
         #[command(flatten)]
         lift: LiftArgs,
@@ -64,8 +65,9 @@ enum Command {
 
 #[derive(Args)]
 struct LiftArgs {
-    /// PDB of a Windows program, for find-pointers. Found by itself if it is
-    /// still where the program says
+    /// PDB of a Windows program, for names in the LLVM IR and for
+    /// find-pointers. Found by itself if it is where the program says, or
+    /// beside the program
     #[arg(long)]
     pdb: Option<PathBuf>,
     /// Compiler transforms to undo for readability: `all` or a comma-separated
@@ -98,6 +100,17 @@ struct LiftArgs {
     /// folder
     #[arg(long)]
     web: bool,
+    /// For a jar or class file: the class to start, where nothing else says
+    #[arg(long, value_name = "CLASS")]
+    main: Option<String>,
+    /// For a jar or class file: a library it needs, besides those that its
+    /// manifest names. Repeatable
+    #[arg(long = "classpath", value_name = "JAR")]
+    class_path: Vec<PathBuf>,
+    /// For a jar or class file: C source of its native methods, to link in
+    /// (JNI libraries for macOS can be loaded as they are). Repeatable
+    #[arg(long, value_name = "FILE.c")]
+    native: Vec<PathBuf>,
     /// With --web, for a Windows program: a file, folder or pattern to bundle
     /// besides those that the program names. Repeatable
     #[arg(long, value_name = "PATH")]
@@ -173,11 +186,13 @@ fn add_firmware(path: &Path, bytes: &mut Vec<u8>) {
 
 /// `name` is what the program to build is called, unless the file names itself.
 fn run_lift(file: &Path, dir: &Path, name: &Path, args: &LiftArgs) -> Result<()> {
-    let mut bytes = unpack::if_packed(read(file)?);
+    let original = read(file)?;
+    let mut bytes = unpack::if_packed(original.clone());
     let mut image = registry::load(&bytes)?;
     // For a Windows program, --web is --to web.
     let to = if args.web { "web" } else { &args.to };
     let system = lift_winapi::system(to).filter(|_| image.format == "PE");
+    let linked_at = lift_formats::pe::Pe::parse(&bytes).map(|pe| pe.image_base);
     if let Some(system) = system {
         bytes = binlift::rebase(bytes, system)?;
         image = registry::load(&bytes)?;
@@ -189,9 +204,12 @@ fn run_lift(file: &Path, dir: &Path, name: &Path, args: &LiftArgs) -> Result<()>
         );
     }
     let arch = registry::architecture(image.isa);
-    let database = symbols::find(&bytes, image.platform, args.symbols.as_deref())?;
-    let mut entries: Vec<_> = arch.map_or(vec![], |arch| args.entries.iter().map(|&e| arch.code_pointer(e)).collect());
-    entries.extend(database.iter().flat_map(|d| d.entries()));
+    // Hashed as the file is, and moved along if the program was.
+    let mut known = symbols::find(&original, image.platform, args.symbols.as_deref())?;
+    if let (Some(db), Some(from), Some(pe)) = (&mut known, linked_at, lift_formats::pe::Pe::parse(&bytes)) {
+        db.moved(pe.image_base.wrapping_sub(from));
+    }
+    let entries: Vec<_> = arch.map_or(vec![], |arch| args.entries.iter().map(|&e| arch.code_pointer(e)).collect());
     let options =
         Options { entries, pointers: vec![], scan_pointers: !args.no_pointer_scan, orphans: image.format == "PE" && !args.no_orphans, observe: args.observe, disc: args.disc.clone(), ..Default::default() };
     // A 32-bit program's DLLs are lifted with it.
@@ -201,7 +219,42 @@ fn run_lift(file: &Path, dir: &Path, name: &Path, args: &LiftArgs) -> Result<()>
     // The browser's and the Mac's runtimes stand in for these.
     let replaced: &[&str] = if system.is_some_and(|s| s.prebuilt || s.name == "macos") { &["sdl2.dll"] } else { &[] };
     let together = if narrow { binlift::together(file, &bytes, end, replaced)? } else { vec![] };
-    let mut l = lift_with(&bytes, &options, &select_transforms(&args.undo)?, args.pdb.as_deref(), &together)?;
+    // The PDBs of the program and of the DLLs lifted with it, then what is
+    // known by hand, which counts over them.
+    let mut database: Option<symbols::Database> = None;
+    let mut pdb = args.pdb.clone();
+    let modules = together.iter().map(|(name, bytes)| (file.with_file_name(name), bytes, None));
+    for (path, bytes, given) in std::iter::once((file.to_path_buf(), &bytes, args.pdb.as_deref())).chain(modules) {
+        match pdb_symbols::read(bytes, Some(&path), given) {
+            Ok(Some(mut names)) => {
+                // find-pointers takes its types from the program's.
+                if pdb.is_none() && path == file {
+                    pdb = names.sources.first().map(|s| PathBuf::from(&s.url));
+                }
+                // What the PDB calls a function surely is code.
+                if let Some(arch) = arch {
+                    for s in names.symbols.iter_mut().filter(|s| s.kind == symbols::Kind::Function) {
+                        s.mode = u64::from_str_radix(&s.addr, 16).ok().map(|at| arch.code_pointer(at).mode);
+                    }
+                }
+                match &mut database {
+                    Some(all) => all.add(names),
+                    None => database = Some(names),
+                }
+            }
+            Ok(None) => {}
+            Err(why) => eprintln!("{why}"),
+        }
+    }
+    if let Some(known) = known {
+        match &mut database {
+            Some(all) => all.add(known),
+            None => database = Some(known),
+        }
+    }
+    let mut options = options;
+    options.entries.extend(database.iter().flat_map(|d| d.entries()));
+    let mut l = lift_with(&bytes, &options, &select_transforms(&args.undo)?, pdb.as_deref(), &together)?;
     if l.image.title.is_empty() {
         l.image.title = name.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     }
@@ -259,7 +312,8 @@ fn run_lift(file: &Path, dir: &Path, name: &Path, args: &LiftArgs) -> Result<()>
     if let (Some(d), Some(n)) = (&database, &named) {
         println!("  symbols: {} functions named, {} instructions commented", n.functions, n.comments);
         for s in &d.sources {
-            println!("    {}: {} ({})", s.id, s.url, s.license);
+            let license = if s.license.is_empty() { String::new() } else { format!(" ({})", s.license) };
+            println!("    {}: {}{license}", s.id, s.url);
         }
     }
     for (name, sites) in &l.applied {
@@ -289,6 +343,51 @@ fn set_backend(dir: &Path, backend: Backend, runtime: Option<&Path>) -> Result<(
     let m: output::Manifest = serde_json::from_str(&text).with_context(|| format!("cannot read {}", path.display()))?;
     let name = m.runtime.context("--backend is for console programs")?;
     binlift::build::install(dir, &name, &output::program_name(&m.title), runtime, backend)
+}
+
+/// Whether a file is Java bytecode, which is lifted by its own path.
+fn is_java(file: &Path) -> bool {
+    use std::io::Read as _;
+    let mut head = [0; 8];
+    let Ok(mut f) = std::fs::File::open(file) else { return false };
+    if f.read_exact(&mut head).is_err() {
+        return false;
+    }
+    lift_jvm::is_class(&head)
+        || head.starts_with(b"PK") && std::fs::read(file).is_ok_and(|b| lift_jvm::is_jar(&b))
+}
+
+fn run_java(file: &Path, dir: &Path, args: &LiftArgs) -> Result<()> {
+    let l = lift_jvm::build::write(file, dir, args.main.as_deref(), &args.class_path, &args.native)?;
+    println!("Java bytecode, starting at {}", l.main.replace('/', "."));
+    println!("  {} classes, {} methods, with the library that stands in for the JDK's", l.classes, l.methods);
+    if l.graphical {
+        println!("  AWT and Swing drawn with Metal on macOS, WebGPU in a browser");
+    }
+    if !l.missing.is_empty() {
+        println!("  {} things it uses have no replacement; see missing.txt", l.missing.len());
+    }
+    println!("wrote {}", dir.display());
+    Ok(())
+}
+
+/// Whether a file is a PICO-8 cart, which is lifted by its own path.
+fn is_pico8(file: &Path) -> bool {
+    use std::io::Read as _;
+    let mut head = Vec::new();
+    let Ok(f) = std::fs::File::open(file) else { return false };
+    f.take(16).read_to_end(&mut head).is_ok() && lift_pico8::is_cart(&file.to_string_lossy(), &head)
+}
+
+fn run_pico8(file: &Path, dir: &Path, args: &LiftArgs) -> Result<()> {
+    let include: Vec<PathBuf> = args.include.iter().map(PathBuf::from).collect();
+    let w = lift_pico8::build::write(file, dir, &include)?;
+    println!("PICO-8 cart with {} bytes of Lua", w.code);
+    if w.carts.len() > 1 {
+        println!("  with the carts it loads: {}", w.carts[1..].join(", "));
+    }
+    println!("wrote {}", dir.display());
+    Ok(())
 }
 
 fn run_disc(file: &Path, dir: &Path, name: &Path) -> Result<()> {
@@ -451,7 +550,35 @@ fn return_values(name: &str) -> Vec<u64> {
 fn main() -> Result<()> {
     binlift::progress::enable();
     match parse(std::env::args_os().collect())?.command {
+        Command::Detect { file } if is_java(&file) => {
+            println!("format       Java bytecode ({})", file.display());
+            Ok(())
+        }
+        Command::Detect { file } if is_pico8(&file) => {
+            println!("format       PICO-8 cart ({})", file.display());
+            Ok(())
+        }
         Command::Detect { file } => run_detect(&file),
+        Command::Lift { file, output, lift } if is_pico8(&file) => run_pico8(&file, &output, &lift),
+        Command::Build { input, output, opt_level, lift } if is_pico8(&input) => {
+            let name = input.file_name().context("input has no file name")?.to_string_lossy().into_owned();
+            let stem = name.strip_suffix(".p8.png").or_else(|| name.strip_suffix(".p8")).unwrap_or(&name);
+            let stem = if lift.web { format!("{stem}-web") } else { stem.to_string() };
+            let output = output.unwrap_or_else(|| PathBuf::from(stem));
+            let dir = PathBuf::from(format!("{}.lifted", output.display()));
+            run_pico8(&input, &dir, &lift)?;
+            lift_pico8::build::build(&dir, &output, &clang_flags(&opt_level, lift.web), lift.web)
+        }
+        Command::Lift { file, output, lift } if is_java(&file) => run_java(&file, &output, &lift),
+        Command::Build { input, output, opt_level, lift } if is_java(&input) => {
+            let stem = input.file_stem().context("input has no file name")?.to_string_lossy().into_owned();
+            let name = if lift.web { format!("{stem}-web") } else { stem };
+            let output = output.unwrap_or_else(|| PathBuf::from(&name));
+            // Beside the program, and never the jar's or the class's own name.
+            let dir = PathBuf::from(format!("{}.lifted", output.display()));
+            run_java(&input, &dir, &lift)?;
+            lift_jvm::build::build(&dir, &output, &clang_flags(&opt_level, lift.web), lift.web)
+        }
         Command::Lift { file, output, lift } => {
             if !file.is_dir() && disc::detect(&read(&file)?) {
                 anyhow::ensure!(lift.backend.is_none(), "--backend is for console programs");

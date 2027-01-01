@@ -1,4 +1,4 @@
-//! OpenGL 1.3 and WGL. The state is kept here as OpenGL has it
+//! OpenGL 2.1 and WGL. The state is kept here as OpenGL has it
 //! and said in the words of Direct3D 9 before each draw, for `d3d9.js` to draw.
 //!
 //! What differs between the two: OpenGL counts rows from the bottom, its depth
@@ -21,6 +21,11 @@ mod combine;
 mod evaluate;
 mod forms;
 mod lists;
+mod newer;
+mod feedback;
+mod framebuffers;
+mod glsl;
+mod shaders;
 mod patches;
 mod pixels;
 mod program;
@@ -54,6 +59,14 @@ mod op {
     pub const DRAW: u32 = 45;
     pub const STRETCH: u32 = 46;
     pub const MIPMAPS: u32 = 48;
+    pub const BEGIN_QUERY: u32 = 49;
+    pub const END_QUERY: u32 = 50;
+    /// A fill with four floating numbers.
+    pub const FILL_FLOATS: u32 = 51;
+    /// A copy of depths and stencils.
+    pub const STRETCH_DEPTHS: u32 = 52;
+    /// A texture of colors alone that is drawn to.
+    pub const OPAQUE: u32 = 53;
 }
 
 /// The page shows the picture with the number 1; textures come after these.
@@ -84,6 +97,10 @@ const FOG_BY: u32 = 303;
 const TWO_SIDES: u32 = 304;
 /// Whether a program says how large points are.
 const SIZES: u32 = 305;
+/// Whether the picture is drawn with its lowest row first.
+const UPSIDE: u32 = 306;
+/// The pictures that blend when the first does not, or the other way round.
+const BLENDS: u32 = 307;
 
 const INVALID_ENUM: u32 = 0x500;
 const INVALID_VALUE: u32 = 0x501;
@@ -133,6 +150,8 @@ struct Array {
     /// numbers are parts of 1, for those of programs.
     buffer: u32,
     part: bool,
+    /// Of `glVertexAttribIPointer`: whole numbers that stay what they are.
+    whole: bool,
 }
 
 /// One of the functions that generate a texture coordinate.
@@ -157,8 +176,9 @@ struct Environment {
 #[derive(Clone, Copy)]
 struct Unit {
     /// Textures of one dimension, of two, cubes and of three: whether they are on.
-    on: [bool; 4],
-    bound: [u32; 4],
+    /// The last is of `GL_TEXTURE_2D_ARRAY`, which only shaders read.
+    on: [bool; 6],
+    bound: [u32; 6],
     environment: Environment,
     generators: [Generator; 4],
 }
@@ -190,6 +210,8 @@ struct Vertex {
     edge: bool,
     /// What is added after the textures.
     second: u32,
+    /// The distance for fog, where the program says it.
+    fog: f32,
     /// Which row of `program::rows` it is, for a program.
     row: u32,
 }
@@ -199,7 +221,18 @@ struct Vertex {
 struct Settings {
     /// What `glEnable` turned on, but for what is counted.
     on: std::collections::BTreeSet<u32>,
+    /// Source and target of the color and of alpha, the equations of both, and
+    /// the constant color that they may use.
     blend: (u32, u32),
+    blend_alpha: (u32, u32),
+    equation: (u32, u32),
+    blend_color: [f32; 4],
+    /// What fog goes by: the depth, or the vertex's coordinate.
+    fog_source: u32,
+    /// How points shrink with distance, and the least and most that they are.
+    attenuation: [f32; 3],
+    point_range: (f32, f32),
+    point_fade: f32,
     alpha: (u32, f32),
     depth: (u32, bool),
     range: (f32, f32),
@@ -219,6 +252,10 @@ struct Settings {
     grid: evaluate::Grid,
     offset: (f32, f32),
     stencil: [u32; 7],
+    /// The same for the backs of polygons.
+    stencil_back: [u32; 7],
+    /// Whether points have coordinates across them for textures.
+    point_replace: bool,
     clear: (u32, f32, u32),
     viewport: [i32; 4],
     scissor: [i32; 4],
@@ -268,6 +305,14 @@ struct Texture {
     anisotropy: u32,
     automatic: bool,
     priority: f32,
+    /// Whether it is of depths, how those are compared and by what, what the
+    /// one number becomes, and what is added to how small it is drawn.
+    depths: bool,
+    /// Whether its numbers are made straight as they are read.
+    srgb: bool,
+    compare: (u32, u32),
+    depth_mode: u32,
+    bias: f32,
     /// The least and most detail, and the first and last level.
     levels_used: [f32; 4],
     /// Compressed levels that the page keeps as pixels, by level and face.
@@ -283,12 +328,17 @@ struct Context {
     saved: Vec<(u32, Settings, Vertex, u32)>,
     textures: BTreeMap<u32, Texture>,
     next: u32,
+    /// Whether the window has samples, and whether its pictures were made so.
+    many: bool,
+    made_many: bool,
     /// Of the model, of the projection, of each unit, and those for programs.
     stacks: [Vec<Matrix>; 2 + UNITS + OTHERS],
     mode: u32,
     position: Array,
     normal: Array,
     color: Array,
+    second: Array,
+    fog: Array,
     uv: [Array; UNITS],
     edge: Array,
     indices: Array,
@@ -319,8 +369,8 @@ fn settings() -> Settings {
     };
     let combine = |alpha: bool| (0x2100, [0x1702, 0x8578, 0x8576], [if alpha { 0x302 } else { 0x300 }, if alpha { 0x302 } else { 0x300 }, 0x302], 1.0);
     let unit = Unit {
-        on: [false; 4],
-        bound: [0; 4],
+        on: [false; 6],
+        bound: [0; 6],
         environment: Environment { mode: 0x2100, color: 0, combine: [combine(false), combine(true)], bias: 0.0 },
         generators: std::array::from_fn(generator),
     };
@@ -344,6 +394,13 @@ fn settings() -> Settings {
         // Dithering is on at first.
         on: [0xbd0].into(),
         blend: (1, 0),
+        blend_alpha: (1, 0),
+        equation: (0x8006, 0x8006),
+        blend_color: [0.0; 4],
+        fog_source: 0x8452,
+        attenuation: [1.0, 0.0, 0.0],
+        point_range: (0.0, 64.0),
+        point_fade: 1.0,
         alpha: (0x207, 0.0),
         depth: (0x201, true),
         range: (0.0, 1.0),
@@ -362,6 +419,8 @@ fn settings() -> Settings {
         grid: evaluate::GRID,
         offset: (0.0, 0.0),
         stencil: [0x207, 0, !0, !0, 0x1e00, 0x1e00, 0x1e00],
+        stencil_back: [0x207, 0, !0, !0, 0x1e00, 0x1e00, 0x1e00],
+        point_replace: false,
         clear: (0, 1.0, 0),
         viewport: [0; 4],
         scissor: [0; 4],
@@ -393,18 +452,22 @@ fn gl() -> &'static mut Context {
         saved: Vec::new(),
         textures: BTreeMap::new(),
         next: FIRST_TEXTURE,
+        many: false,
+        made_many: false,
         stacks: std::array::from_fn(|_| vec![IDENTITY]),
         mode: 0x1700,
         position: Array::default(),
         normal: Array::default(),
         color: Array::default(),
+        second: Array::default(),
+        fog: Array::default(),
         uv: [Array::default(); UNITS],
         edge: Array::default(),
         indices: Array::default(),
         index: 1.0,
         error: 0,
         client: 0,
-        now: Vertex { position: [0.0; 3], w: 1.0, normal: [0.0, 0.0, 1.0], color: !0, uv: [[0.0, 0.0, 0.0, 1.0]; UNITS], edge: true, second: 0, row: 0 },
+        now: Vertex { position: [0.0; 3], w: 1.0, normal: [0.0, 0.0, 1.0], color: !0, uv: [[0.0, 0.0, 0.0, 1.0]; UNITS], edge: true, second: 0, fog: 0.0, row: 0 },
         begun: None,
         vertices: Vec::new(),
         lit: false,
@@ -445,9 +508,21 @@ fn floats<const N: usize>(at: u32) -> [f32; N] {
 
 
 //= i32 ChoosePixelFormat|wglChoosePixelFormat(i32, ptr) => 1
-//= i32 GetPixelFormat|wglGetPixelFormat(i32) => 1
-//= i32 SetPixelFormat|wglSetPixelFormat(i32, i32, ptr) => 1
-// There is one format: 32 bits of color, 24 of depth and 8 of stencil.
+// There is one format, of 32 bits of color, 24 of depth and 8 of stencil, and
+// a second like it with four samples, which `wglChoosePixelFormatARB` gives.
+//= i32 GetPixelFormat(i32)
+//= i32 wglGetPixelFormat(i32) = x_GetPixelFormat
+#[no_mangle]
+pub extern "C" fn x_GetPixelFormat(_dc: u32) -> i32 {
+    1 + gl().many as i32
+}
+//= i32 SetPixelFormat(i32, i32, ptr)
+//= i32 wglSetPixelFormat(i32, i32, ptr) = x_SetPixelFormat
+#[no_mangle]
+pub extern "C" fn x_SetPixelFormat(_dc: u32, format: u32, _described: u32) -> i32 {
+    gl().many = format == 2;
+    1
+}
 //= i32 DescribePixelFormat(i32, i32, i32, ptr)
 //= i32 wglDescribePixelFormat(i32, i32, i32, ptr) = x_DescribePixelFormat
 #[no_mangle]
@@ -469,7 +544,7 @@ pub extern "C" fn x_DescribePixelFormat(_dc: u32, _format: u32, size: u32, to: u
 pub extern "C" fn x_SwapBuffers(_dc: u32) -> i32 {
     crate::d3d8::x_IDirect3DDevice8_Present(0, 0, 0, 0, 0);
     let (width, height) = area(gl().window);
-    if gl().current != 0 && (width, height) != gl().size {
+    if gl().current != 0 && !framebuffers::flipped() && (width, height) != gl().size {
         surfaces(width, height);
     }
     1
@@ -497,6 +572,7 @@ pub extern "C" fn x_GetDeviceGammaRamp(_dc: u32, to: u32) -> i32 {
 }
 
 //= i32 wglCreateContext(i32) => 1
+//= i32 wglCreateContextAttribsARB(i32, i32, ptr) => 1
 //= i32 wglCreateLayerContext(i32, i32) => 1
 //= i32 wglShareLists(i32, i32) => 1
 //= i32 wglCopyContext(i32, i32, i32) => 0
@@ -516,7 +592,7 @@ pub extern "C" fn x_wglDeleteContext(_context: u32) -> i32 {
     g.saved.clear();
     g.stacks = std::array::from_fn(|_| vec![IDENTITY]);
     g.size = (0, 0);
-    (g.position.on, g.normal.on, g.color.on) = (false, false, false);
+    (g.position.on, g.normal.on, g.color.on, g.second.on, g.fog.on) = (false, false, false, false, false);
     g.uv.iter_mut().for_each(|a| a.on = false);
     (g.edge.on, g.indices.on, g.error) = (false, false, 0);
     lists::reset();
@@ -527,9 +603,13 @@ pub extern "C" fn x_wglDeleteContext(_context: u32) -> i32 {
     pixels::reset();
     buffers::reset();
     program::reset();
+    shaders::reset();
+    feedback::reset();
+    framebuffers::reset();
     combine::reset();
     shade::reset();
     patches::reset();
+    newer::reset();
     1
 }
 //= i32 wglMakeCurrent(i32, i32)
@@ -540,7 +620,7 @@ pub extern "C" fn x_wglMakeCurrent(dc: u32, context: u32) -> i32 {
     if context != 0 {
         g.window = dc;
         let (width, height) = area(dc);
-        if g.size != (width, height) {
+        if g.size != (width, height) || g.made_many != g.many {
             let first = g.size == (0, 0);
             surfaces(width, height);
             if first {
@@ -584,11 +664,14 @@ fn area(window: u32) -> (u32, u32) {
 fn surfaces(width: u32, height: u32) {
     let g = gl();
     g.size = (width, height);
+    g.made_many = g.many;
+    framebuffers::screen(width, height);
     g.told.clear();
     g.states.fill(None);
     command(op::DEVICE, &[width, height]);
-    command(op::TEXTURE, &[BACK, 0, width, height, 1, 1, 22, 1]);
-    command(op::TEXTURE, &[DEPTH, 0, width, height, 1, 1, 75, 2]);
+    let many = if g.many { framebuffers::MANY } else { 0 };
+    command(op::TEXTURE, &[BACK, 0, width, height, 1, 1, 22, 1 | many]);
+    command(op::TEXTURE, &[DEPTH, 0, width, height, 1, 1, 75, 2 | many]);
     command(op::TARGETS, &[BACK, 0, 0, 0, 0, 0, 0, 0, DEPTH, 0]);
     command(op::VIEWPORT, &[0, 0, width, height, 0, 1f32.to_bits()]);
     command(op::CLEAR, &[7, 0xff00_0000, 1f32.to_bits(), 0]);
@@ -599,9 +682,16 @@ fn surfaces(width: u32, height: u32) {
 const EXTENSIONS: &str = "GL_ARB_fragment_program GL_ARB_multitexture GL_ARB_texture_compression GL_ARB_texture_cube_map GL_ARB_texture_env_add \
     GL_ARB_texture_env_combine GL_ARB_texture_env_dot3 GL_ARB_vertex_buffer_object GL_ARB_vertex_program GL_ATI_element_array \
     GL_ATI_fragment_shader GL_ATI_pn_triangles GL_ATI_vertex_array_object GL_EXT_abgr GL_EXT_bgra GL_EXT_compiled_vertex_array \
+    GL_EXT_blend_color GL_EXT_blend_equation_separate GL_EXT_blend_func_separate GL_EXT_blend_minmax GL_EXT_blend_subtract \
+    GL_EXT_multi_draw_arrays GL_EXT_secondary_color GL_EXT_stencil_wrap GL_ARB_texture_mirrored_repeat GL_ARB_window_pos \
+    GL_ARB_depth_texture GL_ARB_shadow GL_EXT_shadow_funcs GL_ARB_occlusion_query GL_ARB_point_parameters GL_EXT_point_parameters GL_EXT_fog_coord \
+    GL_ARB_texture_env_crossbar GL_EXT_texture_lod_bias \
     GL_EXT_draw_range_elements GL_EXT_rescale_normal GL_EXT_texture_compression_s3tc GL_EXT_texture_edge_clamp GL_EXT_texture_env_add \
     GL_EXT_texture3D GL_EXT_texture_env_combine GL_EXT_texture_filter_anisotropic GL_NV_fence GL_NV_fog_distance \
     GL_NV_register_combiners GL_NV_register_combiners2 GL_NV_vertex_array_range GL_NV_vertex_array_range2 GL_SGIS_generate_mipmap GL_SGIS_texture_edge_clamp \
+    GL_ARB_shader_objects GL_ARB_vertex_shader GL_ARB_fragment_shader GL_ARB_shading_language_100 GL_ARB_point_sprite \
+    GL_ARB_texture_non_power_of_two GL_ARB_draw_buffers GL_ARB_pixel_buffer_object GL_EXT_pixel_buffer_object GL_EXT_texture_sRGB \
+    GL_EXT_texture_array GL_EXT_texture_integer GL_ARB_texture_float GL_ARB_texture_rg GL_ARB_half_float_pixel GL_ARB_color_buffer_float GL_ARB_vertex_array_object GL_ARB_map_buffer_range GL_ARB_framebuffer_object GL_EXT_framebuffer_object GL_EXT_framebuffer_blit GL_EXT_packed_depth_stencil \
     WGL_EXT_swap_control WGL_EXT_extensions_string ";
 
 fn string(which: u32, text: &str) -> i32 {
@@ -617,17 +707,62 @@ pub extern "C" fn x_glGetString(which: u32) -> i32 {
     let text = match which {
         0x1f00 => "binlift",
         0x1f01 => "WebGPU",
-        0x1f02 => "1.3.0",
+        0x1f02 => "3.0.0",
+        // `GL_SHADING_LANGUAGE_VERSION`.
+        0x8b8c => "1.30",
         0x1f03 => EXTENSIONS,
         0x8874 => program::fault(),
         _ => return 0,
     };
     string(which, text)
 }
+//= i32 wglGetExtensionsStringARB(i32)
+#[no_mangle]
+pub extern "C" fn x_wglGetExtensionsStringARB(_dc: u32) -> i32 {
+    x_wglGetExtensionsStringEXT()
+}
+/// The formats are two: 1 as ever, and 2 with four samples a pixel.
+//= i32 wglChoosePixelFormatARB(i32, ptr, ptr, i32, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_wglChoosePixelFormatARB(_dc: u32, wanted: u32, _floats: u32, most: u32, formats: u32, count: u32) -> i32 {
+    let mut many = false;
+    let mut at = wanted;
+    while at != 0 && read::<u32>(at) != 0 {
+        // `WGL_SAMPLE_BUFFERS_ARB` and `WGL_SAMPLES_ARB`.
+        many |= matches!(read::<u32>(at), 0x2041 | 0x2042) && read::<u32>(at + 4) != 0;
+        at += 8;
+    }
+    if most != 0 && formats != 0 {
+        write(formats, if many { 2u32 } else { 1 });
+    }
+    write(count, most.min(1));
+    1
+}
+//= i32 wglGetPixelFormatAttribivARB(i32, i32, i32, i32, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_wglGetPixelFormatAttribivARB(_dc: u32, format: u32, _plane: u32, count: u32, which: u32, to: u32) -> i32 {
+    for i in 0..count {
+        let value = match read::<u32>(which + 4 * i) {
+            0x2000 => 2,
+            0x2001 | 0x2010 | 0x2011 => 1,
+            0x2003 => 0x2027,
+            0x2013 => 0x202b,
+            0x2014 => 32,
+            0x2015 | 0x2017 | 0x2019 | 0x201b => 8,
+            0x2022 => 24,
+            0x2023 => 8,
+            0x2041 => (format == 2) as u32,
+            0x2042 => 4 * (format == 2) as u32,
+            _ => 0,
+        };
+        write(to + 4 * i, value);
+    }
+    1
+}
 //= i32 wglGetExtensionsStringEXT()
 #[no_mangle]
 pub extern "C" fn x_wglGetExtensionsStringEXT() -> i32 {
-    string(0, "WGL_EXT_swap_control WGL_EXT_extensions_string ")
+    string(0, "WGL_EXT_swap_control WGL_EXT_extensions_string WGL_ARB_extensions_string WGL_ARB_pixel_format WGL_ARB_multisample ")
 }
 //= i32 glGetError()
 #[no_mangle]
@@ -636,11 +771,27 @@ pub extern "C" fn x_glGetError() -> i32 {
 }
 
 fn all(what: u32) -> Vec<f64> {
-    let more = buffers::values(what).or_else(|| program::values(what)).or_else(|| combine::values(what)).or_else(|| patches::values(what));
+    let more = buffers::values(what).or_else(|| program::values(what)).or_else(|| combine::values(what)).or_else(|| patches::values(what)).or_else(|| shaders::values(what)).or_else(|| framebuffers::values(what));
     more.or_else(|| ask::values(what)).unwrap_or_else(|| values(what))
 }
 /// The values of a name, which each of the functions gives in its own type.
 fn values(what: u32) -> Vec<f64> {
+    // `GL_NUM_EXTENSIONS`.
+    // `GL_MAJOR_VERSION`, `GL_MINOR_VERSION` and `GL_CONTEXT_FLAGS`.
+    match what {
+        0x821b => return vec![3.0],
+        // `GL_SAMPLE_BUFFERS` and `GL_SAMPLES`.
+        0x80a8 | 0x80a9 => {
+            let window = if framebuffers::drawn().is_none() && gl().many { 4 } else { 0 };
+            let samples = framebuffers::samples().max(window);
+            return vec![if what == 0x80a8 { (samples != 0) as u32 } else { samples } as f64];
+        }
+        0x821c | 0x821e => return vec![0.0],
+        _ => {}
+    }
+    if what == 0x821d {
+        return vec![EXTENSIONS.split_whitespace().count() as f64];
+    }
     let g = gl();
     let s = &g.settings;
     let whole = |v: &[i32]| v.iter().map(|v| *v as f64).collect();
@@ -681,6 +832,8 @@ fn values(what: u32) -> Vec<f64> {
         0x0d52..=0x0d54 => vec![8.0],
         0x0d56 => vec![24.0],
         0x0d57 => vec![8.0],
+        0x8c1c => vec![g.settings.units[s.unit].bound[5] as f64],
+        0x8c1d => vec![g.settings.units[s.unit].bound[4] as f64],
         0x8069 | 0x8514 => vec![g.settings.units[s.unit].bound[if what == 0x8069 { 1 } else { 2 }] as f64],
         0x80e8 | 0x80e9 => vec![65536.0],
         0x84e0 => vec![(0x84c0 + s.unit) as f64],
@@ -747,7 +900,7 @@ pub extern "C" fn x_glEnable(what: u32) {
     if later(move || x_glEnable(what)) {
         return;
     }
-    enable(what, true);
+    switched(what, true);
 }
 //= void glDisable(i32)
 #[no_mangle]
@@ -755,7 +908,22 @@ pub extern "C" fn x_glDisable(what: u32) {
     if later(move || x_glDisable(what)) {
         return;
     }
-    enable(what, false);
+    switched(what, false);
+}
+fn switched(what: u32, on: bool) {
+    // `GL_RASTERIZER_DISCARD`.
+    if what == 0x8c89 {
+        return feedback::discard(on);
+    }
+    if what == 0xbe2 {
+        framebuffers::one_blend();
+    }
+    enable(what, on);
+}
+/// Make what is drawn be drawn upright, whatever is bound.
+fn state_upright() {
+    state(UPSIDE, 0);
+    state(BLENDS, 0);
 }
 //= i8 glIsEnabled(i32)
 #[no_mangle]
@@ -774,7 +942,8 @@ pub extern "C" fn x_glBlendFunc(source: u32, target: u32) {
     if later(move || x_glBlendFunc(source, target)) {
         return;
     }
-    set().blend = (source, target);
+    let s = set();
+    (s.blend, s.blend_alpha) = ((source, target), (source, target));
 }
 //= void glAlphaFunc(i32, float)
 #[no_mangle]
@@ -830,6 +999,7 @@ pub extern "C" fn x_glColorMask(r: u8, g: u8, b: u8, a: u8) {
     if later(move || x_glColorMask(r, g, b, a)) {
         return;
     }
+    framebuffers::one_mask();
     set().mask = [r, g, b, a].iter().enumerate().map(|(i, v)| ((*v != 0) as u32) << i).sum();
 }
 //= void glShadeModel(i32)
@@ -864,7 +1034,10 @@ pub extern "C" fn x_glStencilFunc(compare: u32, with: u32, mask: u32) {
     if later(move || x_glStencilFunc(compare, with, mask)) {
         return;
     }
-    set().stencil[..3].copy_from_slice(&[compare, with, mask]);
+    let s = set();
+    for side in [&mut s.stencil, &mut s.stencil_back] {
+        side[..3].copy_from_slice(&[compare, with, mask]);
+    }
 }
 //= void glStencilMask(i32)
 #[no_mangle]
@@ -872,7 +1045,8 @@ pub extern "C" fn x_glStencilMask(mask: u32) {
     if later(move || x_glStencilMask(mask)) {
         return;
     }
-    set().stencil[3] = mask;
+    let s = set();
+    (s.stencil[3], s.stencil_back[3]) = (mask, mask);
 }
 //= void glStencilOp(i32, i32, i32)
 #[no_mangle]
@@ -880,7 +1054,10 @@ pub extern "C" fn x_glStencilOp(fail: u32, behind: u32, pass: u32) {
     if later(move || x_glStencilOp(fail, behind, pass)) {
         return;
     }
-    set().stencil[4..].copy_from_slice(&[fail, behind, pass]);
+    let s = set();
+    for side in [&mut s.stencil, &mut s.stencil_back] {
+        side[4..].copy_from_slice(&[fail, behind, pass]);
+    }
 }
 //= void glPointSize(float)
 #[no_mangle]
@@ -916,7 +1093,7 @@ pub extern "C" fn x_glPolygonStipple(from: u32) {
     if later(move || x_glPolygonStipple(from)) {
         return;
     }
-    let bits = pixels::bits(from, 32, 32, &gl().unpack);
+    let bits = pixels::bits(buffers::unpacked(from), 32, 32, &gl().unpack);
     let rows = std::array::from_fn(|y| (0..32).map(|x| (bits[32 * y + x] as u32) << (31 - x)).sum());
     lists::record(move || set().stipple = rows);
 }
@@ -974,12 +1151,18 @@ pub extern "C" fn x_glDrawBuffer(which: u32) {
     if later(move || x_glDrawBuffer(which)) {
         return;
     }
+    if framebuffers::choose(&[which]) {
+        return;
+    }
     set().buffers.0 = which;
 }
 //= void glReadBuffer(i32)
 #[no_mangle]
 pub extern "C" fn x_glReadBuffer(which: u32) {
     if later(move || x_glReadBuffer(which)) {
+        return;
+    }
+    if framebuffers::choose_read(which) {
         return;
     }
     set().buffers.1 = which;
@@ -1036,6 +1219,7 @@ fn fog(what: u32, v: [f32; 4]) {
         0x0b66 => f.4 = packed(v),
         0x0b61 => set().fog_index = v[0],
         0x855a if matches!(v[0] as u32, 0x2502 | 0x855b | 0x855c) => set().fog_by = v[0] as u32,
+        0x8450 if matches!(v[0] as u32, 0x8451 | 0x8452) => set().fog_source = v[0] as u32,
         _ => wrong(INVALID_ENUM)
     }
 }
@@ -1110,6 +1294,7 @@ pub extern "C" fn x_glPopAttrib() {
     }
     if has(2) {
         s.point = old.point;
+        (s.attenuation, s.point_range, s.point_fade) = (old.attenuation, old.point_range, old.point_fade);
     }
     if has(4) {
         s.line = old.line;
@@ -1128,12 +1313,13 @@ pub extern "C" fn x_glPopAttrib() {
     }
     if has(0x80) {
         (s.fog, s.fog_index, s.fog_by) = (old.fog, old.fog_index, old.fog_by);
+        s.fog_source = old.fog_source;
     }
     if has(0x100) {
         (s.depth, s.clear.1) = (old.depth, old.clear.1);
     }
     if has(0x400) {
-        (s.stencil, s.clear.2) = (old.stencil, old.clear.2);
+        (s.stencil, s.stencil_back, s.clear.2) = (old.stencil, old.stencil_back, old.clear.2);
     }
     if has(0x800) {
         (s.viewport, s.range) = (old.viewport, old.range);
@@ -1143,6 +1329,7 @@ pub extern "C" fn x_glPopAttrib() {
     }
     if has(0x4000) {
         (s.blend, s.alpha, s.mask, s.clear.0) = (old.blend, old.alpha, old.mask, old.clear.0);
+        (s.blend_alpha, s.equation, s.blend_color) = (old.blend_alpha, old.equation, old.blend_color);
         s.buffers.0 = old.buffers.0;
         (s.logic, s.index_mask, s.clear_index) = (old.logic, old.index_mask, old.clear_index);
     }
@@ -1583,8 +1770,12 @@ pub extern "C" fn x_glClientActiveTexture(n: u32) {
 }
 
 fn environment(target: u32, what: u32, v: [f32; 4]) {
-    let e = &mut unit().environment;
     let whole = v[0] as u32;
+    if (target, what) == (0x8861, 0x8862) {
+        set().point_replace = whole != 0;
+        return;
+    }
+    let e = &mut unit().environment;
     match (target, what) {
         (0x8500, 0x8501) => e.bias = v[0],
         (_, 0x2200) => e.mode = whole,
@@ -1672,12 +1863,14 @@ fn target(name: u32) -> Option<(usize, u32)> {
         0x8513 => Some((2, 0)),
         0x8515..=0x851a => Some((2, name - 0x8515)),
         0x806f => Some((3, 0)),
+        0x8c1a => Some((4, 0)),
+        0x8c18 => Some((5, 0)),
         _ => None,
     }
 }
 /// The page's number for a kind.
 const fn shape(kind: usize) -> u32 {
-    [0, 0, 1, 2][kind]
+    [0, 0, 1, 2, 3, 3][kind]
 }
 /// The texture that is bound to a target, which it makes if it is new.
 fn bound(kind: usize) -> &'static mut Texture {
@@ -1741,6 +1934,10 @@ fn parameter(name: u32, what: u32, v: [f32; 4]) {
         0x8072 => t.deep = whole,
         0x1004 => t.border = packed(v),
         0x84fe => t.anisotropy = (v[0] as u32).clamp(1, 16),
+        0x884b => t.depth_mode = whole,
+        0x884c => t.compare.0 = whole,
+        0x884d => t.compare.1 = whole,
+        0x8501 => t.bias = v[0],
         0x8191 => t.automatic = whole != 0,
         0x8066 => t.priority = v[0].clamp(0.0, 1.0),
         0x813a..=0x813d => t.levels_used[(what - 0x813a) as usize] = v[0],
@@ -1795,7 +1992,7 @@ pub extern "C" fn x_glPrioritizeTextures(count: u32, names: u32, priorities: u32
 /// What a format of textures has: color and alpha.
 fn has(format: u32) -> (bool, bool) {
     match format {
-        1 | 3 | 0x1903 | 0x1907 | 0x1909 | 0x2a10 | 0x803f..=0x8042 | 0x804f..=0x8054 | 0x83f0 | 0x84ea | 0x84ed => (true, false),
+        1 | 3 | 0x1903 | 0x1907 | 0x1909 | 0x2a10 | 0x803f..=0x8042 | 0x804f..=0x8054 | 0x8229 | 0x822b | 0x822d..=0x8230 | 0x8815 | 0x881b | 0x8c3a | 0x8c3d | 0x8231..=0x823c | 0x8d71 | 0x8d77 | 0x8d7d | 0x8d83 | 0x8d89 | 0x8d8f | 0x83f0 | 0x84ea | 0x84ed | 0x8c40 | 0x8c41 | 0x8c46..=0x8c49 | 0x8c4c => (true, false),
         0x1906 | 0x803b..=0x803e | 0x84e9 => (false, true),
         _ => (true, true),
     }
@@ -1822,7 +2019,8 @@ fn define(kind: usize, level: u32, asked: u32, format: u32, size: [u32; 3]) -> O
         t.kind = shape(kind);
         (t.size, t.depth, t.format, t.there) = ((width, height), depth, format, 0);
         t.kept.clear();
-        t.levels = 32 - width.max(height).max(depth).leading_zeros();
+        // Layers stay as many at all levels.
+        t.levels = 32 - width.max(height).max(if kind >= 4 { 1 } else { depth }).leading_zeros();
         command(op::TEXTURE, &[t.id, t.kind, width, height, depth, t.levels, format, 0]);
     }
     if t.id == 0 || level >= t.levels || t.format != format {
@@ -1831,6 +2029,8 @@ fn define(kind: usize, level: u32, asked: u32, format: u32, size: [u32; 3]) -> O
     if level == 0 {
         t.asked = asked;
         (t.color, t.alpha) = has(asked);
+        t.depths = format == DEPTH_F;
+        t.srgb = (0x8c40..=0x8c4f).contains(&asked);
     }
     t.there |= 1 << level;
     Some(t)
@@ -1856,6 +2056,103 @@ fn upload(t: &Texture, level: u32, at: [u32; 3], size: [u32; 3], all: &[[u8; 4]]
     crate::d3d9::flush_much();
 }
 
+/// Direct3D's format of one number, which textures of depths are kept in.
+const DEPTH_F: u32 = 114;
+fn of_depths(asked: u32) -> bool {
+    matches!(asked, 0x1902 | 0x81a5..=0x81a7 | 0x84f9 | 0x88f0 | 0x8cac | 0x8cad)
+}
+/// Direct3D's formats of four floating numbers, of 16 and of 32 bits.
+const RGBA16F: u32 = 113;
+const RGBA32F: u32 = 116;
+/// The page's formats of four whole numbers of 32 bits, without and with signs.
+const UINTS: u32 = 0x7001;
+const SINTS: u32 = 0x7002;
+fn integers(format: u32) -> bool {
+    matches!(format, UINTS | SINTS)
+}
+/// Whether a picture of a format is drawn to besides the ordinary one.
+fn holds_numbers(format: u32) -> bool {
+    floating(format) || integers(format)
+}
+fn floating(format: u32) -> bool {
+    matches!(format, RGBA16F | RGBA32F)
+}
+/// What a texture or a renderbuffer of an internal format is kept as.
+fn stored_as(asked: u32) -> u32 {
+    match asked {
+        _ if of_depths(asked) => DEPTH_F,
+        0x8814 | 0x8815 | 0x822e | 0x8230 => RGBA32F,
+        _ if integral(asked) => match asked {
+            0x8232 | 0x8234 | 0x8236 | 0x8238 | 0x823a | 0x823c | 0x8d70 | 0x8d71 | 0x8d76 | 0x8d77 | 0x8d7c | 0x8d7d => UINTS,
+            _ => SINTS,
+        },
+        0x881a | 0x881b | 0x822d | 0x822f | 0x8c3a | 0x8c3d => RGBA16F,
+        _ => PLAIN,
+    }
+}
+/// The internal formats of whole numbers.
+fn integral(asked: u32) -> bool {
+    matches!(asked, 0x8231..=0x823c | 0x8d70 | 0x8d71 | 0x8d76 | 0x8d77 | 0x8d7c | 0x8d7d | 0x8d82 | 0x8d83 | 0x8d88 | 0x8d89 | 0x8d8e | 0x8d8f)
+}
+/// As `upload`, of floating numbers.
+fn upload_floats(t: &Texture, level: u32, at: [u32; 3], size: [u32; 3], from: u32, format: u32, kind: u32) {
+    let [width, height, depth] = size;
+    if from == 0 || width == 0 || height == 0 || depth == 0 {
+        return;
+    }
+    // What the internal format does not have.
+    let parts = match t.asked {
+        0x822d | 0x822e | 0x8231..=0x8236 => 1,
+        0x822f | 0x8230 | 0x8237..=0x823c => 2,
+        _ => 4,
+    };
+    let half = t.format == RGBA16F;
+    let mut w = vec![t.id, level, at[0], at[1], at[2], width, height, depth, if half { 8 } else { 16 } * width];
+    for mut p in pixels::floats(from, size, format, kind, &gl().unpack) {
+        if parts < 4 {
+            p[parts..3].fill(0.0);
+        }
+        if !t.alpha {
+            p[3] = 1.0;
+        }
+        if half {
+            let h = p.map(|v| pixels::to_half(v) as u32);
+            w.extend([h[0] | h[1] << 16, h[2] | h[3] << 16]);
+        } else {
+            w.extend(p.map(f32::to_bits));
+        }
+    }
+    command(op::UPLOAD, &w);
+    if t.automatic && level == 0 {
+        command(op::MIPMAPS, &[t.id]);
+    }
+    crate::d3d9::flush_much();
+}
+
+/// As `upload`, of whole numbers.
+fn upload_integers(t: &Texture, level: u32, at: [u32; 3], size: [u32; 3], from: u32, format: u32, kind: u32) {
+    let [width, height, depth] = size;
+    if from == 0 || width == 0 || height == 0 || depth == 0 {
+        return;
+    }
+    let mut w = vec![t.id, level, at[0], at[1], at[2], width, height, depth, 16 * width];
+    w.extend(pixels::integers(from, size, format, kind, &gl().unpack).into_iter().flatten());
+    command(op::UPLOAD, &w);
+    crate::d3d9::flush_much();
+}
+
+/// As `upload`, of depths.
+fn upload_depths(t: &Texture, level: u32, at: [u32; 2], size: [u32; 3], from: u32, format: u32, kind: u32) {
+    let [width, height, _] = size;
+    if from == 0 || format != 0x1902 {
+        return;
+    }
+    let mut w = vec![t.id, level, at[0], at[1], 0, width, height, 1, 4 * width];
+    w.extend(pixels::plain(from, width, height, format, kind, &gl().unpack, true).into_iter().map(|v| (v as f32).clamp(0.0, 1.0).to_bits()));
+    command(op::UPLOAD, &w);
+    crate::d3d9::flush_much();
+}
+
 /// Textures that are not compressed are kept as red, green, blue and alpha.
 const PLAIN: u32 = 32;
 /// The most that a texture of three dimensions has of the third.
@@ -1871,33 +2168,58 @@ fn image(name: u32, level: u32, asked: u32, mut size: [u32; 3], border: u32, for
         }
         return;
     };
+    // The rows of an array of one dimension are its layers.
+    if shape == 5 {
+        (size[1], size[2]) = (1, size[1]);
+    }
     let g = gl();
     let unpack = g.unpack;
     if border != 0 {
         g.unpack.around(size, border, [true, shape != 0, shape == 3]);
         (0..3).filter(|i| [true, shape != 0, shape == 3][*i]).for_each(|i| size[i] = size[i].saturating_sub(2 * border));
     }
-    if let Some(t) = define(shape, level, asked, PLAIN, size) {
+    if let Some(t) = define(shape, level, asked, stored_as(asked), size) {
         if t.automatic {
             t.there = !0;
         }
-        if from != 0 {
+        if t.depths {
+            upload_depths(t, level, [0, 0], size, from, format, kind);
+        } else if floating(t.format) {
+            upload_floats(t, level, [0, 0, face], size, from, format, kind);
+        } else if integers(t.format) {
+            upload_integers(t, level, [0, 0, face], size, from, format, kind);
+        } else if from != 0 {
             upload(t, level, [0, 0, face], size, &pixels::image(from, size, format, kind, &g.unpack));
         }
     }
     g.unpack = unpack;
 }
-fn part(name: u32, level: u32, at: [u32; 3], size: [u32; 3], format: u32, kind: u32, from: u32) {
+fn part(name: u32, level: u32, mut at: [u32; 3], mut size: [u32; 3], format: u32, kind: u32, from: u32) {
     let Some((shape, face)) = target(name) else { return wrong(INVALID_ENUM) };
+    if shape == 5 {
+        (at[1], at[2], size[1], size[2]) = (0, at[1], 1, size[1]);
+    }
     let t = bound(shape);
-    let most = [t.size.0, t.size.1, if shape == 3 { t.depth } else { 1 }].map(|v| (v >> level.min(31)).max(1));
-    if t.id == 0 || t.format != PLAIN || level >= t.levels {
+    let mut most = [t.size.0, t.size.1, if shape == 3 { t.depth } else { 1 }].map(|v| (v >> level.min(31)).max(1));
+    if shape >= 4 {
+        most[2] = t.depth;
+    }
+    if t.id == 0 || !(t.format == PLAIN || holds_numbers(t.format) || t.depths) || level >= t.levels {
         return wrong(INVALID_OPERATION);
     }
     if (0..3).any(|i| at[i].saturating_add(size[i]) > most[i]) {
         return wrong(INVALID_VALUE);
     }
-    let at = if shape == 3 { at } else { [at[0], at[1], face] };
+    let at = if shape >= 3 { at } else { [at[0], at[1], face] };
+    if t.depths {
+        return upload_depths(t, level, [at[0], at[1]], size, from, format, kind);
+    }
+    if floating(t.format) {
+        return upload_floats(t, level, at, size, from, format, kind);
+    }
+    if integers(t.format) {
+        return upload_integers(t, level, at, size, from, format, kind);
+    }
     upload(t, level, at, size, &pixels::image(from, size, format, kind, &gl().unpack));
 }
 
@@ -1986,6 +2308,9 @@ pub extern "C" fn x_glTexSubImage1D(t: u32, level: u32, x: u32, width: u32, form
 /// Direct3D's name of a compressed format, and the bytes of its blocks.
 fn blocks(format: u32) -> Option<(u32, u32)> {
     match format {
+        0x8c4c | 0x8c4d => Some((u32::from_le_bytes(*b"DXT1"), 8)),
+        0x8c4e => Some((u32::from_le_bytes(*b"DXT3"), 16)),
+        0x8c4f => Some((u32::from_le_bytes(*b"DXT5"), 16)),
         0x83f0 | 0x83f1 => Some((u32::from_le_bytes(*b"DXT1"), 8)),
         0x83f2 => Some((u32::from_le_bytes(*b"DXT3"), 16)),
         0x83f3 => Some((u32::from_le_bytes(*b"DXT5"), 16)),
@@ -2023,7 +2348,7 @@ pub extern "C" fn x_glCompressedTexImage2D(
     size: u32,
     from: u32,
 ) {
-    let from = keep(from, size);
+    let from = keep(buffers::unpacked(from), size);
     if later(move || x_glCompressedTexImage2D(name, level, asked, width, height, border, size, from)) {
         return;
     }
@@ -2051,7 +2376,7 @@ pub extern "C" fn x_glCompressedTexSubImage2D(
     size: u32,
     from: u32,
 ) {
-    let from = keep(from, size);
+    let from = keep(buffers::unpacked(from), size);
     if later(move || x_glCompressedTexSubImage2D(name, level, x, y, width, height, format, size, from)) {
         return;
     }
@@ -2104,18 +2429,20 @@ pub extern "C" fn x_glCopyTexSubImage2D(name: u32, level: u32, to_x: u32, to_y: 
     }
     let Some((shape, face)) = target(name) else { return };
     let t = bound(shape);
-    let (wide, high) = (gl().size.0 as i32, gl().size.1 as i32);
+    let read = framebuffers::reading();
+    let (wide, high) = (read.size.0 as i32, read.size.1 as i32);
     // What is outside of the picture is left alone.
     let (left, right) = (x.max(0), (x + width).min(wide));
     let (low, up) = (y.max(0), (y + height).min(high));
-    if t.id == 0 || t.format != PLAIN || left >= right || low >= up {
+    if t.id == 0 || !(t.format == PLAIN || holds_numbers(t.format) || t.depths) || left >= right || low >= up {
         return;
     }
     let (to_x, to_y) = (to_x + (left - x) as u32, to_y + (low - y) as u32);
     // Their first row is the lowest.
-    let from = [left, high - low, right, high - up].map(|v| v as u32);
+    let from = if read.flipped { [left, low, right, up] } else { [left, high - low, right, high - up] }.map(|v| v as u32);
     let part = level | face << 8;
-    let mut w = vec![BACK, 0];
+    let source = if t.depths { read.depth } else { read.color };
+    let mut w = vec![source.0, source.1];
     w.extend(from);
     w.extend([t.id, part, to_x, to_y, to_x + (right - left) as u32, to_y + (up - low) as u32, 0]);
     command(op::STRETCH, &w);
@@ -2133,7 +2460,7 @@ pub extern "C" fn x_glCopyTexImage2D(name: u32, level: u32, asked: u32, x: i32, 
         return wrong(INVALID_VALUE);
     }
     let Some((shape, _)) = target(name) else { return };
-    if define(shape, level, asked, PLAIN, [width, height, 1]).is_some() {
+    if define(shape, level, asked, stored_as(asked), [width, height, 1]).is_some() {
         x_glCopyTexSubImage2D(name, level, 0, 0, x, y, width as i32, height as i32);
     }
 }
@@ -2185,8 +2512,9 @@ pub extern "C" fn x_glGetTexLevelParameteriv(name: u32, level: u32, what: u32, t
         0x1001 => (t.size.1 >> level).max(1),
         0x1003 => t.asked,
         0x8071 => (t.depth >> if kind == 3 { level } else { 0 }).max(1),
-        0x805c..=0x805e if t.color => 8,
+        0x805c..=0x805e if t.color && !t.depths => 8,
         0x805f if t.alpha => 8,
+        0x884a if t.depths => 24,
         0x86a1 => packed.is_some() as u32,
         0x86a0 => packed.map_or(0, |(_, b)| (t.size.0 >> level).max(1).div_ceil(4) * (t.size.1 >> level).max(1).div_ceil(4) * b),
         _ => 0,
@@ -2202,6 +2530,8 @@ fn client(what: u32, on: bool) {
         0x8074 => g.position.on = on,
         0x8075 => g.normal.on = on,
         0x8076 => g.color.on = on,
+        0x845e => g.second.on = on,
+        0x8457 => g.fog.on = on,
         0x8077 => g.indices.on = on,
         0x8079 => g.edge.on = on,
         0x8078 => g.uv[g.client].on = on,
@@ -2225,12 +2555,13 @@ fn width(kind: u32) -> u32 {
         0x1400 | 0x1401 => 1,
         0x1402 | 0x1403 => 2,
         0x140a => 8,
+        0x140b => 2,
         _ => 4,
     }
 }
 fn array(a: &mut Array, size: u32, kind: u32, stride: u32, at: u32) {
     let stride = if stride == 0 { size * width(kind) } else { stride };
-    *a = Array { on: a.on, size, kind, stride, at, buffer: buffers::bound(), part: false };
+    *a = Array { on: a.on, size, kind, stride, at, buffer: buffers::bound(), part: false, whole: false };
 }
 /// An array with where it is in memory.
 fn there(a: &Array) -> Array {
@@ -2271,8 +2602,23 @@ pub extern "C" fn x_glIndexPointer(kind: u32, stride: u32, at: u32) {
 
 /// Up to four numbers of vertex `i`; whole ones are parts of 1 if `part`.
 fn numbers(a: &Array, i: u32, part: bool) -> [f32; 4] {
-    let mut out = [0.0, 0.0, 0.0, 1.0];
     let at = a.at.wrapping_add(i.wrapping_mul(a.stride));
+    if a.whole {
+        // The bits of each, in the places of floating numbers.
+        let mut out = [0, 0, 0, 1_u32];
+        for (k, v) in out.iter_mut().enumerate().take(a.size as usize) {
+            let p = at + k as u32 * width(a.kind);
+            *v = match a.kind {
+                0x1400 => read::<i8>(p) as u32,
+                0x1401 => read::<u8>(p) as u32,
+                0x1402 => read::<i16>(p) as u32,
+                0x1403 => read::<u16>(p) as u32,
+                _ => read::<u32>(p),
+            };
+        }
+        return out.map(f32::from_bits);
+    }
+    let mut out = [0.0, 0.0, 0.0, 1.0];
     let scale = |v: f64, most: f64| (if part { v / most } else { v }) as f32;
     for (k, v) in out.iter_mut().enumerate().take(a.size as usize) {
         let p = at + k as u32 * width(a.kind);
@@ -2285,6 +2631,7 @@ fn numbers(a: &Array, i: u32, part: bool) -> [f32; 4] {
             0x1404 => scale(read::<i32>(p) as f64, 2147483647.0),
             0x1405 => scale(read::<u32>(p) as f64, 4294967295.0),
             0x140a => read::<f64>(p) as f32,
+            0x140b => pixels::half(read::<u16>(p)),
             _ => 0.0,
         };
     }
@@ -2324,6 +2671,15 @@ fn fetch(first: u32, count: u32) -> Vec<Vertex> {
     } else if a.on {
         out.iter_mut().zip(each.clone()).for_each(|(v, i)| v.color = packed(numbers(&a, i, true)));
     }
+    let a = there(&g.second);
+    if a.on {
+        // Its alpha is not added.
+        out.iter_mut().zip(each.clone()).for_each(|(v, i)| v.second = packed(numbers(&a, i, true)) & 0xff_ffff);
+    }
+    let a = there(&g.fog);
+    if a.on {
+        out.iter_mut().zip(each.clone()).for_each(|(v, i)| v.fog = numbers(&a, i, false)[0]);
+    }
     let a = there(&g.normal);
     if a.on {
         for (v, i) in out.iter_mut().zip(each.clone()) {
@@ -2352,6 +2708,13 @@ fn shapes(mut mode: u32, mut vertices: Vec<Vertex>, order: &[u32]) {
     }
     if program::broken() {
         return wrong(INVALID_OPERATION);
+    }
+    if !framebuffers::complete() {
+        return wrong(framebuffers::INVALID);
+    }
+    feedback::capture(mode, &vertices, order);
+    if feedback::skipping() {
+        return;
     }
     let (rounded, mut order) = (std::cell::OnceCell::new(), order);
     if let Some((more, list)) = patches::round(mode, &vertices, order) {
@@ -2574,6 +2937,7 @@ fn between(a: &Vertex, b: &Vertex, by: f32) -> Vertex {
         uv: std::array::from_fn(|u| std::array::from_fn(|i| mix(a.uv[u][i], b.uv[u][i]))),
         edge: true,
         second: color(a.second, b.second),
+        fog: mix(a.fog, b.fog),
     }
 }
 
@@ -2910,7 +3274,19 @@ fn factor(f: u32) -> u32 {
         0 => 1,
         1 => 2,
         0x300..=0x308 => f - 0x300 + 3,
+        // The constant color, and its alpha, which is said as a color.
+        0x8001 | 0x8003 => 14,
+        0x8002 | 0x8004 => 15,
         _ => 2,
+    }
+}
+fn equation(how: u32) -> u32 {
+    match how {
+        0x800a => 2,
+        0x800b => 3,
+        0x8007 => 4,
+        0x8008 => 5,
+        _ => 1,
     }
 }
 fn stencil(operation: u32) -> u32 {
@@ -2930,7 +3306,9 @@ fn stencil(operation: u32) -> u32 {
 fn from_top([x, y, width, height]: [i32; 4]) -> [u32; 4] {
     let (wide, high) = (gl().size.0 as i32, gl().size.1 as i32);
     let (left, right) = (x.clamp(0, wide), (x + width).clamp(0, wide));
-    let (top, bottom) = ((high - y - height).clamp(0, high), (high - y).clamp(0, high));
+    // A framebuffer's first row is the lowest.
+    let (top, bottom) = if framebuffers::flipped() { (y, y + height) } else { (high - y - height, high - y) };
+    let (top, bottom) = (top.clamp(0, high), bottom.clamp(0, high));
     [left, top, right, bottom].map(|v| v as u32)
 }
 fn tell_scissor() {
@@ -2947,10 +3325,16 @@ pub extern "C" fn x_glClear(what: u32) {
     if later(move || x_glClear(what)) {
         return;
     }
+    if !framebuffers::complete() {
+        return wrong(framebuffers::INVALID);
+    }
+    if feedback::skipping() {
+        return;
+    }
     let (wide, high) = gl().size;
     let s = set();
     let mut flags = 0;
-    if what & 0x4000 != 0 && s.mask != 0 && s.buffers.0 != 0 {
+    if what & 0x4000 != 0 && s.mask != 0 && (s.buffers.0 != 0 || framebuffers::flipped()) {
         // The page clears all of a color or nothing.
         if s.mask == 15 {
             flags |= 1;
@@ -3000,21 +3384,27 @@ const CONSTANT: u32 = 6;
 /// its arguments, the third of which it calls 0. From the ninth bit the
 /// operation has by how many bits the result is moved, and 4 for a dot product
 /// that leaves alpha alone.
-fn stage(e: &Environment, t: &Texture) -> [[u32; 4]; 2] {
+fn stage(e: &Environment, t: &Texture, stages: &[Option<u32>; UNITS]) -> [[u32; 4]; 2] {
     let leave = [2, CURRENT, CURRENT, CURRENT];
     let two = |op: u32| [op, TEXTURE, CURRENT, CURRENT];
-    let color = |c: [u32; 4]| if t.color { c } else { leave };
-    let alpha = |a: [u32; 4]| if t.alpha { a } else { leave };
+    let (colored, opaque) = match t.depth_mode {
+        0x1906 if t.depths => (false, true),
+        0x8049 if t.depths => (true, true),
+        _ => (t.color, t.alpha),
+    };
+    let color = |c: [u32; 4]| if colored { c } else { leave };
+    let alpha = |a: [u32; 4]| if opaque { a } else { leave };
     match e.mode {
         0x1e01 => [color(two(2)), alpha(two(2))],
-        0x2101 => [color(two(if t.alpha { 13 } else { 2 })), leave],
+        0x2101 => [color(two(if opaque { 13 } else { 2 })), leave],
         0x0be2 => [color([26, CONSTANT, CURRENT, TEXTURE]), alpha(two(4))],
         0x0104 => [color(two(7)), alpha(two(4))],
         0x8570 => std::array::from_fn(|i| {
             let (function, sources, operands, scale) = e.combine[i];
             let argument = |k: usize| {
                 let source = match sources[k] {
-                    0x1702 | 0x84c0..=0x84c7 => TEXTURE,
+                    0x1702 => TEXTURE,
+                    n @ 0x84c0..=0x84c7 => stages[(n - 0x84c0) as usize].map_or(CURRENT, |n| 7 + n),
                     0x8576 => CONSTANT,
                     0x8577 => DIFFUSE,
                     _ => CURRENT,
@@ -3082,13 +3472,17 @@ fn say(lit: bool, primitive: u32) {
     tell_scissor();
 
     state(EXACT, 1);
+    state(UPSIDE, framebuffers::flipped() as u32);
+    for (n, mask) in (190..193).chain(308..312).enumerate() {
+        state(mask, framebuffers::mask(n + 1));
+    }
     let dotted = primitive == 4 && on(0xb42);
     state(STIPPLE, dotted as u32);
     if dotted {
         // Its first row is the lowest, wherever that is in the picture.
         let mut w = vec![PATTERN, 0, 0, 0, 0, 32, 32, 1, 128];
         for y in 0..32 {
-            let row = s.stipple[(g.size.1 as usize + 31 - y) % 32];
+            let row = s.stipple[if framebuffers::flipped() { y } else { (g.size.1 as usize + 31 - y) % 32 }];
             w.extend((0..32).map(|x| if row << x >> 31 != 0 { !0 } else { 0 }));
         }
         if g.told.get(&(op::UPLOAD, PATTERN, 0)) != Some(&w) {
@@ -3103,7 +3497,8 @@ fn say(lit: bool, primitive: u32) {
     if logic != 0 {
         let (width, height) = g.size;
         tell(op::TEXTURE, 1, &[BEFORE, 0, width, height, 1, 1, 22, 0]);
-        command(op::STRETCH, &[BACK, 0, 0, 0, width, height, BEFORE, 0, 0, 0, width, height, 0]);
+        let (from, part) = framebuffers::drawn().unwrap_or((BACK, 0));
+        command(op::STRETCH, &[from, part, 0, 0, width, height, BEFORE, 0, 0, 0, width, height, 0]);
         tell(op::TEXTURE_AT, 1, &[15, BEFORE]);
     }
     state(7, flag(0xb71));
@@ -3113,9 +3508,22 @@ fn say(lit: bool, primitive: u32) {
     state(24, byte(s.alpha.1));
     state(25, s.alpha.0.wrapping_sub(0x1ff));
     state(27, flag(0xbe2));
+    state(BLENDS, framebuffers::blends(on(0xbe2)));
+    // `GL_FRAMEBUFFER_SRGB`.
+    state(194, (on(0x8db9) && framebuffers::srgb()) as u32);
+    // `GL_SAMPLE_ALPHA_TO_COVERAGE`.
+    state(312, on(0x809e) as u32);
     state(19, factor(s.blend.0));
     state(20, factor(s.blend.1));
-    state(171, 1);
+    state(171, equation(s.equation.0));
+    state(206, 1);
+    state(207, factor(s.blend_alpha.0));
+    state(208, factor(s.blend_alpha.1));
+    state(209, equation(s.equation.1));
+    // There is one constant: where the color takes its alpha, that is all of it.
+    let constant = s.blend_color;
+    let alone = [s.blend.0, s.blend.1].iter().any(|f| matches!(f, 0x8003 | 0x8004));
+    state(193, packed(if alone { [constant[3]; 4] } else { constant }));
     state(168, if s.buffers.0 == 0 { 0 } else { s.mask });
     // 2 leaves out what is clockwise, 3 the others.
     state(22, if on(0xb44) { if (s.cull == 0x405) != s.clockwise { 2 } else { 3 } } else { 1 });
@@ -3125,10 +3533,16 @@ fn say(lit: bool, primitive: u32) {
     state(195, if moved { s.offset.1 / 16_777_216.0 } else { 0.0 }.to_bits());
     state(52, flag(0xb90));
     if on(0xb90) {
-        let [compare, with, mask, writes, fail, behind, pass] = s.stencil;
-        for (what, v) in [(53, stencil(fail)), (54, stencil(behind)), (55, stencil(pass)), (56, compare.wrapping_sub(0x1ff))] {
-            state(what, v);
+        // What the page calls the front is what turns with the clock.
+        let (front, back) = if s.clockwise { (s.stencil, s.stencil_back) } else { (s.stencil_back, s.stencil) };
+        let two = (front[0], &front[4..]) != (back[0], &back[4..]);
+        state(185, two as u32);
+        for (first, [compare, _, _, _, fail, behind, pass]) in [(53, front), (186, back)] {
+            let all = [stencil(fail), stencil(behind), stencil(pass), compare.wrapping_sub(0x1ff)];
+            (first..).zip(all).for_each(|(what, v)| state(what, v));
         }
+        // There is one value and one pair of masks for both.
+        let [_, with, mask, writes, ..] = s.stencil;
         for (what, v) in [(57, with), (58, mask), (59, writes)] {
             state(what, v);
         }
@@ -3144,8 +3558,20 @@ fn say(lit: bool, primitive: u32) {
             state(what, v.to_bits());
         }
     }
-    for (what, v) in [(154, s.point.round().max(1.0)), (155, 1.0), (166, 64.0)] {
+    let shrinks = s.attenuation != [1.0, 0.0, 0.0];
+    let (least, most) = (s.point_range.0.max(1.0), s.point_range.1.min(64.0));
+    let size = if shrinks { s.point } else { s.point.clamp(least, most.max(least)).round() };
+    for (what, v) in [(154, size), (155, least), (166, most)] {
         state(what, v.to_bits());
+    }
+    // The page's shrink is by the height of the viewport, which OpenGL's is not.
+    state(157, shrinks as u32);
+    state(156, (s.point_replace && on(0x8861)) as u32);
+    if shrinks {
+        let high = s.viewport[3].max(1) as f32;
+        for (what, v) in [158, 159, 160].into_iter().zip(s.attenuation) {
+            state(what, (v * high * high).to_bits());
+        }
     }
     let planes: u32 = if program::cuts() { (0..6).map(|i| flag(0x3000 + i) << i).sum() } else { 0 };
     state(152, planes);
@@ -3198,12 +3624,29 @@ fn sampled(i: u32, unit: usize, t: &Texture) {
         };
         // Levels that are not there are not read.
         let level = if t.there & 2 != 0 || t.levels == 1 { level } else { 0 };
+        // Depths are compared one at a time.
+        let compared = t.depths && t.compare.0 == 0x884e;
+        let smooth = smooth && !compared && !integers(t.format);
         let sharp = t.anisotropy > 1 && smooth;
+        let shadow = if t.depths {
+            let how = if compared { if t.compare.1 == 0 { 4 } else { t.compare.1.wrapping_sub(0x1ff) } } else { 0 };
+            let layout = match t.depth_mode {
+                0x8049 => 1,
+                0x1906 => 2,
+                _ => 0,
+            };
+            // Four are compared and mixed where the program asks for smooth ones.
+            64 | how | layout << 4 | if compared && most == 0x2601 { 128 } else { 0 }
+        } else {
+            0
+        };
+        tell(op::STAGE, 2, &[i, 40, t.srgb as u32]);
+        tell(op::STAGE, 2, &[i, 41, shadow]);
         for (what, v) in [
             (13, wrap(t.wrap.0)), (14, wrap(t.wrap.1)), (25, wrap(t.deep)), (15, t.border),
-            (16, if most == 0x2601 { 2 } else { 1 }),
+            (16, if most == 0x2601 && !compared { 2 } else { 1 }),
             (17, if sharp { 3 } else if smooth { 2 } else { 1 }),
-            (18, level), (19, u.environment.bias.to_bits()), (20, t.levels_used[2].max(t.levels_used[0]).clamp(0.0, 15.0) as u32), (21, t.anisotropy),
+            (18, level), (19, (u.environment.bias + t.bias).to_bits()), (20, t.levels_used[2].max(t.levels_used[0]).clamp(0.0, 15.0) as u32), (21, t.anisotropy),
         ] {
             tell(op::STAGE, 2, &[i, what, v]);
         }
@@ -3214,6 +3657,11 @@ fn sampled(i: u32, unit: usize, t: &Texture) {
 /// Say how textures are combined where no program does that. With `apart` each
 /// unit has the stage of its own number, as a program's coordinates do.
 fn textures(units: &[(usize, usize)], apart: bool) {
+    let mut stages = [None; UNITS];
+    let there = units.iter().filter(|&&(unit, kind)| texture_of(unit, kind).is_some());
+    for (n, &(unit, _)) in there.enumerate() {
+        stages[unit] = Some(if apart { unit } else { n } as u32);
+    }
     let mut n = 0;
     for &(unit, kind) in units {
         let Some(t) = texture_of(unit, kind) else { continue };
@@ -3225,7 +3673,7 @@ fn textures(units: &[(usize, usize)], apart: bool) {
             n += 1;
         }
         let e = &gl().settings.units[unit].environment;
-        let [color, alpha] = stage(e, t);
+        let [color, alpha] = stage(e, t, &stages);
         for (what, v) in [
             (1, color[0]), (2, color[1]), (3, color[2]), (26, color[3]),
             (4, alpha[0]), (5, alpha[1]), (6, alpha[2]), (27, alpha[3]),
@@ -3332,13 +3780,17 @@ fn draw(primitive: u32, mut vertices: Vec<Vertex>, indices: Vec<u32>) {
     let given = program::pixels();
     let units = if given.is_some() { Vec::new() } else { units() };
     let lit = set().on.contains(&0xb50) && !g.lit && own.is_none();
-    let second = g.lit && vertices.iter().any(|v| v.second & 0xff_ffff != 0);
+    // Lights make their own second color; without them it is the program's.
+    let summed = g.lit || (!set().on.contains(&0xb50) && set().on.contains(&0x8458));
+    let second = summed && vertices.iter().any(|v| v.second & 0xff_ffff != 0);
     say(lit, primitive);
     match &given {
         Some(p) => program::say_pixels(p),
         None => textures(&units, own.is_some()),
     }
     program::say_sides(own.as_deref(), primitive);
+    // The coordinate goes as one more set of texture coordinates.
+    let coordinate = own.is_none() && set().on.contains(&0xb60) && set().fog_source == 0x8451;
     if let Some(code) = own {
         return program::draw(&code, primitive, &vertices, &indices);
     }
@@ -3378,7 +3830,9 @@ fn draw(primitive: u32, mut vertices: Vec<Vertex>, indices: Vec<u32>) {
             }
         }
         let whole = kind == usize::MAX;
-        let divided = kind < 2 && vertices.iter().any(|v| v.uv[unit][3] != 1.0);
+        // A comparison takes the third.
+        let compared = kind < 2 && texture_of(unit, kind).is_some_and(|t| t.depths);
+        let divided = compared || kind < 2 && vertices.iter().any(|v| v.uv[unit][3] != 1.0);
         let (count, name) = if whole { (4, 2) } else if kind >= 2 { (3, 1) } else if divided { (4, 2) } else { (2, 0) };
         format |= name << (16 + 2 * i);
         // 4 with 256: all are divided by the last, for each pixel.
@@ -3389,7 +3843,13 @@ fn draw(primitive: u32, mut vertices: Vec<Vertex>, indices: Vec<u32>) {
         parts.push((unit, count));
         words += count;
     }
-    format |= (units.len() as u32) << 8;
+    let coordinate = coordinate && units.len() < UNITS;
+    if coordinate {
+        // The page takes it from there, and not from the distance.
+        state(FOG_BY, 16 + units.len() as u32);
+        words += 2;
+    }
+    format |= (units.len() as u32 + coordinate as u32) << 8;
     tell(op::USE, 1, &[0, format]);
     for (which, m) in (16..16 + units.len() as u32).map(|n| (n, IDENTITY)) {
         tell_matrix(which, &m);
@@ -3415,6 +3875,9 @@ fn draw(primitive: u32, mut vertices: Vec<Vertex>, indices: Vec<u32>) {
         }
         for &(unit, count) in &parts {
             w.extend(v.uv[unit][..count].iter().map(|v| v.to_bits()));
+        }
+        if coordinate {
+            w.extend([v.fog.to_bits(), 0]);
         }
     }
     w.extend(list);

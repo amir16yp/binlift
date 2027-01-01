@@ -2,13 +2,17 @@
 //! `<dir>/<platform>/<sha1>.json`. They are written into the LLVM IR as function
 //! names and comments, and change nothing that the program does.
 //!
+//! Those of a Windows program may also come from its
+//! [PDB](crate::pdb_symbols).
+//!
 //! The hash is that of the program without what dumping tools add to it: see
 //! [`sha1`].
 
 use crate::Lifted;
 use anyhow::{ensure, Context as _, Result};
 use lift_65816::opcode::{Mode, Op};
-use lift_core::{CodeAddr, Image, PlatformId};
+use lift_x86::insn::Arg;
+use lift_core::{CodeAddr, Image, Isa, PlatformId};
 use lift_llvm::{Note, Notes};
 use serde::Deserialize;
 use sha1::{Digest, Sha1};
@@ -74,12 +78,12 @@ pub enum Kind {
 /// A location, the same for all addresses that are mirrors of it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Place {
-    Rom(u32),
-    Address(u32),
+    Rom(u64),
+    Address(u64),
 }
 
 impl Place {
-    fn offset_from(self, start: Place) -> Option<u32> {
+    fn offset_from(self, start: Place) -> Option<u64> {
         match (start, self) {
             (Place::Rom(a), Place::Rom(b)) | (Place::Address(a), Place::Address(b)) => b.checked_sub(a),
             _ => None,
@@ -87,8 +91,11 @@ impl Place {
     }
 }
 
-/// The directory name of a platform.
-fn directory(platform: PlatformId) -> String {
+/// The directory name of a program's platform.
+fn directory(bytes: &[u8], platform: PlatformId) -> String {
+    if platform == PlatformId::Generic && bytes.starts_with(b"MZ") {
+        return "windows".into();
+    }
     format!("{platform:?}").to_ascii_lowercase()
 }
 
@@ -117,7 +124,7 @@ pub fn sha1(bytes: &[u8], platform: PlatformId) -> String {
 /// `metadbs/symbols` in the current directory and beside binlift are tried.
 pub fn find(bytes: &[u8], platform: PlatformId, given: Option<&Path>) -> Result<Option<Database>> {
     let hash = sha1(bytes, platform);
-    let within = |dir: &Path| dir.join(directory(platform)).join(format!("{hash}.json"));
+    let within = |dir: &Path| dir.join(directory(bytes, platform)).join(format!("{hash}.json"));
     let path: Option<PathBuf> = match given {
         Some(p) if p.is_file() => Some(p.into()),
         Some(p) => {
@@ -135,8 +142,8 @@ pub fn find(bytes: &[u8], platform: PlatformId, given: Option<&Path>) -> Result<
     Ok(Some(db))
 }
 
-fn address(s: &Symbol) -> Option<u32> {
-    u32::from_str_radix(s.addr.trim_start_matches("0x"), 16).ok()
+fn address(s: &Symbol) -> Option<u64> {
+    u64::from_str_radix(s.addr.trim_start_matches("0x"), 16).ok()
 }
 
 /// Where the 65816 finds `addr`.
@@ -144,15 +151,15 @@ fn snes_place(wiring: (lift_snes::Mapping, usize), addr: u32) -> Place {
     let (bank, low) = (addr >> 16 & 0xff, addr & 0xffff);
     let system = bank & 0x40 == 0;
     if bank & 0xfe == 0x7e {
-        Place::Address(addr)
+        Place::Address(addr.into())
     } else if system && low < 0x2000 {
         // The first 8K of work memory shows up in these banks, too.
-        Place::Address(0x7e_0000 | low)
+        Place::Address(0x7e_0000 | u64::from(low))
     } else if let Some(offset) = wiring.0.rom_offset(addr, wiring.1) {
-        Place::Rom(offset as u32)
+        Place::Rom(offset as u64)
     } else {
         // Registers are the same in all banks that have them.
-        Place::Address(if system { low } else { addr })
+        Place::Address(if system { low } else { addr }.into())
     }
 }
 
@@ -183,6 +190,20 @@ fn snes_reference(image: &Image, at: CodeAddr) -> Option<(u32, bool)> {
     })
 }
 
+/// The addresses an x86 instruction names: of memory it uses, of what it
+/// calls or jumps to, and constants.
+fn x86_references(image: &Image, at: CodeAddr) -> Vec<u64> {
+    let Some(insn) = lift_x86::decode(lift_x86::Level::PentiumD, image, at.addr, at.mode) else { return vec![] };
+    let named = |a: Arg| match a {
+        Arg::Mem(m) => Some(m.disp as u64),
+        Arg::Imm(v, _) => Some(v),
+        Arg::Rel(to) => Some(to),
+        _ => None,
+    };
+    // Small numbers are offsets and counts, not addresses of the program.
+    insn.args().filter_map(named).filter(|&a| a >= 0x1_0000 && image.segments.iter().any(|s| s.range().contains(&a))).collect()
+}
+
 /// What was written into a program.
 #[derive(Default, PartialEq, Eq, Debug)]
 pub struct Applied {
@@ -196,13 +217,30 @@ impl Database {
         self.symbols
             .iter()
             .filter(|s| s.kind == Kind::Function && s.space == Space::Cpu)
-            .filter_map(|s| Some(CodeAddr::new(address(s)? as u64, s.mode?)))
+            .filter_map(|s| Some(CodeAddr::new(address(s)?, s.mode?)))
+    }
+
+    /// Follow a program that was moved by `by` (wrapping) from where it was
+    /// linked for.
+    pub fn moved(&mut self, by: u64) {
+        for s in self.symbols.iter_mut().filter(|s| s.space == Space::Cpu) {
+            if let Some(at) = address(s) {
+                s.addr = format!("{:x}", at.wrapping_add(by));
+            }
+        }
+    }
+
+    /// Add the symbols of `other`, which are the better ones where both name
+    /// the same.
+    pub fn add(&mut self, other: Database) {
+        self.sources.extend(other.sources);
+        self.symbols.extend(other.symbols);
     }
 
     /// Name the functions of `l` and collect comments on its instructions.
     pub fn apply(&self, l: &mut Lifted) -> Applied {
         let wiring = (l.image.platform == PlatformId::Snes).then(|| lift_snes::wiring(&l.image)).flatten();
-        let place = |addr: u32| wiring.map_or(Place::Address(addr), |w| snes_place(w, addr));
+        let place = |addr: u64| wiring.map_or(Place::Address(addr), |w| snes_place(w, addr as u32));
 
         let (mut code, mut data) = (BTreeMap::new(), BTreeMap::new());
         for s in &self.symbols {
@@ -221,16 +259,16 @@ impl Database {
 
         let mut applied = Applied::default();
         for f in l.program.functions.values_mut() {
-            if let Some(s) = code.get(&place(f.at.addr as u32)) {
+            if let Some(s) = code.get(&place(f.at.addr)) {
                 f.name = s.name.clone();
                 applied.functions += 1;
             }
         }
 
-        let operand = |target: u32, guessed: bool| {
+        let operand = |target: u64, guessed: bool| {
             let at = place(target);
             let variable = data.range(..=at).next_back().and_then(|(start, s): (&Place, &&Symbol)| {
-                let offset = at.offset_from(*start).filter(|&n| n < s.size.unwrap_or(1).max(1))?;
+                let offset = at.offset_from(*start).filter(|&n| n < u64::from(s.size.unwrap_or(1).max(1)))?;
                 Some((s.name.clone(), offset))
             });
             let (name, offset) = variable.or_else(|| code.get(&at).map(|s| (s.name.clone(), 0)))?;
@@ -240,12 +278,19 @@ impl Database {
         };
         let mut notes = Notes::new();
         for i in l.program.functions.values().flat_map(|f| f.blocks.values()).flat_map(|b| &b.insns) {
-            let label = code.get(&place(i.at.addr as u32)).map(|s| match &s.note {
+            let label = code.get(&place(i.at.addr)).map(|s| match &s.note {
                 Some(note) => format!("{}: {note}", s.name),
                 None => format!("{}:", s.name),
             });
-            // Only the 65816's operands are understood so far.
-            let reference = wiring.and_then(|_| snes_reference(&l.image, i.at)).and_then(|r| operand(r.0, r.1));
+            // Only the operands of the 65816 and of x86 are understood so far.
+            let reference = if wiring.is_some() {
+                snes_reference(&l.image, i.at).and_then(|r| operand(r.0.into(), r.1))
+            } else if matches!(l.image.isa, Isa::X86 | Isa::X86_64) {
+                let names: Vec<_> = x86_references(&l.image, i.at).into_iter().filter_map(|a| operand(a, false)).collect();
+                (!names.is_empty()).then(|| names.join(", "))
+            } else {
+                None
+            };
             if label.is_some() || reference.is_some() {
                 notes.insert(i.at, Note { label, operand: reference });
             }
@@ -287,6 +332,21 @@ mod tests {
         for expected in ["@start.", "@helper.", "; start: two lines\n", "; state+1\n", "; INIDISP\n", "; helper\n"] {
             assert!(text.contains(expected), "no {expected:?}");
         }
+    }
+
+    #[test]
+    fn symbols_follow_a_program_that_was_moved() {
+        let mut db: Database = serde_json::from_str(
+            r#"{"sha1": "", "symbols": [
+                {"addr": "0x140001000", "kind": "function", "name": "a", "mode": 2},
+                {"addr": "0x10", "space": "rom", "kind": "data", "name": "b"}
+            ]}"#,
+        )
+        .unwrap();
+        db.moved(0x1_0000_0000_u64.wrapping_sub(0x1_4000_0000));
+        assert_eq!(db.entries().collect::<Vec<_>>(), [CodeAddr::new(0x1_0000_1000, 2)]);
+        assert_eq!(db.symbols[1].addr, "0x10");
+        assert_eq!(directory(b"MZ", PlatformId::Generic), "windows");
     }
 
     #[test]

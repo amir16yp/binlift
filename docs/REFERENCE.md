@@ -137,13 +137,56 @@ and multisampling. `d3dx9_NN.dll` has no replacement; most programs of its time
 have D3DX built in. Direct3D 8 has no pixel shaders, and its released textures
 and vertex buffers are not freed.
 
-OpenGL is version 1.3 with four texture units, S3TC, cube maps and the texture
+OpenGL is version 3.0 with four texture units, S3TC, cube maps and the texture
 environments of `ARB_texture_env_combine` and `ARB_texture_env_dot3`, with all
-that 1.3 has: display lists, evaluators, selection and feedback, stipples, 3D
+that 1.5 has: display lists, evaluators, selection and feedback, stipples, 3D
 textures, accumulation and reading depths and stencils. Smooth points and lines
 are drawn with hard edges, polygon offset moves filled polygons only, and the
 front and back buffers are one picture. `wglUseFontBitmaps`,
 `wglUseFontOutlines` and `wglSwapMultipleBuffers` are not there.
+
+A depth texture that is asked to be smooth compares four depths and mixes what
+comes of them, but not a cube's. An occlusion query says whether anything passed, but
+the number may not be that of the samples, as WebGPU does not promise it. Points
+do not fade below their threshold size.
+
+Shaders in GLSL 1.10 to 1.30 are translated to WGSL, also under the names of
+`ARB_shader_objects`. Planes
+of `glClipPlane` cut what a vertex shader that writes `gl_ClipVertex` places, and
+`noise` gives smooth numbers of this project's own, not any card's. The translator is this
+project's own and has been tried on test programs only, not on a game's shaders.
+
+There are pixel buffers, textures of sRGB, and framebuffer objects by the names
+of OpenGL 3.0 and of `EXT_framebuffer_object`, with up to eight colors. Their
+a blit copies stencils only of the whole of a buffer to one of its size.
+`glLogicOp` works in them, and in the first color alone.
+
+Of OpenGL 3.0 there are GLSL 1.30, vertex array objects, mapping a range of a
+buffer, `glClearBuffer*`, `glColorMaski`, whole numbers for attributes and
+uniforms, `glGetStringi`, and textures and renderbuffers of floating numbers
+(RGBA, RGB, RG and R, of 16 and 32 bits), which are drawn to, sampled and read
+back without clamping. `glClearBuffer*` clears them to what is given, while
+`glClear` still clamps to 0 to 1. Those of
+`R11F_G11F_B10F` and `RGB9_E5` are kept as 16 bits but only take ordinary
+floating data. There are arrays of textures of two dimensions, whose layers can
+be drawn to and compared with a depth in a shader, arrays of textures of one
+dimension, textures read by vertex shaders, and textures of whole
+numbers. Whole numbers keep all 32 bits everywhere: in uniforms, attributes,
+what passes between shaders, textures, what is drawn, clears, readbacks and
+transform feedback. A sampler of them reads the texel that is nearest, of the
+largest level only, and takes no samplerCube; textures of them are not
+multisampled, get no mipmaps and are blitted only to one of the same format and
+size. There are transform feedback,
+conditional rendering, discarding of all that is rasterized and blending that is
+turned on for some colors alone. Transform feedback draws once more for each
+register that it keeps and waits for the result of each draw of the program, so
+it is slow, and keeps at most a million vertices a draw.
+
+A multisampled renderbuffer has four samples, whatever number is asked for, or
+one if it holds numbers of 32 bits; `GL_SAMPLE_ALPHA_TO_COVERAGE` works with it.
+`GL_MULTISAMPLE` cannot be turned off. A window has four samples if its format
+was chosen with `wglChoosePixelFormatARB` (`WGL_ARB_multisample`); its depths
+are then not read back.
 
 Its extensions are those that games of 2003 look for: vertex buffers
 (`ARB_vertex_buffer_object`), vertex and fragment programs
@@ -152,7 +195,7 @@ vertex array range, fences and fog by distance, and ATI's fragment shaders,
 vertex array objects, element arrays and PN triangles. Programs become WGSL.
 `GL_EXTENSIONS` names both makers' at once, which no card did, so a program takes
 whichever it looks for first. `NV_texture_shader`, `NV_vertex_program`,
-`ATI_envmap_bumpmap` and GLSL are not there. ATI's were written from their
+and `ATI_envmap_bumpmap` are not there. ATI's were written from their
 specifications and compared with the same pictures made by fragment programs, not
 with an ATI card.
 
@@ -182,7 +225,10 @@ the browser's log, nothing is typed, and the only locale is "C". Its C++ classes
 multibyte (`_mbs…`) functions, `_spawn` and `conio` are not there. Newer C
 libraries are replaced only where they share these names.
 
-Not there otherwise: recording and CDs, DirectDraw but for asking about memory,
+Programs have DirectDraw 1 to 7, drawn by the processor as on macOS, with
+Direct3D 1 to 7 on its surfaces, drawn by WebGPU as version 9 is.
+
+Not there otherwise: recording and CDs,
 dialog boxes and controls, the clipboard, game controllers through DirectInput
 and the network. Exceptions that a program raises end it. DirectShow says at
 once that a video is over.
@@ -227,7 +273,7 @@ an option that takes one value, the one given by hand counts.
 
 ### Symbols
 
-Names from published disassemblies are written into the LLVM IR, as function
+Names from published disassemblies, and from the PDBs of Windows programs, are written into the LLVM IR, as function
 names and as comments on the instructions that use them. They change nothing
 that the program does.
 
@@ -244,6 +290,34 @@ and optionally `space` (`cpu`, the default, or `rom` for a file offset), `size`,
 `note` and `mode`. A function with a `mode` (the register widths) is also lifted
 where nothing else leads to it.
 
+#### Windows programs
+
+Names come from the program's PDB without being asked for: the one given with
+`--pdb`, else the one where the program says it was built, else a file of that
+name beside the program. So do those of the PDBs of the DLLs that are lifted with
+it. It takes `llvm-pdbutil` on the `PATH`, and a PDB of the same build. Public
+symbols name what has no other record, so a stripped PDB helps too. Functions
+that a PDB lists are lifted even if nothing else leads to them. A PDB does not
+say how large a variable is, so only instructions that name its first byte are
+commented.
+
+Names can also be written by hand, in `metadbs/symbols/windows/<sha1>.json`, with
+the `sha1` of the program file as `detect` prints it and the addresses that the
+file is linked for, also where binlift moves the program. Where both name an
+address, these count over the PDB's.
+
+```json
+{
+  "sha1": "…",
+  "symbols": [
+    { "addr": "0x401000", "kind": "function", "name": "update" },
+    { "addr": "0x403000", "kind": "data", "name": "table", "size": 16 }
+  ]
+}
+```
+
+#### Console games
+
 | Game | Source |
 | --- | --- |
 | Super Mario World (USA) | [SMWDisX](https://github.com/IsoFrieze/SMWDisX) |
@@ -257,8 +331,8 @@ where nothing else leads to it.
 On the 65816, which variable an operand means depends on registers that the
 lifter does not know. It takes the direct page to be 0 and the data bank to show
 low memory, which is nearly always so; a name followed by `?` assumes that the
-data bank is the program's. Operands are only resolved on the Super Nintendo;
-function names and labels work on every console.
+data bank is the program's. Operands are only resolved on the Super Nintendo
+and in x86 programs; function names and labels work everywhere.
 
 ## Recompiled programs
 
@@ -596,8 +670,8 @@ surface is for 32-bit programs only. Of GDI: metafiles, printing, paths, scaled
 coordinates, patterns of brushes and gradient triangles. Much of what is there
 has not been tried by any program.
 
-32-bit programs also have DirectInput 8 for the keyboard and mouse, without
-game controllers, and DirectSound 8 with distance and panning for sounds placed
+32-bit programs also have DirectInput 1 to 8 for the keyboard and mouse,
+without game controllers, and DirectSound 8 with distance and panning for sounds placed
 in space, without doppler shift, cones or effects. `BINLIFT_MUTE=1` silences it.
 
 32-bit programs also have DirectDraw, with Direct3D 1 to 7 on its surfaces;

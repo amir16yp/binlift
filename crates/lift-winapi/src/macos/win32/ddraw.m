@@ -28,6 +28,7 @@ extern int w_GetClientRect(uint64_t, rect *);
 extern int w_ClientToScreen(uint64_t, point *);
 extern int w_SetWindowPos(uint64_t, uint64_t, int, int, int, int, uint32_t);
 extern int w_ShowWindow(uint64_t, int);
+extern int w_GetSystemMetrics(int);
 extern void w_fill_screen(uint64_t, int, int);
 
 #define OK 0
@@ -122,7 +123,7 @@ struct surface {
     struct palette *palette;
     struct clipper *clipper;
     uint64_t dc, bitmap, bitmap_was;
-    uint8_t *dc_bits;
+    uint32_t *dc_bits, *dc_was;   // what GDI draws on, and what it was
     struct private *private;
     uint32_t priority, lod, uniqueness;
     // Of an overlay: the surface it lies on, which part of it goes where, the
@@ -138,6 +139,10 @@ struct surface {
 
 // The display as the program has set it, and the screen it is part of.
 static struct { uint32_t width, height, bits, refresh; bool set; } mode = {1920, 1080, 32, 60, false};
+// The mode that the program has not changed: that of the screen.
+static void desktop(void) {
+    mode.width = w_GetSystemMetrics(0), mode.height = w_GetSystemMetrics(1), mode.bits = 32, mode.set = false;
+}
 
 // ---- Objects --------------------------------------------------------------------
 
@@ -317,6 +322,24 @@ static uint32_t color_at(const struct surface *s, const uint8_t *bits, int x, in
         return (e & 255) << 16 | (e & 0xff00) | (e >> 16 & 255);
     }
     return part_of(v, f->red) << 16 | part_of(v, f->green) << 8 | part_of(v, f->blue);
+}
+
+// The palette of a surface of 8 bits, or else the screen's.
+static const struct palette *colors_for(const struct surface *s) {
+    if (s->palette) return s->palette;
+    return s->draw && s->draw->primary ? s->draw->primary->palette : NULL;
+}
+static uint32_t nearest(const struct palette *p, uint32_t color) {
+    if (!p) return color >> 16 & 255;
+    uint32_t best = 0, least = ~0u;
+    for (int i = 0; i < 256; i++) {
+        uint32_t e = p->entries[i];
+        int r = (int)(e & 255) - (int)(color >> 16 & 255), g = (int)(e >> 8 & 255) - (int)(color >> 8 & 255),
+            b = (int)(e >> 16 & 255) - (int)(color & 255);
+        uint32_t far = r * r + g * g + b * b;
+        if (far < least) least = far, best = i;
+    }
+    return best;
 }
 
 static uint16_t ramp[3][256];
@@ -528,6 +551,8 @@ static void close_dc(struct surface *s) {
     w_DeleteObject(s->bitmap);
     w_DeleteDC(s->dc);
     s->dc = s->bitmap = 0;
+    free(s->dc_was);
+    s->dc_was = NULL;
 }
 static void surface_free(struct surface *s) {
     bl_d3d_gone(s);
@@ -581,7 +606,7 @@ static int release(struct object *o) {
         // The surfaces that the program still holds no longer belong to it.
         for (struct surface *s = d->surfaces; s; s = s->next) s->draw = NULL;
         forget(d);
-        if (d->level & 0x10) mode.width = 1920, mode.height = 1080, mode.bits = 32, mode.set = false;
+        if (d->level & 0x10) desktop();
         drop(o);
     } else {
         drop(o);
@@ -1094,33 +1119,38 @@ int x_surface_GetDC(struct face *f, guest *to) {
     if (s->dc) return DCTAKEN;
     if (!bytes_of(s)) return UNSUPPORTED;
     bl_d3d_sync(s, 1);
+    // GDI draws on a bitmap of 32 bits whatever the surface is, as not all of
+    // it draws on the other depths.
     struct {
         uint32_t size;
         int32_t width, height;
         uint16_t planes, bits;
         uint32_t compression, image, x, y, used, important;
-        uint32_t colors[256];
-    } info = {40, (int)s->width, -(int)s->height, 1, (uint16_t)s->format.bits};
-    if (s->format.bits == 8) {
-        for (int i = 0; i < 256; i++) {
-            uint32_t e = s->palette ? s->palette->entries[i] : i * 0x010101u;
-            info.colors[i] = (e & 255) << 16 | (e & 0xff00) | (e >> 16 & 255);
-        }
-    } else if (s->format.bits != 24) {
-        info.compression = 3;
-        info.colors[0] = s->format.red, info.colors[1] = s->format.green, info.colors[2] = s->format.blue;
-    }
+    } info = {40, (int)s->width, -(int)s->height, 1, 32};
+    size_t n = (size_t)s->width * s->height;
     void *bits = NULL;
     s->dc = w_CreateCompatibleDC(0);
     s->bitmap = w_CreateDIBSection(s->dc, &info, 0, &bits, 0, 0);
-    if (!bits) {
+    s->dc_was = bits ? malloc(n * 4) : NULL;
+    if (!s->dc_was) {
+        if (s->bitmap) w_DeleteObject(s->bitmap);
         w_DeleteDC(s->dc);
-        s->dc = 0;
+        s->dc = s->bitmap = 0;
         return NODC;
     }
     s->dc_bits = bits;
-    uint32_t tight = (s->width * s->format.bits + 31) / 32 * 4;
-    for (uint32_t y = 0; y < s->height; y++) memcpy(s->dc_bits + y * tight, s->bits + y * s->pitch, tight < s->pitch ? tight : s->pitch);
+    const struct palette *colors = colors_for(s);
+    for (uint32_t y = 0; y < s->height; y++)
+        for (uint32_t x = 0; x < s->width; x++) {
+            uint32_t c;
+            if (s->format.bits == 8) {
+                uint32_t i = s->bits[y * s->pitch + x], e = colors ? colors->entries[i] : i * 0x010101u;
+                c = (e & 255) << 16 | (e & 0xff00) | (e >> 16 & 255);
+            } else {
+                c = color_at(s, s->bits, x, y);
+            }
+            s->dc_bits[y * s->width + x] = s->dc_was[y * s->width + x] = c;
+        }
     s->bitmap_was = w_SelectObject(s->dc, s->bitmap);
     *to = s->dc;
     return OK;
@@ -1129,8 +1159,18 @@ int x_surface_GetDC(struct face *f, guest *to) {
 int x_surface_ReleaseDC(struct face *f, uint32_t dc) {
     struct surface *s = behind(f);
     if (!s->dc || (uint32_t)s->dc != dc) return NODC;
-    uint32_t tight = (s->width * s->format.bits + 31) / 32 * 4;
-    for (uint32_t y = 0; y < s->height; y++) memcpy(s->bits + y * s->pitch, s->dc_bits + y * tight, tight < s->pitch ? tight : s->pitch);
+    // Only what was drawn on goes back, so that the rest keeps its bits.
+    int bytes = bytes_of(s);
+    const struct palette *colors = colors_for(s);
+    for (uint32_t y = 0; y < s->height; y++)
+        for (uint32_t x = 0; x < s->width; x++) {
+            uint32_t c = s->dc_bits[y * s->width + x] & 0xffffff;
+            if (c == s->dc_was[y * s->width + x]) continue;
+            uint32_t v = s->format.bits == 8 ? nearest(colors, c)
+                : into(c >> 16, s->format.red) | into(c >> 8 & 255, s->format.green) | into(c & 255, s->format.blue)
+                    | (s->format.flags & 1 ? s->format.alpha : 0);
+            put_pixel(s->bits + y * s->pitch + x * bytes, bytes, v);
+        }
     close_dc(s);
     changed(s);
     return OK;
@@ -1515,6 +1555,7 @@ static struct surface *primary_with(const struct palette *p) {
     return NULL;
 }
 static int create(int face, guest *to) {
+    if (!mode.set) desktop();
     struct draw *d = draw_new();
     for (int i = 0; i < 8; i++)
         if (!all_draws[i]) {
@@ -1731,7 +1772,7 @@ int x_draw_GetVerticalBlankStatus(struct face *f, uint32_t *to) {
 int x_draw_Initialize(struct face *f, const void *which) { return 0x88760005; }
 //= i32 IDirectDraw_RestoreDisplayMode|IDirectDraw2_RestoreDisplayMode|IDirectDraw4_RestoreDisplayMode|IDirectDraw7_RestoreDisplayMode(ptr) = x_draw_RestoreDisplayMode
 int x_draw_RestoreDisplayMode(struct face *f) {
-    mode.width = 1920, mode.height = 1080, mode.bits = 32, mode.set = false;
+    desktop();
     return OK;
 }
 static void fit(const struct draw *d) {

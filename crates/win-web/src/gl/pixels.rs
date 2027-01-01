@@ -244,6 +244,7 @@ pub fn with(unpack: Store, f: impl FnOnce()) {
 }
 /// For a list that is being made, a copy of a picture. The way it lies stays.
 pub fn keep_image(from: u32, size: [u32; 3], format: u32, kind: u32) -> (u32, Store) {
+    let from = buffers::unpacked(from);
     let unpack = gl().unpack;
     let length = (unpack.images + size[2]) * unpack.slice(size[0], size[1], format, kind)
         + unpack.rows * unpack.row(size[0], format, kind)
@@ -255,7 +256,10 @@ pub fn keep_image(from: u32, size: [u32; 3], format: u32, kind: u32) -> (u32, St
 pub fn parts_of(format: u32) -> u32 {
     match format {
         0x1907 | 0x80e0 => 3,
-        0x190a => 2,
+        // `GL_RG` too.
+        0x190a | 0x8227 | 0x8228 => 2,
+        0x8d98 | 0x8d9a => 3,
+        0x8d99 | 0x8d9b => 4,
         0x1908 | 0x80e1 | 0x8000 => 4,
         _ => 1,
     }
@@ -265,7 +269,7 @@ fn unit_of(format: u32, kind: u32) -> u32 {
     match kind {
         0x8032 | 0x8362 => 1,
         0x8033 | 0x8034 | 0x8363..=0x8366 => 2,
-        0x8035 | 0x8036 | 0x8367 | 0x8368 => 4,
+        0x8035 | 0x8036 | 0x8367 | 0x8368 | 0x8c3b | 0x8c3e => 4,
         _ => width(kind) * parts_of(format),
     }
 }
@@ -305,6 +309,7 @@ fn number(at: u32, kind: u32, swap: bool, part: bool) -> f64 {
         0x1403 => (v as f64, 65535.0),
         0x1404 => (v as i32 as f64, 2147483647.0),
         0x1405 => (v as f64, 4294967295.0),
+        0x140b => return half(v as u16) as f64,
         _ => return f32::from_bits(v) as f64,
     };
     if part {
@@ -322,13 +327,182 @@ fn put_number(at: u32, kind: u32, swap: bool, part: bool, v: f64) {
         0x1404 => (2147483647.0, -2147483647.0),
         _ => (4294967295.0, 0.0),
     };
-    let v = if part && kind != 0x1406 { (v * most).round() } else { v };
-    let mut raw = if kind == 0x1406 { (v as f32).to_bits().to_le_bytes() } else { (v.clamp(least, most) as i64 as u32).to_le_bytes() };
+    let real = matches!(kind, 0x1406 | 0x140b);
+    let v = if part && !real { (v * most).round() } else { v };
+    let mut raw = match kind {
+        0x1406 => (v as f32).to_bits().to_le_bytes(),
+        0x140b => (to_half(v as f32) as u32).to_le_bytes(),
+        _ => (v.clamp(least, most) as i64 as u32).to_le_bytes(),
+    };
     let n = width(kind) as usize;
     if swap {
         raw[..n].reverse();
     }
     bytes(at, n as u32).copy_from_slice(&raw[..n]);
+}
+
+/// A number of 16 bits with a sign, 5 bits of exponent and 10 of the rest.
+pub fn half(v: u16) -> f32 {
+    let sign = if v & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let (power, rest) = ((v >> 10 & 31) as i32, (v & 1023) as f32);
+    sign * match power {
+        0 => rest * 2f32.powi(-24),
+        31 if rest == 0.0 => f32::INFINITY,
+        31 => f32::NAN,
+        _ => (1.0 + rest / 1024.0) * 2f32.powi(power - 15),
+    }
+}
+pub fn to_half(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = (bits >> 16 & 0x8000) as u16;
+    let (power, rest) = ((bits >> 23 & 255) as i32 - 112, bits & 0x7f_ffff);
+    sign | match power {
+        143 if rest != 0 => 0x7e00,
+        31.. => 0x7c00,
+        1..=30 => ((power as u32) << 10 | rest >> 13) as u16 + (rest >> 12 & 1) as u16,
+        -10..=0 => ((rest | 0x80_0000) >> (14 - power)) as u16,
+        _ => 0,
+    }
+}
+
+/// The format that one of whole numbers has its parts in.
+fn base(format: u32) -> Option<u32> {
+    Some(match format {
+        0x8d94..=0x8d96 => 0x1903 + format - 0x8d94,
+        0x8228 => 0x8227,
+        0x8d98 => 0x1907,
+        0x8d99 => 0x1908,
+        0x8d9a => 0x80e0,
+        0x8d9b => 0x80e1,
+        _ => return None,
+    })
+}
+
+/// Three numbers in 32 bits: of 11, 11 and 10 bits without signs, or of 9 bits
+/// each with one exponent for all.
+fn packed_float(v: u32, kind: u32) -> [f32; 4] {
+    if kind == 0x8c3e {
+        let scale = 2f32.powi((v >> 27) as i32 - 24);
+        return [(v & 511) as f32 * scale, (v >> 9 & 511) as f32 * scale, (v >> 18 & 511) as f32 * scale, 1.0];
+    }
+    // As 16 bits have them, less the sign and the lowest of the rest.
+    [half((v << 4 & 0x7ff0) as u16), half((v >> 7 & 0x7ff0) as u16), half((v >> 17 & 0x7fe0) as u16), 1.0]
+}
+
+/// A picture of the program for a texture of floating numbers, which keeps what
+/// is outside of 0 to 1.
+pub fn floats(from: u32, size: [u32; 3], format: u32, kind: u32, store: &Store) -> Vec<[f32; 4]> {
+    let [width, height, depth] = size;
+    let unit = unit_of(format, kind);
+    let mut out = Vec::with_capacity((width * height * depth) as usize);
+    for z in 0..depth {
+        for y in 0..height {
+            let line = store.at(from, size, format, kind, y, z) + store.pixels * unit;
+            out.extend((0..width).map(|x| {
+                if matches!(kind, 0x8c3b | 0x8c3e) {
+                    return packed_float(read::<u32>(line + x * unit), kind);
+                }
+                let mut p = [0.0, 0.0, 0.0, 1.0];
+                // Whole numbers are as they are, not parts of 1.
+                let (format, part) = base(format).map_or((format, true), |f| (f, false));
+                for i in 0..parts_of(format).min(4) {
+                    p[i as usize] = number(line + x * unit + i * self::width(kind), kind, store.swap, part) as f32;
+                }
+                match format {
+                    0x8227 => [p[0], p[1], 0.0, 1.0],
+                    0x1907 | 0x1908 => p,
+                    _ => ordered(format, p),
+                }
+            }));
+        }
+    }
+    out
+}
+/// Pixels of whole numbers, as their bits: what is not given is 0, and 1 for
+/// alpha.
+pub fn integers(from: u32, size: [u32; 3], format: u32, kind: u32, store: &Store) -> Vec<[u32; 4]> {
+    let [width, height, depth] = size;
+    let unit = unit_of(format, kind);
+    let format_of = base(format).unwrap_or(format);
+    let mut out = Vec::with_capacity((width * height * depth) as usize);
+    for z in 0..depth {
+        for y in 0..height {
+            let line = store.at(from, size, format, kind, y, z) + store.pixels * unit;
+            out.extend((0..width).map(|x| {
+                let mut p = [0, 0, 0, 1];
+                for i in 0..parts_of(format_of).min(4) {
+                    p[i as usize] = integer(line + x * unit + i * self::width(kind), kind, store.swap);
+                }
+                if matches!(format_of, 0x80e0 | 0x80e1) {
+                    p.swap(0, 2);
+                }
+                p
+            }));
+        }
+    }
+    out
+}
+fn integers_of(format: u32) -> bool {
+    super::integers(format)
+}
+fn integer(at: u32, kind: u32, swap: bool) -> u32 {
+    match kind {
+        0x1400 => read::<i8>(at) as u32,
+        0x1401 => read::<u8>(at) as u32,
+        0x1402 if swap => (read::<u16>(at).swap_bytes() as i16) as u32,
+        0x1402 => read::<i16>(at) as u32,
+        0x1403 if swap => read::<u16>(at).swap_bytes() as u32,
+        0x1403 => read::<u16>(at) as u32,
+        _ if swap => read::<u32>(at).swap_bytes(),
+        _ => read::<u32>(at),
+    }
+}
+/// `give` of whole numbers.
+fn give_integers(all: &[[u32; 4]], size: [u32; 3], format: u32, kind: u32, to: u32) {
+    let store = gl().pack;
+    let unit = unit_of(format, kind);
+    let format_of = base(format).unwrap_or(format);
+    for (n, &p) in all.iter().enumerate() {
+        let n = n as u32;
+        let (x, y, z) = (n % size[0], n / size[0] % size[1], n / (size[0] * size[1]));
+        let at = store.at(to, size, format, kind, y, z) + (store.pixels + x) * unit;
+        for i in 0..parts_of(format_of).min(4) {
+            let from = if matches!(format_of, 0x80e0 | 0x80e1) { [2, 1, 0, 3][i as usize] } else { i as usize };
+            let place = at + i * width(kind);
+            match kind {
+                0x1400 | 0x1401 => write(place, p[from] as u8),
+                0x1402 | 0x1403 => write(place, p[from] as u16),
+                _ => write(place, p[from]),
+            }
+        }
+    }
+}
+/// `give` of floating numbers.
+fn give_floats(all: &[[f32; 4]], size: [u32; 3], format: u32, kind: u32, to: u32) {
+    let store = gl().pack;
+    let unit = unit_of(format, kind);
+    for (n, &[r, g, b, a]) in all.iter().enumerate() {
+        let n = n as u32;
+        let (x, y, z) = (n % size[0], n / size[0] % size[1], n / (size[0] * size[1]));
+        let at = store.at(to, size, format, kind, y, z) + (store.pixels + x) * unit;
+        let format = base(format).unwrap_or(format);
+        let p = match format {
+            0x80e0 | 0x80e1 => [b, g, r, a],
+            0x1904 => [g; 4],
+            0x1905 => [b; 4],
+            0x1906 => [a; 4],
+            0x190a => [r, a, 0.0, 0.0],
+            _ => [r, g, b, a],
+        };
+        for i in 0..parts_of(format).min(4) {
+            put_number(at + i * width(kind), kind, store.swap, false, p[i as usize] as f64);
+        }
+    }
+}
+/// What is drawn, as it is.
+fn drawn_floats(x: i32, y: i32, width: u32, height: u32) -> Vec<[f32; 4]> {
+    let (id, part) = framebuffers::reading().color;
+    fetch(id, part, RGBA32F, x, y, width, height, [0.0, 0.0, 0.0, 1.0])
 }
 
 /// A pixel's parts as red, green, blue and alpha, from the order of its format.
@@ -550,11 +724,12 @@ pub fn give_plain(all: &[f64], size: [u32; 3], format: u32, kind: u32, to: u32, 
 /// The part of the picture that a rectangle covers, from the top: where it is
 /// in the rectangle, where in the picture, and its size.
 fn covered(x: i32, y: i32, width: u32, height: u32) -> Option<[u32; 6]> {
-    let (wide, high) = (gl().size.0 as i32, gl().size.1 as i32);
+    let read = framebuffers::reading();
+    let (wide, high) = (read.size.0 as i32, read.size.1 as i32);
     let (left, right) = (x.max(0), (x + width as i32).min(wide));
     let (low, up) = (y.max(0), (y + height as i32).min(high));
     (left < right && low < up)
-        .then(|| [left - x, low - y, left, high - up, right - left, up - low].map(|v| v as u32))
+        .then(|| [left - x, low - y, left, if read.flipped { low } else { high - up }, right - left, up - low].map(|v| v as u32))
 }
 /// What the page has in a rectangle, by rows from the lowest.
 fn fetch<T: Copy + Default>(id: u32, part: u32, format: u32, x: i32, y: i32, width: u32, height: u32, other: T) -> Vec<T> {
@@ -564,25 +739,29 @@ fn fetch<T: Copy + Default>(id: u32, part: u32, format: u32, x: i32, y: i32, wid
     let pitch = w * std::mem::size_of::<T>() as u32;
     flush();
     unsafe { host::blw_gpu_read(id, part, left, top, w, h, format, all.as_mut_ptr() as u32, pitch) };
-    for (row, line) in all.chunks_exact(w as usize).rev().enumerate() {
+    let flipped = framebuffers::reading().flipped;
+    for (row, line) in all.chunks_exact(w as usize).enumerate() {
+        let row = if flipped { row } else { h as usize - 1 - row };
         let at = ((at_y + row as u32) * width + at_x) as usize;
         out[at..at + w as usize].copy_from_slice(line);
     }
     out
 }
 pub fn drawn(x: i32, y: i32, width: u32, height: u32) -> Vec<[u8; 4]> {
-    fetch(BACK, 0, PLAIN, x, y, width, height, [0, 0, 0, 255])
+    let (id, part) = framebuffers::reading().color;
+    fetch(id, part, PLAIN, x, y, width, height, [0, 0, 0, 255])
 }
 pub fn depths(x: i32, y: i32, width: u32, height: u32) -> Vec<f32> {
-    fetch(DEPTH, 0, 114, x, y, width, height, 1.0)
+    fetch(framebuffers::reading().depth.0, 0, 114, x, y, width, height, 1.0)
 }
 pub fn stencils(x: i32, y: i32, width: u32, height: u32) -> Vec<u8> {
-    fetch(DEPTH, 1, 50, x, y, width, height, 0)
+    fetch(framebuffers::reading().depth.0, 1, 50, x, y, width, height, 0)
 }
 
 //= void glReadPixels(i32, i32, i32, i32, i32, i32, ptr)
 #[no_mangle]
 pub extern "C" fn x_glReadPixels(x: i32, y: i32, width: u32, height: u32, format: u32, kind: u32, to: u32) {
+    let to = buffers::packed(to);
     let size = [width, height, 1];
     match format {
         0x1901 => {
@@ -593,8 +772,17 @@ pub extern "C" fn x_glReadPixels(x: i32, y: i32, width: u32, height: u32, format
             let all: Vec<f64> = depths(x, y, width, height).iter().map(|v| depth(*v) as f64).collect();
             give_plain(&all, size, format, kind, to, true);
         }
+        _ if integers_of(framebuffers::read_format()) => {
+            let (id, part) = framebuffers::reading().color;
+            let all = fetch(id, part, framebuffers::read_format(), x, y, width, height, [0, 0, 0, 1]);
+            give_integers(&all, size, format, kind, to);
+        }
         // The picture has no indices.
         0x1900 => wrong(INVALID_OPERATION),
+        0x8228 | 0x8d94..=0x8d96 | 0x8d98..=0x8d9b => give_floats(&drawn_floats(x, y, width, height), size, format, kind, to),
+        0x1903..=0x190a | 0x80e0 | 0x80e1 | 0x8000 | 0x8227 if matches!(kind, 0x1406 | 0x140b) => {
+            give_floats(&drawn_floats(x, y, width, height), size, format, kind, to)
+        }
         0x1903..=0x190a | 0x80e0 | 0x80e1 | 0x8000 => give(&drawn(x, y, width, height), size, format, kind, to, true),
         _ => wrong(INVALID_ENUM),
     }
@@ -610,16 +798,43 @@ fn level(name: u32, level: u32) -> Option<(&'static mut Texture, u32, [u32; 3])>
     if t.id == 0 || level >= t.levels || t.there >> level & 1 == 0 {
         return None;
     }
-    let size = [t.size.0 >> level, t.size.1 >> level, if shape == 3 { t.depth >> level } else { 1 }].map(|v| v.max(1));
+    let size = [t.size.0 >> level, t.size.1 >> level, match shape {
+        3 => t.depth >> level,
+        4 | 5 => t.depth,
+        _ => 1,
+    }].map(|v| v.max(1));
     Some((t, face, size))
 }
 //= void glGetTexImage(i32, i32, i32, i32, ptr)
 #[no_mangle]
 pub extern "C" fn x_glGetTexImage(name: u32, n: u32, format: u32, kind: u32, to: u32) {
+    let to = buffers::packed(to);
     let Some((t, face, size)) = level(name, n) else { return };
     let [width, height, depth] = size;
-    let mut all = vec![[0u8; 4]; (width * height * depth) as usize];
     flush();
+    if format == 0x1902 {
+        let mut all = vec![0f32; (width * height) as usize];
+        unsafe { host::blw_gpu_read(t.id, n | face << 8, 0, 0, width, height, 114, all.as_mut_ptr() as u32, 4 * width) };
+        let all: Vec<f64> = all.into_iter().map(f64::from).collect();
+        return give_plain(&all, size, format, kind, to, true);
+    }
+    if integers_of(t.format) {
+        let mut all = vec![[0u32; 4]; (width * height * depth) as usize];
+        for z in 0..depth {
+            let at = all[(z * width * height) as usize..].as_mut_ptr() as u32;
+            unsafe { host::blw_gpu_read(t.id, n | (face + z) << 8, 0, 0, width, height, t.format, at, 16 * width) };
+        }
+        return give_integers(&all, size, format, kind, to);
+    }
+    if matches!(kind, 0x1406 | 0x140b) || base(format).is_some() {
+        let mut all = vec![[0f32; 4]; (width * height * depth) as usize];
+        for z in 0..depth {
+            let at = all[(z * width * height) as usize..].as_mut_ptr() as u32;
+            unsafe { host::blw_gpu_read(t.id, n | (face + z) << 8, 0, 0, width, height, RGBA32F, at, 16 * width) };
+        }
+        return give_floats(&all, size, format, kind, to);
+    }
+    let mut all = vec![[0u8; 4]; (width * height * depth) as usize];
     for z in 0..depth {
         let at = all[(z * width * height) as usize..].as_mut_ptr() as u32;
         unsafe { host::blw_gpu_read(t.id, n | (face + z) << 8, 0, 0, width, height, PLAIN, at, 4 * width) };
@@ -638,6 +853,7 @@ pub extern "C" fn x_glGetTexImage(name: u32, n: u32, format: u32, kind: u32, to:
 //= void glGetCompressedTexImage|glGetCompressedTexImageARB(i32, i32, ptr) = x_glGetCompressedTexImage
 #[no_mangle]
 pub extern "C" fn x_glGetCompressedTexImage(name: u32, n: u32, to: u32) {
+    let to = buffers::packed(to);
     let Some((t, face, [width, height, _])) = level(name, n) else { return };
     let Some((format, block)) = blocks(t.asked) else { return wrong(INVALID_OPERATION) };
     if let Some(kept) = t.kept.get(&(n, face)) {

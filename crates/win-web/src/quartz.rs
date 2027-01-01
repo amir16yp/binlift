@@ -75,6 +75,9 @@ fn tell(g: &Graph) {
 #[no_mangle]
 pub extern "C" fn x_CoCreateInstance(class: u32, _outer: u32, _context: u32, iid: u32, to: u32) -> i32 {
     put(to, 0u32);
+    if let Some(result) = crate::ddraw::instance(read(class), iid, to) {
+        return result as i32;
+    }
     let object = match read::<u32>(class) {
         // The graph of filters, and the one without a thread.
         0xe436_ebb3 | 0xe436_ebb8 => new_graph(),

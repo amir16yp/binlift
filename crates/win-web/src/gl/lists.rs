@@ -95,6 +95,14 @@ pub fn element(i: u32) {
         let color = v.color;
         later(move || gl().now.color = color);
     }
+    if g.second.on {
+        let second = v.second;
+        later(move || gl().now.second = second);
+    }
+    if g.fog.on {
+        let fog = v.fog;
+        later(move || gl().now.fog = fog);
+    }
     if g.edge.on {
         forms::x_glEdgeFlag(v.edge as u8);
     }

@@ -300,6 +300,11 @@ pub fn new_bitmap(width: i32, height: i32, bpp: u32) -> u32 {
     gdi().add(Object::Bitmap(Bitmap { surface, owned: memory, section: None }))
 }
 
+/// A bitmap over pixels that are another's, which deleting it leaves.
+pub fn borrow(surface: Surface) -> u32 {
+    gdi().add(Object::Bitmap(Bitmap { surface, owned: 0, section: None }))
+}
+
 pub fn delete(handle: u32) -> i32 {
     if handle < FIRST {
         return 1;
@@ -370,6 +375,10 @@ pub fn touched(dc: &Dc) {
 /// Show the window's picture if it has changed. `least` is how long ago, in
 /// milliseconds, it must have been shown last.
 pub fn flush(least: f64) {
+    if !gdi().dirty || gdi().taken || unsafe { crate::host::blw_now() } - gdi().shown < least {
+        return;
+    }
+    crate::ddraw::compose();
     let now = unsafe { crate::host::blw_now() };
     let g = gdi();
     if !g.dirty || g.taken || now - g.shown < least {

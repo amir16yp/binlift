@@ -44,6 +44,8 @@ pub enum Matrix {
 /// A stage in WGSL, with what has to be there for it.
 #[derive(Clone, Default, Debug)]
 pub struct Code {
+    /// The slots of attributes of whole numbers, a bit each.
+    pub whole: u32,
     pub text: String,
     pub slots: Vec<Slot>,
     /// The attributes that a vertex stage reads.
@@ -52,8 +54,10 @@ pub struct Code {
     /// colors and 11 for the distance of fog, each with a number.
     pub needs: Vec<(u32, u32)>,
     /// Textures, as the unit, the kind of `gl.rs` and whether with a bias.
-    pub samples: Vec<(usize, usize, bool)>,
+    pub samples: Vec<(usize, usize, u8)>,
     pub depth: bool,
+    /// Which colors besides the first it writes, a bit each from the second.
+    pub colors: u8,
     /// Whether the second color is added at the end, if that is asked for.
     pub sum: bool,
     /// Whether vertices are where they would be without the program.
@@ -78,8 +82,9 @@ impl Code {
     /// What a unit's texture has at a place. Textures of alpha only are white
     /// where they are kept, so that a constant has whether colors count.
     pub fn texel(&mut self, unit: usize, kind: usize, at: &str, bias: Option<&str>) -> String {
-        if !self.samples.contains(&(unit, kind, bias.is_some())) {
-            self.samples.push((unit, kind, bias.is_some()));
+        let with = bias.is_some() as u8;
+        if !self.samples.contains(&(unit, kind, with)) {
+            self.samples.push((unit, kind, with));
         }
         let more = bias.map(|b| format!(", {b}")).unwrap_or_default();
         let how = if bias.is_some() { "b" } else { "" };

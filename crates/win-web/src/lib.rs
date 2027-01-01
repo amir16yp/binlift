@@ -22,6 +22,7 @@ mod crt;
 pub mod core;
 mod d3d8;
 mod d3d9;
+mod d3dim;
 mod ddraw;
 mod dinput;
 mod dialog;

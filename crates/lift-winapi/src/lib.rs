@@ -260,11 +260,11 @@ impl Lookup {
 
 /// Whether a DLL comes with Windows or a compiler, and not with the program.
 pub fn is_system(dll: &str) -> bool {
-    const DLLS: [&str; 48] = [
+    const DLLS: [&str; 49] = [
         "kernel32", "kernelbase", "ntdll", "user32", "advapi32", "shell32", "ole32", "winmm", "bcrypt", "bcryptprimitives",
         "ucrtbase", "ucrtbased", "msvcrt", "vcruntime140", "vcruntime140d", "vcruntime140_1", "cryptbase", "ws2_32",
         "wsock32", "version", "shlwapi", "synchronization", "gdi32", "gdiplus", "comctl32", "comdlg32", "dwmapi", "uxtheme", "opengl32", "glu32",
-        "oleaut32", "setupapi", "wtsapi32", "iphlpapi", "getuname", "powrprof", "d3d9", "d3d8", "dinput8", "dsound", "ddraw", "msacm32",
+        "oleaut32", "setupapi", "wtsapi32", "iphlpapi", "getuname", "powrprof", "d3d9", "d3d8", "dinput8", "dinput", "dsound", "ddraw", "msacm32",
         "slc", "usp10", "secur32", "oleacc", "wmvcore", "xinput9_1_0",
     ];
     let dll = dll.to_ascii_lowercase();

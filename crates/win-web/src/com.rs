@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 /// The interfaces and their methods after `QueryInterface`, `AddRef` and
 /// `Release`.
-pub const INTERFACES: [(&str, &str); 39] = [
+pub const INTERFACES: [(&str, &str); 38] = [
     ("IGameExplorer", "AddGame RemoveGame UpdateGame VerifyAccess"),
     ("IWMSyncReader", "Open Close SetRange SetRangeByFrame GetNextSample SetStreamsSelected GetStreamSelected \
         SetReadStreamSamples GetReadStreamSamples GetOutputSetting SetOutputSetting GetOutputCount GetOutputProps \
@@ -17,11 +17,6 @@ pub const INTERFACES: [(&str, &str); 39] = [
         AddMarker RemoveMarker GetScriptCount GetScript AddScript RemoveScript"),
     ("INSSBuffer", "GetLength SetLength GetMaxLength GetBuffer GetBufferAndLength"),
     ("IStream", "Read Write Seek SetSize CopyTo Commit Revert LockRegion UnlockRegion Stat Clone"),
-    ("IDirectDraw7", "Compact CreateClipper CreatePalette CreateSurface DuplicateSurface EnumDisplayModes EnumSurfaces \
-        FlipToGDISurface GetCaps GetDisplayMode GetFourCCCodes GetGDISurface GetMonitorFrequency GetScanLine \
-        GetVerticalBlankStatus Initialize RestoreDisplayMode SetCooperativeLevel SetDisplayMode WaitForVerticalBlank \
-        GetAvailableVidMem GetSurfaceFromDC RestoreAllSurfaces TestCooperativeLevel GetDeviceIdentifier StartModeTest \
-        EvaluateMode"),
     ("IGraphBuilder", "AddFilter RemoveFilter EnumFilters FindFilterByName ConnectDirect Reconnect Disconnect \
         SetDefaultSyncSource Connect Render RenderFile AddSourceFilter SetLogFile Abort \
         ShouldOperationContinue"),
@@ -237,7 +232,10 @@ pub extern "C" fn x_IUnknown_QueryInterface(object: u32, iid: u32, to: u32) -> i
         0x279a_fa84 => Some(crate::dsound::listener()),
         0x9640_6bda if interface(object) == "IWMSyncReader" => Some(crate::wmv::header(object)),
         // Itself: as `IUnknown`, or as DirectSound's and DirectInput's own.
-        0 | 0xe7b2_fb72 | 0x6825_a449 | 0x279a_fa83 | 0x279a_fa85 | 0xc50a_7e93 | 0xbf79_8030 | 0x54d4_1080 | 0x15e6_5ec0 => Some(object),
+        0 | 0xe7b2_fb72 | 0x6825_a449 | 0x279a_fa83 | 0x279a_fa85 | 0xc50a_7e93 | 0xbf79_8030 | 0x54d4_1080 => Some(object),
+        // `IDirectInputDevice`, 2 and 7, and `IDirectInput`, 2 and 7.
+        0x5944_e680..=0x5944_e683 | 0x57d7_c6bc | 0x57d7_c6bd | 0x8952_1360 | 0x8952_1361 | 0x5944_e662 | 0x5944_e663
+        | 0x9a4c_b684 | 0x9a4c_b685 => Some(object),
         id if crate::quartz::part(object, id).is_some() => crate::quartz::part(object, id),
         id => crate::d3d9::answers(interface(object), id).then_some(object),
     };

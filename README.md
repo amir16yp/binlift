@@ -50,6 +50,8 @@ rather than with commercial games.
 | Windows `.exe`, rebuilt for Windows | 32-bit and 64-bit, with [limits](docs/REFERENCE.md#windows-executables) |
 | Windows `.exe`, rebuilt for macOS | 32-bit and 64-bit, with [limits](docs/REFERENCE.md#on-macos) |
 | Windows `.exe`, rebuilt for the browser | Experimental; 32-bit only, [a few games tried](#games-tried) |
+| Java `.jar` and `.class` files, rebuilt for macOS or the browser | Experimental; only test programs tried |
+| PICO-8 `.p8` and `.p8.png` carts, rebuilt for macOS or the browser | Experimental; only test carts tried |
 | Bootable x86 CD images | Become assembly that can be edited and rebuilt |
 
 ### Windows programs on macOS
@@ -102,15 +104,15 @@ arguments are added by themselves. The
 | The C library, `msvcrt.dll` | Yes | Yes | Yes, its C functions; not its C++ classes |
 | GDI drawing | Yes | Yes | Yes, without metafiles or printing; Uniscribe for left-to-right text only |
 | GDI+ | Yes | Yes | Shapes, paths, images and text |
-| DirectDraw | Yes | Yes | Only reports video memory; draws nothing |
-| Direct3D 1 to 7 | Yes | No | No |
+| DirectDraw | Yes | Yes | Yes, 1 to 7 |
+| Direct3D 1 to 7 | Yes | No | Yes |
 | Direct3D 8 | Yes | No | Yes |
 | Direct3D 9 | Yes | Yes | Yes |
-| OpenGL | The system's, up to 4.1 | The system's, up to 4.1 | 1.3 |
+| OpenGL | The system's, up to 4.1 | The system's, up to 4.1 | 3.0 |
 | DirectSound, waveOut, MIDI | Yes | Yes | Yes |
 | Windows Media audio, `WMVCore.dll` | Its synchronous reader; needs `ffmpeg` | No | Its synchronous reader; the sounds are converted when building, which needs `ffmpeg` |
 | Cabinets, `cabinet.dll` | Unpacks stored and MSZIP files | No | Unpacks stored and MSZIP files |
-| DirectInput | Keyboard and mouse | Keyboard and mouse | Keyboard and mouse |
+| DirectInput | 1 to 8: keyboard and mouse | 8: keyboard and mouse | 1 to 8: keyboard and mouse |
 | Game controllers through winmm | Yes | Yes | The first gamepad |
 | SDL 2 | The Mac's own, in place of `SDL2.dll` | No replacement | Yes, in place of `SDL2.dll` |
 | DirectShow videos | Passed over | No | Passed over |
@@ -138,6 +140,83 @@ The games tried get in-game, but some might crash at certain points.
 
 The [full reference](docs/REFERENCE.md) lists the supported cartridge types and
 [what is missing](docs/REFERENCE.md#not-supported-yet).
+
+### Java programs
+
+binlift turns a `.jar` or `.class` file into a native macOS program or a
+WebAssembly page, with no Java runtime in the result. The bytecode becomes LLVM
+IR. The JDK's classes are replaced by a small library written for this, whose
+AWT and Swing are drawn with Metal and Core Text on macOS, and with WebGPU and a
+2D canvas in a browser.
+
+```bash
+target/release/binlift build game.jar -o game          # on a Mac
+target/release/binlift build game.jar --web -o game-web
+```
+
+Lifting needs `javac` (JDK 11 or newer), which compiles the library. `--web`
+needs a clang that can compile for `wasm32`, and `wasm-ld` or Rust's
+`rust-lld`. `--main CLASS` names the class to start, if the file does not.
+
+What there is:
+
+- The language, with lambdas, records, `switch` patterns, exceptions with stack
+  traces and garbage collection.
+- Threads, `synchronized`, `wait` and `notify`, and much of
+  `java.util.concurrent`. One Java thread runs at a time.
+- Collections, streams, regular expressions, `java.io`, `java.nio.file` and
+  resources. TCP sockets on macOS, and `URL` fetching on both.
+- AWT and Swing: drawing with transforms and gradients, images, the common
+  components, menus, layouts, the system's dialogs and `BufferStrategy`.
+- `JList`, `JTable` (sorting and editing in place) and `JTree`, and text that can
+  be selected, cut, copied and pasted.
+- `javax.sound.sampled` with WAV files, MP3 and other compressed sound that the
+  system or browser decodes, and MIDI: files, sequencing and a synthesizer
+  (Apple's General MIDI on macOS, a much plainer one of oscillators in a browser).
+- `java.time`, with time zones from the system or browser.
+- Reflection: fields, methods and constructors, annotations, generic types and
+  `Proxy`. It covers the program's classes, and the public members of the
+  library's classes that the program or its C names.
+- JNI. On macOS, `System.loadLibrary` loads a `.dylib` from beside the program,
+  the current folder or `JAVA_LIBRARY_PATH`. A browser cannot load one, so give
+  the C source with `--native file.c` (which also works on macOS) to link it in.
+- Library jars: those named by the jar's `Class-Path`, or by `--classpath`.
+
+What is missing: class loading at run time, and members that the JDK's classes
+have and the library's do not, which reflection therefore does not list. In a
+browser there are no raw sockets and no standard input, files are kept in the
+page's storage, pasting works from the keyboard shortcut only, and a program with
+threads needs WebAssembly suspension (JSPI), which Chrome has. A program that
+uses something missing is still built; `missing.txt` in the lifted folder lists
+it, and reaching it throws.
+
+### PICO-8 carts
+
+binlift turns a `.p8` or `.p8.png` cart into a native program or a WebAssembly
+page. The cart's Lua becomes LLVM IR, which calls a small runtime written for
+this: 16.16 numbers, tables, coroutines, garbage collection, drawing and four
+channels of sound. No Lua interpreter and nothing of PICO-8's is in the result;
+the font is binlift's own.
+
+```bash
+brew install sdl2                               # for the native build
+target/release/binlift build game.p8.png -o game
+target/release/binlift build game.p8.png --web -o game-web
+```
+
+Arrows, Z and X play; P, Enter or Esc opens the pause menu. The mouse, typed
+keys and up to two gamepads work where a cart asks for them.
+
+`--web` needs a clang that can compile for `wasm32`, `wasm-ld` or Rust's
+`rust-lld`, and a browser with WebAssembly suspension (JSPI), which Chrome has.
+Carts that the program names for `load`, `reload` or `cstore` are built in if
+they are beside it; `--include CART` adds others. Saved data and what `cstore`
+writes are kept by the program, and never written back into a cart.
+
+The sound's waveforms, filters and instruments are approximations, and have not
+been compared with PICO-8's. The decoration control code of `print` is skipped,
+and the screen modes and memory remapping at `0x5f2c` and `0x5f54` are not
+there. Only test carts written for this have been run.
 
 ## Quick start
 
@@ -179,6 +258,7 @@ target/release/binlift build app.exe -o app
 | `binlift detect FILE` | Says what the file is and which options apply to it |
 | `binlift lift FILE -o DIR` | Writes the lifted code, data and build script |
 | `binlift build FILE -o PROGRAM` | Lifts and compiles in one step |
+| `binlift build FILE -O none` | Compiles without optimisation, for quick rounds while debugging. The default is `-O 2`; `-O max` is the fastest, for this machine only, with full LTO |
 | `binlift interp FILE` | Runs a ROM without lifting it, for comparison |
 
 In a rebuilt game, the arrow keys move, `X` is A, `Z` is B, Enter is Start and

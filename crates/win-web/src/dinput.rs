@@ -1,9 +1,10 @@
-//! DirectInput 8: the keyboard and the mouse. There are no game controllers.
+//! DirectInput 1 to 8: the keyboard and the mouse. There are no game
+//! controllers.
 
 use crate::com;
 use crate::core::{global, *};
 use crate::{host, kernel, user};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 //= i32 DirectInput8Create(i32, i32, ptr, ptr, ptr)
 #[no_mangle]
@@ -11,8 +12,60 @@ pub extern "C" fn x_DirectInput8Create(_instance: u32, _version: u32, _iid: u32,
     write(to, com::create("IDirectInput8"));
     0
 }
+// The interfaces before version 8 have the methods of its first ones, so they
+// are the same functions. Only version 7 has one of its own.
+
+/// Factories and devices of a version before 8, which number types otherwise.
+fn older() -> &'static mut BTreeSet<u32> {
+    global!(OLDER: BTreeSet<u32> = BTreeSet::new())
+}
+fn old_factory() -> u32 {
+    let mut table: Vec<u32> = ["QueryInterface", "AddRef", "Release"].iter().map(|m| named(&format!("IUnknown_{m}"))).collect();
+    table.extend(
+        ["CreateDevice", "EnumDevices", "GetDeviceStatus", "RunControlPanel", "Initialize", "FindDevice"]
+            .iter()
+            .map(|m| named(&format!("IDirectInput8_{m}"))),
+    );
+    table.push(named("IDirectInput7_CreateDeviceEx"));
+    let t = alloc(4 * table.len() as u32);
+    table.iter().enumerate().for_each(|(i, f)| write(t + 4 * i as u32, *f));
+    let object = alloc(8);
+    write(object, t);
+    com::add_ref(object);
+    older().insert(object);
+    object
+}
+//= i32 DirectInputCreateA(i32, i32, ptr, ptr)
+//= i32 DirectInputCreateW(i32, i32, ptr, ptr) = x_DirectInputCreateA
+#[no_mangle]
+pub extern "C" fn x_DirectInputCreateA(_instance: u32, _version: u32, to: u32, _outer: u32) -> i32 {
+    write(to, old_factory());
+    0
+}
+//= i32 DirectInputCreateEx(i32, i32, ptr, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_DirectInputCreateEx(_instance: u32, _version: u32, _iid: u32, to: u32, _outer: u32) -> i32 {
+    write(to, old_factory());
+    0
+}
+//= i32 IDirectInput7_CreateDeviceEx(ptr, ptr, ptr, ptr, ptr)
+#[no_mangle]
+pub extern "C" fn x_IDirectInput7_CreateDeviceEx(this: u32, guid: u32, _iid: u32, to: u32, outer: u32) -> i32 {
+    x_IDirectInput8_CreateDevice(this, guid, to, outer)
+}
+
+/// The type of the mouse or the keyboard, as the version numbers it.
+fn kind_of(mouse: bool, old: bool) -> u32 {
+    match (mouse, old) {
+        (true, false) => 0x112,
+        (false, false) => 0x113,
+        (true, true) => 0x202,
+        (false, true) => 0x403,
+    }
+}
+
 /// `DIDEVICEINSTANCEA` of the mouse or the keyboard.
-fn describe(mouse: bool, to: u32, size: u32) {
+fn describe(mouse: bool, old: bool, to: u32, size: u32) {
     bytes(to, size).fill(0);
     write(to, size);
     for offset in [4, 20] {
@@ -20,7 +73,7 @@ fn describe(mouse: bool, to: u32, size: u32) {
             write(to + offset + 4 * i as u32, *v);
         }
     }
-    write(to + 36, 0x113 - mouse as u32);
+    write(to + 36, kind_of(mouse, old));
     let name: &[u8] = if mouse { b"Mouse" } else { b"Keyboard" };
     put_str(to + 40, 260, name);
     put_str(to + 300, 260, name);
@@ -28,7 +81,7 @@ fn describe(mouse: bool, to: u32, size: u32) {
 //= i32 IDirectInput8_EnumDevices(ptr, i32, i32, i32, i32)
 #[no_mangle]
 pub extern "C" fn x_IDirectInput8_EnumDevices(
-    _this: u32,
+    this: u32,
     class: u32,
     callback: u32,
     reference: u32,
@@ -39,7 +92,7 @@ pub extern "C" fn x_IDirectInput8_EnumDevices(
         if class != 0 && !classes.contains(&class) {
             continue;
         }
-        describe(mouse, at, 580);
+        describe(mouse, older().contains(&this), at, 580);
         if call(callback, &[at, reference]) == 0 {
             break;
         }
@@ -86,7 +139,7 @@ pub fn watch() {
 
 //= i32 IDirectInput8_CreateDevice(ptr, ptr, ptr, ptr)
 #[no_mangle]
-pub extern "C" fn x_IDirectInput8_CreateDevice(_this: u32, guid: u32, to: u32, _outer: u32) -> i32 {
+pub extern "C" fn x_IDirectInput8_CreateDevice(this: u32, guid: u32, to: u32, _outer: u32) -> i32 {
     let mouse = match read::<u32>(guid) {
         0x6f1d_2b60 => true,
         0x6f1d_2b61 => false,
@@ -96,6 +149,9 @@ pub extern "C" fn x_IDirectInput8_CreateDevice(_this: u32, guid: u32, to: u32, _
         }
     };
     let object = com::create("IDirectInputDevice8");
+    if older().contains(&this) {
+        older().insert(object);
+    }
     let told = vec![0; 256];
     devices().insert(object, Device { mouse, last: user::moved(), told, sequence: 0, buffered: 0, event: 0 });
     write(to, object);
@@ -244,7 +300,9 @@ pub extern "C" fn x_IDirectInputDevice8_GetDeviceData(this: u32, size: u32, to: 
 pub extern "C" fn x_IDirectInputDevice8_GetCapabilities(this: u32, to: u32) -> i32 {
     let size = read::<u32>(to);
     bytes(to + 4, size.saturating_sub(4)).fill(0);
-    let values = if device(this).mouse { [1, 0x112, 3, 8] } else { [1, 0x113, 0, 256u32] };
+    let mouse = device(this).mouse;
+    let kind = kind_of(mouse, older().contains(&this));
+    let values = if mouse { [1, kind, 3, 8] } else { [1, kind, 0, 256u32] };
     for (i, v) in values.iter().enumerate() {
         write(to + 4 + 4 * i as u32, *v);
     }
@@ -316,6 +374,7 @@ pub extern "C" fn x_IDirectInputDevice8_GetObjectInfo(this: u32, to: u32, what: 
 //= i32 IDirectInputDevice8_GetDeviceInfo(ptr, ptr)
 #[no_mangle]
 pub extern "C" fn x_IDirectInputDevice8_GetDeviceInfo(this: u32, to: u32) -> i32 {
-    describe(device(this).mouse, to, read::<u32>(to).clamp(580, 1100));
+    // The structure of version 3 ends after the names.
+    describe(device(this).mouse, older().contains(&this), to, read::<u32>(to).clamp(560, 1100));
     0
 }

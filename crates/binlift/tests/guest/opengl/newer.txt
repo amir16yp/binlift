@@ -1,0 +1,17 @@
+version 30
+source 770
+target 771
+source of alpha 1
+target of alpha 0
+equation 32775
+equation of alpha 32776
+no such equation 1280
+source of alpha 1
+second color is green 1
+error 0
+error 0
+fog goes by 33873
+compared by 515
+query is the first 1
+one at a time 1282
+error 0

@@ -22,6 +22,8 @@ const ELEMENTS = [
   ["uint32", "u32", 4, (a) => `vec4f(vec3f(bitcast<vec3i>(vec3u(${a}) << vec3u(22u, 12u, 2u)) >> vec3u(22u)) / 511.0, 1.0)`],
   ["float16x2", "vec2f", 4, (a) => `vec4f(${a}, 0.0, 1.0)`],
   ["float16x4", "vec4f", 8, (a) => a],
+  // Whole numbers of programs of OpenGL, as they are.
+  ["uint32x4", "vec4u", 16, (a) => a],
 ];
 
 // The elements that a format of vertices stands for.
@@ -72,7 +74,11 @@ const RAW = {
   31: ["rgb10a2unorm", 4], 35: ["rgb10a2unorm", 4], 34: ["rg16float", 4, 2], 36: ["rgba16float", 8], 60: ["rg8snorm", 2, 2],
   63: ["rgba8snorm", 4], 81: ["r16float", 2, 3], 111: ["r16float", 2, 1], 112: ["rg16float", 4, 2], 113: ["rgba16float", 8],
   114: ["r32float", 4, 1], 115: ["rg32float", 8, 2], 116: ["rgba32float", 16],
+  // The page's own, of whole numbers.
+  0x7001: ["rgba32uint", 16], 0x7002: ["rgba32sint", 16],
 };
+// Which of whole numbers a format of WebGPU is, if of any.
+const integral = (gpu) => gpu?.endsWith("uint") && gpu.startsWith("rgba32") ? "uint" : gpu?.endsWith("sint") ? "sint" : null;
 const OPAQUE = new Set([20, 22, 23, 24, 30, 33]);
 const BC = new Map([[DXT1, "bc1-rgba-unorm"], [DXT2, "bc2-rgba-unorm"], [DXT3, "bc2-rgba-unorm"], [DXT4, "bc3-rgba-unorm"], [DXT5, "bc3-rgba-unorm"]]);
 
@@ -131,8 +137,10 @@ ${HELPERS9}`;
 
 // The states that a pipeline is made for.
 const PIPELINE_STATES = [7, 9, 14, 15, 19, 20, 22, 23, 25, 27, 28, 29, 35, 52, 53, 54, 55, 56, 58, 59, 137, 140, 141, 143, 145, 146, 147, 148, 152,
-  156, 168, 171, 175, 185, 186, 187, 188, 189, 190, 191, 192, 194, 206, 207, 208, 209, 300, 301, 302, 303, 304, 305];
-const DIMENSIONS = ["2d", "cube", "3d"];
+  156, 168, 171, 175, 185, 186, 187, 188, 189, 190, 191, 192, 194, 206, 207, 208, 209, 300, 301, 302, 303, 304, 305, 306, 307, 308, 309, 310, 311, 312];
+// What `blw_gpu_read` is asked for the result of a query as.
+const QUERY = 0xffff, SLOTS = 4096;
+const DIMENSIONS = ["2d", "cube", "3d", "2d-array"];
 
 class Nine extends Gpu {
   static async create(canvas) {
@@ -152,6 +160,10 @@ class Nine extends Gpu {
     this.bound = new Array(20).fill(0);
     this.using = [0, 0, 0, 0]; // format, declaration and shaders
     this.targets = [];
+    this.queries = new Map();
+    this.query = null;
+    this.counting = false;
+    this.slots = [];
     this.scissor = [0, 0, 1, 1];
     this.planes = new Float32Array(24);
     this.buffers = new Map();
@@ -186,6 +198,76 @@ class Nine extends Gpu {
       return { id: -1 - kind, kind, view: texture.createView({ dimension }), fix: 0, filterable: true };
     });
     this.changed();
+  }
+
+  // A part of the active query in the open pass: what passes is counted there.
+  countStart() {
+    if (!this.query || !this.pass || this.counting || this.slots.length === SLOTS) return;
+    this.pass.beginOcclusionQuery(this.slots.length);
+    this.slots.push(this.query);
+    this.counting = true;
+  }
+
+  countStop() {
+    if (this.counting) this.pass.endOcclusionQuery();
+    this.counting = false;
+  }
+
+  end() {
+    if (this.nine) this.countStop();
+    super.end();
+  }
+
+  // Have the counts of the passes that are about to go.
+  resolve() {
+    const n = this.slots.length;
+    if (!n) return () => {};
+    const usage = GPUBufferUsage;
+    const resolved = this.device.createBuffer({ size: 8 * n, usage: usage.QUERY_RESOLVE | usage.COPY_SRC });
+    const read = this.device.createBuffer({ size: 8 * n, usage: usage.COPY_DST | usage.MAP_READ });
+    this.encoder.resolveQuerySet(this.querySet, 0, n, resolved, 0);
+    this.encoder.copyBufferToBuffer(resolved, 0, read, 0, 8 * n);
+    const slots = this.slots.splice(0);
+    return () => {
+      const done = read.mapAsync(GPUMapMode.READ).then(() => {
+        new BigUint64Array(read.getMappedRange()).forEach((count, i) => slots[i].total += count);
+        read.destroy(), resolved.destroy();
+      });
+      for (const query of new Set(slots)) query.waiting.push(done);
+    };
+  }
+
+  // The result of a query into the program's memory, when it is there.
+  async count(id, to, memory) {
+    const query = this.queries.get(id);
+    await Promise.all(query?.waiting.splice(0) ?? []);
+    const total = query?.total ?? 0n;
+    new DataView(memory.buffer).setUint32(to, Number(total < 0xffffffffn ? total : 0xffffffffn), true);
+  }
+
+  // The depth buffer into a texture of floats. As for colors, `source` is upside
+  // down: its second y is the row above the first of the target's.
+  copyDepth(from, source, to, part, target) {
+    const kept = from.depths.values().next().value;
+    if (!kept || kept.texture.sampleCount > 1) return;
+    this.end();
+    this.begin();
+    to.used = this.serial;
+    const pipeline = this.cover("copy depth", () => {
+      const module = this.device.createShaderModule({ code: `struct N { at: vec4f } @group(0) @binding(0) var<uniform> n: N; @group(0) @binding(1) var t: texture_depth_2d;
+        @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(vec2f(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0, 0.0, 1.0); }
+        @fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f { return vec4f(textureLoad(t, vec2u(vec2f(p.x + n.at.x, n.at.y + n.at.z * p.y)), 0), 0.0, 0.0, 1.0); }` });
+      return this.device.createRenderPipeline({ layout: "auto", vertex: { module }, fragment: { module, targets: [{ format: "r32float" }] } });
+    });
+    const pass = this.encoder.beginRenderPass({ colorAttachments: [{ view: this.face(to, part), loadOp: "load", storeOp: "store" }] });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
+      { binding: 0, resource: { buffer: this.numbers(source[1] > source[3]
+        ? [source[0] - target[0], source[1] + target[1], -1, 0] : [source[0] - target[0], source[1] - target[1], 1, 0]) } },
+      { binding: 1, resource: kept.texture.createView({ aspect: "depth-only" }) }] }));
+    pass.setViewport(target[0], target[1], target[2] - target[0], target[3] - target[1], 0, 1);
+    pass.draw(3);
+    pass.end();
   }
 
   // Nothing of the last draw can be used again.
@@ -226,7 +308,8 @@ class Nine extends Gpu {
         break;
       }
       case 36: {
-        const targets = Array.from({ length: 5 }, (_, i) => ({ id: w[2 * i], part: w[2 * i + 1] }));
+        // Colors, and last of all the depths.
+        const targets = Array.from({ length: w.length >> 1 }, (_, i) => ({ id: w[2 * i], part: w[2 * i + 1] }));
         if (JSON.stringify(targets) === JSON.stringify(this.targets)) break;
         this.end();
         this.targets = targets;
@@ -279,9 +362,31 @@ class Nine extends Gpu {
       case 47: {
         const to = this.textures.get(w[0]);
         const [r, g, b, a] = color(w[6]);
-        if (to?.renderable) this.paint(this.face(to, w[1]), to, [r, g, b, a], w.subarray(2, 6));
+        if (to?.renderable) this.paint(this.face(to, w[1]), to, [r, g, b, a], w.subarray(2, 6), w[1] >>> 8);
         break;
       }
+      case 51: {
+        const to = this.textures.get(w[0]);
+        const bits = Uint32Array.from(w.subarray(6, 10)), kind = integral(to?.gpu);
+        const value = kind === "uint" ? bits : new (kind ? Int32Array : Float32Array)(bits.buffer);
+        if (to?.renderable) this.paint(this.face(to, w[1]), to, [...value], w.subarray(2, 6), w[1] >>> 8);
+        break;
+      }
+      case 52:
+        this.stretchDepths(w[0], w[1], Array.from(w.subarray(2, 6), (v) => v | 0), Array.from(w.subarray(6, 10), (v) => v | 0), w[10], w[11]);
+        break;
+      case 53:
+        this.opaque(w[0]);
+        break;
+      case 49:
+        this.countStop();
+        this.queries.set(w[0], this.query = { total: 0n, waiting: [] });
+        this.countStart();
+        break;
+      case 50:
+        this.countStop();
+        this.query = null;
+        break;
       case 48:
         this.mipmaps(this.textures.get(w[0]));
         break;
@@ -292,13 +397,17 @@ class Nine extends Gpu {
 
   submit() {
     if (!this.nine) return super.submit();
+    let counted = () => {};
     if (this.encoder) {
+      this.end();
+      counted = this.resolve();
       for (const ring of [this.blocks, this.stream]) {
         if (ring.at) this.device.queue.writeBuffer(ring.buffer, 0, ring.bytes, 0, Math.ceil(ring.at / 4) * 4);
         ring.at = 0;
       }
     }
     super.submit();
+    counted();
     this.serial++;
     this.sharedAt = this.vertexAt = this.pixelAt = null;
     // The commands that used these are on their way.
@@ -314,6 +423,7 @@ class Nine extends Gpu {
     if (it.buffer) this.retired.push(it.buffer);
     if (it.texture) this.doomed.push(it.texture);
     for (const d of it.depths?.values() ?? []) this.doomed.push(d.texture);
+    if (it.many) this.doomed.push(it.many);
   }
 
   // ---- Buffers and textures ---------------------------------------------------
@@ -339,12 +449,12 @@ class Nine extends Gpu {
     const old = this.textures.get(id);
     if (old) this.retire(old), this.groups.clear();
     if (usage & 2) {
-      this.textures.set(id, { depth: true, width, height, depths: new Map() });
+      this.textures.set(id, { depth: true, width, height, depths: new Map(), samples: usage & 4 ? 4 : 1 });
       return;
     }
     const bc = BC.get(format), native = bc && kind < 2 && width % 4 === 0 && height % 4 === 0 && this.device.features.has("texture-compression-bc");
     const [gpu, unit, fix] = native ? [bc, 0, 0] : RAW[format] ?? ["rgba8unorm", 4, 0];
-    const renderable = !native && kind < 2 && !gpu.endsWith("snorm");
+    const renderable = !native && !gpu.endsWith("snorm");
     const srgb = gpu.startsWith("rgba8unorm") || native ? `${gpu}-srgb` : null;
     const texture = this.device.createTexture({
       size: [width, height, kind === 1 ? 6 : depth], mipLevelCount: levels, format: gpu, dimension: kind === 2 ? "3d" : "2d",
@@ -355,25 +465,32 @@ class Nine extends Gpu {
     const t = {
       id, kind, width, height, levels, format, gpu, unit, native, renderable, texture, srgb, fix: fix ?? 0, made: ++this.made, used: 0, faces: new Map(),
       view: texture.createView({ dimension }), srgbView: srgb && texture.createView({ dimension, format: srgb }),
-      filterable: !gpu.includes("32float") || this.device.features.has("float32-filterable"),
-      blendable: !gpu.includes("32float") || this.device.features.has("float32-blendable"),
+      filterable: !integral(gpu) && (!gpu.includes("32float") || this.device.features.has("float32-filterable")),
+      blendable: !integral(gpu) && (!gpu.includes("32float") || this.device.features.has("float32-blendable")),
       opaque: OPAQUE.has(format), automatic: (usage & 0x400) !== 0,
     };
     this.textures.set(id, t);
+    // What is drawn with four samples is kept beside, and resolved into it.
+    if (usage & 4) {
+      t.many = this.device.createTexture({ size: [width, height], format: gpu, viewFormats: srgb ? [srgb] : [], sampleCount: 4, usage: GPUTextureUsage.RENDER_ATTACHMENT });
+      t.manyViews = [t.many.createView(), srgb && t.many.createView({ format: srgb })];
+    }
     // Alpha that the format does not have reads as 1.
     if (t.opaque && usage & 1) {
-      for (let part = 0; part < (kind === 1 ? 6 : 1); part++) {
-        for (let level = 0; level < levels; level++) this.paint(this.face(t, level | part << 8), t, [0, 0, 0, 1]);
+      for (let level = 0; level < levels; level++) {
+        const parts = kind === 1 ? 6 : kind === 2 ? Math.max(1, depth >> level) : 1;
+        for (let part = 0; part < parts; part++) this.paint(this.face(t, level | part << 8), t, [0, 0, 0, 1], null, part);
       }
     }
   }
 
   // One level of one face, to draw to or read from.
   face(t, part, srgb = false) {
-    const key = part << 1 | srgb;
+    // A block is one view for all of its slices: the pass says which.
+    const block = t.kind === 2, key = (block ? part & 255 : part) << 1 | srgb;
     if (!t.faces.has(key)) {
       t.faces.set(key, t.texture.createView({
-        dimension: "2d", baseMipLevel: part & 255, mipLevelCount: 1, baseArrayLayer: part >>> 8, arrayLayerCount: 1, format: srgb ? t.srgb : t.gpu,
+        dimension: block ? "3d" : "2d", baseMipLevel: part & 255, mipLevelCount: 1, baseArrayLayer: block ? 0 : part >>> 8, arrayLayerCount: 1, format: srgb ? t.srgb : t.gpu,
       }));
     }
     return t.faces.get(key);
@@ -418,37 +535,59 @@ class Nine extends Gpu {
     return buffer;
   }
 
+  // A texture of colors alone that is drawn to: its alpha is 1 and stays so.
+  opaque(id) {
+    const t = this.textures.get(id);
+    if (!t?.renderable || t.opaque) return;
+    t.opaque = true;
+    for (let level = 0; level < t.levels; level++) {
+      const parts = t.kind === 1 ? 6 : t.kind === 2 || t.kind === 3 ? Math.max(1, t.texture.depthOrArrayLayers >> (t.kind === 2 ? level : 0)) : 1;
+      for (let part = 0; part < parts; part++) {
+        const at = level | part << 8, view = this.face(t, at);
+        this.end();
+        this.begin();
+        const pass = this.encoder.beginRenderPass({ colorAttachments: [{ view, loadOp: "load", storeOp: "store", ...t.kind === 2 ? { depthSlice: part } : {} }] });
+        this.flat(pass, [t.gpu], null, 1, [0, 0, 0, 1], 0, 0, [0, 0, ...this.size9(t, at)], 1, 8);
+        pass.end();
+      }
+    }
+  }
+
   // Fill a part of a view, or all of it.
-  paint(view, t, [r, g, b, a], rect) {
+  paint(view, t, [r, g, b, a], rect, slice = 0) {
     this.end();
     this.begin();
     t.used = this.serial;
     const whole = !rect || (rect[0] === 0 && rect[1] === 0 && rect[2] >= t.width && rect[3] >= t.height);
     if (t.opaque) a = 1;
-    const pass = this.encoder.beginRenderPass({ colorAttachments: [{ view, loadOp: whole ? "clear" : "load", storeOp: "store", clearValue: { r, g, b, a } }] });
-    if (!whole) this.flat(pass, [t.gpu], null, 1, [r, g, b, a], 0, 0, rect);
+    const into = t.many ? { view: t.manyViews[0], resolveTarget: view } : t.kind === 2 ? { view, depthSlice: slice } : { view };
+    const pass = this.encoder.beginRenderPass({ colorAttachments: [{ ...into, loadOp: whole ? "clear" : "load", storeOp: "store", clearValue: { r, g, b, a } }] });
+    if (!whole) this.flat(pass, [t.gpu], null, 1, [r, g, b, a], 0, 0, rect, t.many ? 4 : 1);
     pass.end();
   }
 
   // Fill a rectangle in a pass that is open, as `Clear` does.
-  flat(pass, formats, depth, flags, value, z, stencil, [x0, y0, x1, y1]) {
+  flat(pass, formats, depth, flags, value, z, stencil, [x0, y0, x1, y1], samples = 1, mask = 15) {
     if (x1 <= x0 || y1 <= y0) return;
-    const pipeline = this.cover(`flat ${formats} ${depth} ${flags}`, () => {
-      const outputs = formats.map((f, i) => f ? `@location(${i}) c${i}: vec4f` : "").filter(Boolean);
+    const pipeline = this.cover(`flat ${formats} ${depth} ${flags} ${samples} ${mask}`, () => {
+      const outputs = formats.map((f, i) => f ? `@location(${i}) c${i}: ${{ uint: "vec4u", sint: "vec4i" }[integral(f)] ?? "vec4f"}` : "").filter(Boolean);
+      const colors = formats.filter(Boolean).map((f) => integral(f) === "uint" ? "bitcast<vec4u>(n.color)" : integral(f) ? "bitcast<vec4i>(n.color)" : "n.color");
       const module = this.device.createShaderModule({ code: `struct N { color: vec4f, z: vec4f } @group(0) @binding(0) var<uniform> n: N;
         @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
           return vec4f(vec2f(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0, n.z.x, 1.0); }
         ${outputs.length ? `struct Out { ${outputs.join(", ")} }
-        @fragment fn fs() -> Out { return Out(${outputs.map(() => "n.color").join(", ")}); }` : "@fragment fn fs() { _ = n.color; }"}` });
+        @fragment fn fs() -> Out { return Out(${colors.join(", ")}); }` : "@fragment fn fs() { _ = n.color; }"}` });
       const replace = { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: flags & 4 ? "replace" : "keep" };
       return this.device.createRenderPipeline({
-        layout: "auto", vertex: { module },
-        fragment: { module, targets: formats.map((format) => format ? { format, writeMask: flags & 1 ? 15 : 0 } : null) },
+        layout: "auto", vertex: { module }, multisample: { count: samples },
+        fragment: { module, targets: formats.map((format) => format ? { format, writeMask: flags & 1 ? mask : 0 } : null) },
         depthStencil: depth ? { format: depth, depthCompare: "always", depthWriteEnabled: (flags & 2) !== 0, stencilFront: replace, stencilBack: replace } : undefined,
       });
     });
     pass.setPipeline(pipeline);
-    pass.setBindGroup(0, this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: this.numbers([...value, z]) } }] }));
+    // Whole numbers go to the shader as their bits.
+    const given = formats.some(integral) ? new Float32Array(new (value.constructor === Array ? Uint32Array : value.constructor)(value).buffer) : value;
+    pass.setBindGroup(0, this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: this.numbers([...given, z]) } }] }));
     pass.setScissorRect(x0, y0, x1 - x0, y1 - y0);
     if (depth) pass.setStencilReference(stencil & 255);
     pass.draw(3);
@@ -485,6 +624,7 @@ class Nine extends Gpu {
 
   stretch(from, source, to, target, filter) {
     const a = this.textures.get(from.id), b = this.textures.get(to.id);
+    if (a?.depth && b?.texture) return this.copyDepth(a, source, b, to.part, target);
     if (!a?.texture || !b?.texture) return;
     const width = source[2] - source[0], height = source[3] - source[1];
     this.end();
@@ -494,17 +634,41 @@ class Nine extends Gpu {
     if (same && a !== b && (!b.opaque || a.opaque)) {
       this.encoder.copyTextureToTexture({ texture: a.texture, mipLevel: from.part & 255, origin: [source[0], source[1], from.part >>> 8] },
         { texture: b.texture, mipLevel: to.part & 255, origin: [target[0], target[1], to.part >>> 8] }, [width, height]);
-    } else if (b.renderable && (a !== b || from.part !== to.part)) {
+    } else if (b.renderable && !integral(a.gpu) && !integral(b.gpu) && a.kind !== 2 && b.kind !== 2 && (a !== b || from.part !== to.part)) {
       this.copy(this.face(a, from.part), source, this.size9(a, from.part), this.face(b, to.part), target, b.gpu, filter >= 2 && a.filterable, b.opaque);
     } else console.warn("binlift: a surface was not copied, as its format cannot be drawn to");
+    if (b.many) this.refill(b);
     if (b.automatic) this.mipmaps(b);
   }
 
+  // What was copied into a picture with samples goes into all of them, or the
+  // next that is drawn would undo it.
+  refill(t) {
+    this.end();
+    this.begin();
+    const pipeline = this.cover(`refill ${t.gpu}`, () => {
+      const module = this.device.createShaderModule({ code: `@group(0) @binding(0) var t: texture_2d<f32>;
+        @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(vec2f(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0, 0.0, 1.0); }
+        @fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f { return textureLoad(t, vec2u(p.xy), 0); }` });
+      return this.device.createRenderPipeline({ layout: "auto", vertex: { module }, multisample: { count: 4 }, fragment: { module, targets: [{ format: t.gpu }] } });
+    });
+    // A picture is not read and resolved into at once.
+    const view = this.face(t, 0), size = [t.width, t.height];
+    const read = this.device.createTexture({ size, format: t.gpu, usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+    this.doomed.push(read);
+    this.encoder.copyTextureToTexture({ texture: t.texture }, { texture: read }, size);
+    const pass = this.encoder.beginRenderPass({ colorAttachments: [{ view: t.manyViews[0], resolveTarget: view, loadOp: "load", storeOp: "store" }] });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: read.createView() }] }));
+    pass.draw(3);
+    pass.end();
+  }
+
   mipmaps(t) {
-    if (!t?.renderable) return;
+    if (!t?.renderable || t.kind === 2 || integral(t.gpu)) return;
     t.stale = false;
     t.used = this.serial;
-    for (let face = 0; face < (t.kind === 1 ? 6 : 1); face++) {
+    for (let face = 0; face < (t.kind === 1 ? 6 : t.kind === 3 ? t.texture.depthOrArrayLayers : 1); face++) {
       for (let level = 1; level < t.levels; level++) {
         const from = level - 1 | face << 8, to = level | face << 8, [w, h] = this.size9(t, from), [x, y] = this.size9(t, to);
         this.copy(this.face(t, from), [0, 0, w, h], [w, h], this.face(t, to), [0, 0, x, y], t.gpu, t.filterable, false);
@@ -515,9 +679,19 @@ class Nine extends Gpu {
   // Put what was drawn into the program's memory, as pixels of its format.
   async read({ id, part, x: left = 0, y: top = 0, width, height, format, to, pitch }, memory) {
     this.submit();
+    if (format === QUERY) return this.count(id, to, memory);
     const t = this.textures.get(id);
     if (t?.depth) return this.readDepth(t, part, left, top, width, height, to, pitch, memory);
     if (t?.native) return this.readBlocks(t, part, width, height, format, to, pitch, memory);
+    // Whole numbers go back as they are.
+    if (t?.texture && integral(t.gpu)) {
+      const row = Math.ceil(width * 16 / 256) * 256;
+      const all = await this.fetch(row * height, (encoder, buffer) => encoder.copyTextureToBuffer(
+        { texture: t.texture, mipLevel: part & 255, origin: [left, top, part >>> 8] }, { buffer, bytesPerRow: row }, [width, height]));
+      const out = new Uint8Array(memory.buffer);
+      for (let y = 0; y < height; y++) out.set(all.subarray(y * row, y * row + 16 * width), to + y * pitch);
+      return;
+    }
     if (!t?.texture) return;
     const row = Math.ceil(width * t.unit / 256) * 256;
     const buffer = this.device.createBuffer({ size: row * height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
@@ -593,6 +767,8 @@ class Nine extends Gpu {
   async readDepth(t, stencil, left, top, width, height, to, pitch, memory) {
     const a = this.attachments9(), key = a && `${a.width}x${a.height}`, kept = t.depths.get(key) ?? [...t.depths.values()][0];
     if (!kept) return;
+    // Samples are not read back.
+    if (kept.texture.sampleCount > 1) return;
     const { texture } = kept, out = new Uint8Array(memory.buffer);
     if (stencil) {
       const row = Math.ceil(texture.width / 256) * 256;
@@ -625,28 +801,74 @@ class Nine extends Gpu {
 
   // ---- The targets ----------------------------------------------------------------
 
+  // The depths of a surface for targets of a size.
+  depth9(asked, width, height) {
+    const key = `${width}x${height}`;
+    if (!asked.depths.has(key)) {
+      const texture = this.device.createTexture({ size: [width, height], format: "depth24plus-stencil8", sampleCount: asked.samples,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST });
+      asked.depths.set(key, { texture, view: texture.createView() });
+    }
+    return asked.depths.get(key);
+  }
+
+  // `glBlitFramebuffer` of depths. The whole of a buffer into one that is like
+  // it keeps stencils; a part, or another size, is drawn, which keeps depths only.
+  stretchDepths(from, to, source, target, width, height) {
+    const a = this.textures.get(from), b = this.textures.get(to);
+    const kept = a?.depth && a.depths.values().next().value;
+    if (!kept || !b?.depth) return;
+    const into = this.depth9(b, width, height);
+    if (into === kept) return;
+    this.end();
+    this.begin();
+    const whole = (r, t) => r[0] === 0 && Math.min(r[1], r[3]) === 0 && r[2] === t.width && Math.max(r[1], r[3]) === t.height;
+    if (whole(source, kept.texture) && whole(target, into.texture) && source[1] < source[3] === target[1] < target[3]
+      && source[1] < source[3] && kept.texture.sampleCount === into.texture.sampleCount) {
+      this.encoder.copyTextureToTexture({ texture: kept.texture }, { texture: into.texture }, [width, height]);
+      return;
+    }
+    if (into.texture.sampleCount > 1) return;
+    const many = kept.texture.sampleCount > 1;
+    const pipeline = this.cover(`blit depth ${many}`, () => {
+      const module = this.device.createShaderModule({ code: `struct N { from: vec4f, to: vec4f }
+        @group(0) @binding(0) var<uniform> n: N; @group(0) @binding(1) var t: texture_depth_${many ? "multisampled_" : ""}2d;
+        @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(vec2f(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0, 0.0, 1.0); }
+        @fragment fn fs(@builtin(position) p: vec4f) -> @builtin(frag_depth) f32 {
+          let at = mix(n.from.xy, n.from.zw, (p.xy - n.to.xy) / (n.to.zw - n.to.xy));
+          return textureLoad(t, vec2u(clamp(at, vec2f(0.0), vec2f(textureDimensions(t)) - 1.0)), 0); }` });
+      return this.device.createRenderPipeline({ layout: "auto", vertex: { module }, fragment: { module, targets: [] },
+        depthStencil: { format: "depth24plus-stencil8", depthCompare: "always", depthWriteEnabled: true } });
+    });
+    const pass = this.encoder.beginRenderPass({ colorAttachments: [],
+      depthStencilAttachment: { view: into.view, depthLoadOp: "load", depthStoreOp: "store", stencilLoadOp: "load", stencilStoreOp: "store" } });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
+      { binding: 0, resource: { buffer: this.numbers([...source, ...target]) } },
+      { binding: 1, resource: kept.texture.createView({ aspect: "depth-only" }) }] }));
+    const [x0, x1] = [target[0], target[2]].sort((p, q) => p - q), [y0, y1] = [target[1], target[3]].sort((p, q) => p - q);
+    pass.setScissorRect(x0, y0, x1 - x0, y1 - y0);
+    pass.draw(3);
+    pass.end();
+  }
+
   // What is drawn to: the pictures, their size and a depth buffer of that size.
   attachments9() {
     const first = this.textures.get(this.targets[0]?.id);
     if (!first?.renderable) return null;
     const [width, height] = this.size9(first, this.targets[0].part);
-    const colors = this.targets.slice(0, 4).map(({ id, part }) => {
+    const colors = this.targets.slice(0, -1).map(({ id, part }) => {
       const t = this.textures.get(id);
       return t?.renderable && this.size9(t, part).join() === `${width},${height}` ? { t, part } : null;
     });
     while (colors.length && !colors[colors.length - 1]) colors.pop();
-    const asked = this.textures.get(this.targets[4]?.id);
+    const asked = this.textures.get(this.targets.at(-1)?.id);
     let depth = null;
-    if (asked?.depth && asked.width >= width && asked.height >= height) {
-      const key = `${width}x${height}`;
-      if (!asked.depths.has(key)) {
-        const texture = this.device.createTexture({ size: [width, height], format: "depth24plus-stencil8",
-          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC });
-        asked.depths.set(key, { texture, view: texture.createView() });
-      }
-      depth = asked.depths.get(key).view;
+    const samples = colors[0]?.t.many ? 4 : 1;
+    if (asked?.depth && asked.width >= width && asked.height >= height && asked.samples === samples) {
+      depth = this.depth9(asked, width, height).view;
     }
-    return { colors, depth, width, height };
+    return { colors, depth, width, height, samples };
   }
 
   open9(clear) {
@@ -660,17 +882,23 @@ class Nine extends Gpu {
       c.t.used = this.serial;
       c.t.stale = c.t.automatic;
       const [r, g, b, alpha] = clear?.color ?? [];
-      return { view: this.face(c.t, c.part, this.formats[i] !== c.t.gpu), storeOp: "store", loadOp: clear?.color ? "clear" : "load",
+      const encoded = this.formats[i] !== c.t.gpu, view = this.face(c.t, c.part, encoded);
+      const into = a.samples > 1 ? { view: c.t.manyViews[encoded ? 1 : 0], resolveTarget: view } : c.t.kind === 2 ? { view, depthSlice: c.part >>> 8 } : { view };
+      return { ...into, storeOp: "store", loadOp: clear?.color ? "clear" : "load",
         clearValue: clear?.color ? { r, g, b, a: c.t.opaque ? 1 : alpha } : undefined };
     });
     const load = (value, name) => ({ [`${name}LoadOp`]: value === undefined ? "load" : "clear", [`${name}StoreOp`]: "store", [`${name}ClearValue`]: value ?? 0 });
+    this.querySet ??= this.device.createQuerySet({ type: "occlusion", count: SLOTS });
     this.pass = this.encoder.beginRenderPass({
+      occlusionQuerySet: this.querySet,
       colorAttachments,
       depthStencilAttachment: a.depth ? { view: a.depth, ...load(clear?.depth, "depth"), ...load(clear?.stencil, "stencil") } : undefined,
     });
     this.size = [a.width, a.height];
     this.hasDepth = !!a.depth;
+    this.samples = a.samples;
     this.srgbWrite = srgb;
+    this.countStart();
     return true;
   }
 
@@ -693,10 +921,11 @@ class Nine extends Gpu {
       return;
     }
     if (!this.ready9()) return;
+    this.countStop();
     this.pass.setViewport(0, 0, a.width, a.height, 0, 1);
     for (let i = 0; i < Math.max(4, rects.length); i += 4) {
       const part = rects.length ? clip(area, Array.from(rects.subarray(i, i + 4), (v) => v | 0)) : area;
-      this.flat(this.pass, this.formats, this.hasDepth ? "depth24plus-stencil8" : null, flags, color(value), depth, stencil, part);
+      this.flat(this.pass, this.formats, this.hasDepth ? "depth24plus-stencil8" : null, flags, color(value), depth, stencil, part, this.samples);
     }
   }
 
@@ -722,7 +951,7 @@ class Nine extends Gpu {
     const border = (s.get(13) === 4 ? 1 : 0) | (s.get(14) === 4 ? 2 : 0);
     return {
       kind: t?.kind ?? 0, fix: t?.fix ?? 0, bias: (s.get(19) ?? 0) !== 0, border, filterable: t?.filterable ?? true,
-      projected: n < 8 && ((s.get(24) ?? 0) & 256) !== 0,
+      projected: n < 8 && ((s.get(24) ?? 0) & 256) !== 0, shadow: s.get(41) ?? 0,
     };
   }
 
@@ -746,7 +975,7 @@ class Nine extends Gpu {
     if (!this.ready9()) return;
 
     const indexed = indexBuffer || listLength;
-    const key = `${primitive} ${indexed ? wide : 0} ${streams.map((s) => s && `${s.stride}/${s.step}/${s.offset % 4}`)} ${this.hasDepth} ${this.formats}`;
+    const key = `${primitive} ${indexed ? wide : 0} ${streams.map((s) => s && `${s.stride}/${s.step}/${s.offset % 4}`)} ${this.hasDepth} ${this.formats} ${this.samples}`;
     if (this.last?.key !== key) this.last = { key, made: this.pipeline9(primitive, indexed ? wide : 0, streams) };
     const { made } = this.last;
     if (!made) return;
@@ -803,15 +1032,26 @@ class Nine extends Gpu {
     this.draws++;
   }
 
+  // What a sampler of whole numbers reads where there is no texture of them.
+  none(kind, integer) {
+    const key = `${kind} ${integer}`;
+    this.nones ??= new Map();
+    if (!this.nones.has(key)) {
+      const texture = this.device.createTexture({ size: [1, 1, kind === 1 ? 6 : 1], dimension: kind === 2 ? "3d" : "2d", format: `rgba32${integer}`, usage: GPUTextureUsage.TEXTURE_BINDING });
+      this.nones.set(key, { id: key, kind, view: texture.createView({ dimension: DIMENSIONS[kind] }) });
+    }
+    return this.nones.get(key);
+  }
+
   // The textures and samplers of a pipeline.
   group9(made) {
     const entries = [];
     let key = `${made.group.label}`;
-    for (const { n, kind, filterable } of made.slots) {
+    for (const { n, kind, filterable, integer } of made.slots) {
       const id = this.bound[n];
       let t = this.textures.get(id);
       // What is being drawn to cannot be read at once.
-      if (!t?.texture || t.kind !== kind || this.targets.some((x) => x.id === id)) t = this.nothing[kind];
+      if (!t?.texture || t.kind !== kind || integral(t.gpu) !== (integer ?? null) || this.targets.some((x) => x.id === id)) t = integer ? this.none(kind, integer) : this.nothing[kind];
       t.used = this.serial;
       const srgb = (this.stages[n].get(40) ?? 0) !== 0 && t.srgbView;
       const sampler = this.sampler9(n, filterable);
@@ -910,8 +1150,17 @@ class Nine extends Gpu {
     const coordinates = this.stages.slice(0, 8).map((s) => [s.get(11) ?? 0, s.get(24) ?? 0]);
     const points = primitive === 1 && (state(156) !== 0 || state(157) !== 0 || asFloat(state(154)) > 1
       || elements.some((e) => e.usage === 4) || (vertex?.given && state(305)) || (vertex && (vertex.written.has("4.2") || vertex.outputs.some((o) => o.usage === 4))));
+    // Samplers of whole numbers of programs of OpenGL.
+    for (const [shader, from] of [[pixel, 0], [vertex, 16]]) {
+      if (!shader?.given) continue;
+      for (const [n, kind, how] of shader.samples) {
+        if (how !== "u" && how !== "i") continue;
+        const wrap = [13, 14].map((k) => this.stages[n + from].get(k) ?? 1);
+        slots.set(n + from, { ...this.slot(n + from), kind, fix: 0, shadow: 0, border: 0, filterable: false, integer: how === "u" ? "uint" : "sint", wrap });
+      }
+    }
     const key = JSON.stringify([vertex ? vertexId : 0, pixel ? pixelId : 0, declaration || `f${fvf}`, primitive, primitive === 5 || primitive === 3 ? wide : 0, points,
-      streams.map((s) => s && [s.stride, s.step]), this.formats, this.hasDepth, PIPELINE_STATES.map(state), vertex ? 0 : coordinates,
+      streams.map((s) => s && [s.stride, s.step]), this.formats, this.samples, this.targets.map((x) => this.textures.get(x.id)?.opaque ? 1 : 0), this.hasDepth, PIPELINE_STATES.map(state), vertex ? 0 : coordinates,
       stages.map((s) => [s.color, s.alpha, s.result, s.texture, s.transform]), [...slots]]);
     if (this.pipelines.has(key)) return this.pipelines.get(key);
     this.pipelines.set(key, null);
@@ -969,13 +1218,14 @@ class Nine extends Gpu {
         var place = out.position; var size = ${have(4, 0) ?? "u.point"}.x;
         ${transformed ? "" : `if (u.point.w != 0.0) { let far = length(eye); size *= u.screen.w / sqrt(max(u.scale.x + u.scale.y * far + u.scale.z * far * far, 1e-6)); }`}`;
       find = (usage, index) => usage === 10 && index < 2 ? ["out.diffuse", "out.specular"][index] : usage === 5 && index < 8 ? `out.uv${index}`
-        : usage === 11 ? state(300) ? `vec4f(${state(303) === 1 ? "length(eye)" : "abs(eye.z)"}, 0.0, 0.0, 1.0)` : "vec4f(out.fog)" : undefined;
+        : usage === 11 ? state(303) >= 16 ? `vec4f(${have(5, state(303) - 16) ?? "vec4f(0.0)"}.x, 0.0, 0.0, 1.0)` : state(300) ? `vec4f(${state(303) === 1 ? "length(eye)" : "abs(eye.z)"}, 0.0, 0.0, 1.0)` : "vec4f(out.fog)" : undefined;
       clipped = transformed ? null : "world";
     }
     const lines = names.map((name) => {
       const [usage, index] = name.slice(1).split("_").map(Number);
+      if (usage === 13) return `vary.${name} = vec4f(tip, 0.0, 1.0);`;
       if (points && state(156) && usage === 5) return `vary.${name} = vec4f(tip, 0.0, 1.0);`;
-      return `vary.${name} = ${find(usage, index) ?? "vec4f(0.0, 0.0, 0.0, 1.0)"};`;
+      return `vary.${name} = ${find(usage, index) ?? (usage === 16 ? "vec4u(0u)" : "vec4f(0.0, 0.0, 0.0, 1.0)")};`;
     });
     const cuts = clipped ? planes : [];
     cuts.forEach((plane, i) => lines.push(`vary.cut${i >> 2}[${i & 3}] = dot(${clipped}, u.planes[${plane}]);`));
@@ -986,8 +1236,11 @@ class Nine extends Gpu {
         vary.position += vec4f((tip * 2.0 - 1.0) * vec2f(across, -across) / u.screen.zw * place.w, 0.0, 0.0);`);
     }
 
+    // OpenGL's framebuffers have their lowest row first, as textures do.
+    if (state(306)) lines.push("vary.position.y = -vary.position.y;");
+
     const flat = state(9) === 1 ? "@interpolate(flat) " : "";
-    const varying = names.map((name, i) => `@location(${i}) ${name.startsWith("s10_") ? flat : ""}${name}: vec4f`);
+    const varying = names.map((name, i) => `@location(${i}) ${name.startsWith("s15_") || name.startsWith("s16_") ? "@interpolate(flat) " : name.startsWith("s10_") ? flat : ""}${name}: ${name.startsWith("s16_") ? "vec4u" : "vec4f"}`);
     for (let i = 0; i < cuts.length; i += 4) varying.push(`@location(${names.length + i / 4}) cut${i / 4}: vec4f`);
 
     const finish = [];
@@ -1012,11 +1265,14 @@ class Nine extends Gpu {
     }
 
     const written = this.formats.map((format, i) => format && end.colors.has(i));
-    const results = this.formats.map((format, i) => format && (written[i] || i === 0) ? `@location(${i}) c${i}: vec4f` : "").filter(Boolean);
+    const typed = (format) => ({ uint: "vec4u", sint: "vec4i" }[integral(format)] ?? "vec4f");
+    const results = this.formats.map((format, i) => format && (written[i] || i === 0) ? `@location(${i}) c${i}: ${typed(format)}` : "").filter(Boolean);
     if (end.depth) results.push("@builtin(frag_depth) depth: f32");
     const code = `${HEAD9}
-      ${[...slots].map(([n, { kind }]) => `@group(1) @binding(${2 * n}) var sm${n}: sampler; @group(1) @binding(${2 * n + 1}) var tx${n}: texture_${DIMENSIONS[kind]}<f32>;`).join("\n")}
+      ${[...slots].map(([n, { kind, integer }]) => `@group(1) @binding(${2 * n}) var sm${n}: sampler; @group(1) @binding(${2 * n + 1}) var tx${n}: texture_${DIMENSIONS[kind].replace("-", "_")}<${{ uint: "u32", sint: "i32" }[integer] ?? "f32"}>;`).join("\n")}
       ${[...helpers.values()].join("\n")}
+      ${vertex?.head ?? ""}
+      ${pixel?.head ?? ""}
       struct Fixed { position: vec4f, diffuse: vec4f, specular: vec4f, ${Array.from({ length: 8 }, (_, i) => `uv${i}: vec4f`).join(", ")}, fog: f32 }
       struct Vary { @builtin(position) ${state(300) ? "@invariant " : ""}position: vec4f, ${varying.join(", ")} }
       ${inputs.length ? `struct In { ${inputs.join(", ")} }` : ""}
@@ -1030,10 +1286,11 @@ class Nine extends Gpu {
       @fragment fn fs(${state(304) ? "seen" : "in"}: Vary, @builtin(front_facing) front: bool) -> Result {
         ${state(304) ? `var in = seen; if (${state(304) === 1 ? "front" : "!front"}) { in.s10_0 = in.s10_2; in.s10_1 = in.s10_3; }` : ""}
         ${cuts.map((_, i) => `if (in.cut${i >> 2}[${i & 3}] < 0.0) { discard; }`).join(" ")}
-        ${end.text}
+        ${state(306) && pixel?.given ? "let at = in.position; var turned = in; turned.position.y = bitcast<f32>(pc.i[0].x) - at.y;" : ""}
+        ${state(306) && pixel?.given ? end.text.replaceAll("in.", "turned.") : end.text}
         ${finish.join("\n")}
         var result: Result;
-        ${this.formats.map((format, i) => format && (written[i] || i === 0) ? `result.c${i} = oC${i};` : "").join(" ")}
+        ${this.formats.map((format, i) => format && (written[i] || i === 0) ? integral(format) ? `result.c${i} = bitcast<${typed(format)}>(oC${i});` : `result.c${i} = oC${i};` : "").join(" ")}
         ${end.depth ? "result.depth = saturate(oDepth.x);" : ""}
         return result;
       }`;
@@ -1055,10 +1312,12 @@ class Nine extends Gpu {
     const pipeline = this.device.createRenderPipeline({
       layout: this.device.createPipelineLayout({ bindGroupLayouts: [this.sharedLayout, group] }),
       vertex: { module, buffers: used.map((b) => b.layout) },
+      // The alpha of a pixel as how many of its samples it covers.
+      multisample: { count: this.samples, alphaToCoverageEnabled: this.samples > 1 && state(312) !== 0 && !!this.formats[0] && !this.formats[0].startsWith("r32") },
       fragment: { module, targets: this.formats.map((format, i) => format ? { format, blend: this.blend9(state, i), writeMask: written[i] || i === 0 ? this.mask9(state, i) : 0 } : null) },
       primitive: {
         topology, stripIndexFormat: topology.endsWith("strip") && wide ? (wide === 2 ? "uint16" : "uint32") : undefined,
-        frontFace: "cw", cullMode: points || !topology.startsWith("triangle") ? "none" : state(22) === 3 ? "back" : state(22) === 2 ? "front" : "none",
+        frontFace: state(306) ? "ccw" : "cw", cullMode: points || !topology.startsWith("triangle") ? "none" : state(22) === 3 ? "back" : state(22) === 2 ? "front" : "none",
       },
       depthStencil: this.hasDepth ? {
         format: "depth24plus-stencil8", depthCompare: depthOn ? COMPARE[state(23)] ?? "less-equal" : "always", depthWriteEnabled: depthOn && state(14) !== 0,
@@ -1068,20 +1327,20 @@ class Nine extends Gpu {
         depthBiasSlopeScale: topology.startsWith("triangle") && Number.isFinite(slope) ? slope : 0,
       } : undefined,
     });
-    const made = { pipeline, group, streams: used, points, slots: [...slots].map(([n, { kind, filterable }]) => ({ n, kind, filterable })) };
+    const made = { pipeline, group, streams: used, points, slots: [...slots].map(([n, { kind, filterable, integer }]) => ({ n, kind, filterable, integer })) };
     this.pipelines.set(key, made);
     return made;
   }
 
   layout9(slots) {
-    const key = JSON.stringify(slots.map(([n, s]) => [n, s.kind, s.filterable]));
+    const key = JSON.stringify(slots.map(([n, s]) => [n, s.kind, s.filterable, s.integer]));
     if (!this.layouts.has(key)) {
       this.layouts.set(key, this.device.createBindGroupLayout({
         label: `${this.layouts.size}`,
-        entries: slots.flatMap(([n, { kind, filterable }]) => {
+        entries: slots.flatMap(([n, { kind, filterable, integer }]) => {
           const visibility = n < 16 ? GPUShaderStage.FRAGMENT : GPUShaderStage.VERTEX;
           return [{ binding: 2 * n, visibility, sampler: { type: filterable ? "filtering" : "non-filtering" } },
-            { binding: 2 * n + 1, visibility, texture: { viewDimension: DIMENSIONS[kind], sampleType: filterable ? "float" : "unfilterable-float" } }];
+            { binding: 2 * n + 1, visibility, texture: { viewDimension: DIMENSIONS[kind], sampleType: integer ?? (filterable ? "float" : "unfilterable-float") } }];
         }),
       }));
     }
@@ -1090,11 +1349,12 @@ class Nine extends Gpu {
 
   mask9(state, i) {
     const t = this.textures.get(this.targets[i].id);
-    return state(i ? 189 + i : 168) & (t?.opaque ? 7 : 15);
+    return state(i > 3 ? 304 + i : i ? 189 + i : 168) & (t?.opaque ? 7 : 15);
   }
 
   blend9(state, i) {
-    if (!state(27) || state(301) || !this.textures.get(this.targets[i].id)?.blendable) return undefined;
+    const on = (state(27) ? 1 : 0) ^ (state(307) >> i & 1);
+    if (!on || state(301) || !this.textures.get(this.targets[i].id)?.blendable) return undefined;
     const part = (source, target, operation) => {
       const name = OPERATION[operation] ?? "add";
       if (name === "min" || name === "max") return { operation: name, srcFactor: "one", dstFactor: "one" };
@@ -1118,11 +1378,14 @@ class Nine extends Gpu {
         needs.add(semantic(5, i));
         const at = `in.${semantic(5, i)}`;
         const by = s.transform & 256 ? "xyzw"[(s.transform & 7 || 4) - 1] : null;
-        lines.push(`let texel${i} = ${texture9(i, slot(i).kind, slot(i), "", helpers)}(${by ? `${at} / ${at}.${by}` : at});`);
+        // Before every stage, as one may read another's.
+        lines.splice(1, 0, `let texel${i} = ${texture9(i, slot(i).kind, slot(i), "", helpers)}(${by ? `${at} / ${at}.${by}` : at});`);
       }
       const texel = s.texture ? `texel${i}` : "vec4f(1.0)";
       const arg = (a) => {
-        let v = ["diffuse", "current", texel, "u.factor", "specular", "temp", `u.constant[${i}]`][a & 15] ?? "current";
+        let v = ["diffuse", "current", texel, "u.factor", "specular", "temp", `u.constant[${i}]`,
+          // From 7: the texture of another stage of OpenGL's.
+          ...Array.from({ length: 8 }, (_, n) => stages.some((o) => o.index === n && o.texture) ? `texel${n}` : "current")][a & 15] ?? "current";
         if (a & 16) v = `(vec4f(1.0) - ${v})`;
         return a & 32 ? `${v}.aaaa` : v;
       };

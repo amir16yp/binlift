@@ -1,0 +1,5 @@
+version 30
+linked 1
+points written 4
+triangles written 2
+error 0
