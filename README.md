@@ -31,6 +31,43 @@ years rewriting the program by hand. binlift automates a middle way:
   consoles, for the browser. Windows programs can be rebuilt for macOS, and,
   experimentally, [for the browser](#windows-programs-in-a-browser).
 
+## API calls are replaced before compilation
+
+A program does more than run its own instructions: it asks the system for
+windows, graphics, sound and files. binlift settles what answers each of those
+calls while it builds, before `clang` compiles anything. A Windows program's
+imports, and a Java program's use of the JDK's classes, are bound to replacements
+written for the target, such as AppKit and Metal on macOS or WebAssembly and
+WebGPU in a browser. Those are compiled and linked into the program together with
+its own translated code. A function with no replacement is listed in the build's
+output folder, and a program that calls it stops and names it.
+
+Wine, by contrast, loads the unchanged Windows program and provides Windows
+underneath it while it runs, and on an Arm Mac also needs the x86 instructions
+translated by something like Rosetta. A JVM does the equivalent for Java.
+Doing the work ahead of time has these benefits:
+
+- **Nothing to install.** The player needs no Wine, prefix, emulator or Java. A
+  few replacements use something else, such as `ffmpeg` for Windows Media audio
+  on macOS; the tables below say which.
+- **Native processor code.** The program is compiled for the target processor by
+  an optimising compiler, with no translation of instructions as it runs.
+- **Web pages too.** Running Wine in a browser means emulating a PC and an
+  operating system under it. Here the program itself is compiled to
+  WebAssembly.
+- **Only what the program uses.** There is no copy of a whole Windows or JDK to
+  ship and configure.
+- **Gaps show early.** The list of missing functions is there when the build
+  ends, not first discovered in play.
+- **You can change it.** The translated code and the replacements are files you
+  can read, edit, debug with ordinary tools and rebuild.
+
+The cost is compatibility. Wine has had decades of work and runs far more
+programs; binlift has only the replacements written so far. It also has to find
+all of a program's code ahead of time, which is not always possible, and a
+program that writes new code as it runs is a poor fit. If you only want to run a
+Windows program and Wine runs it, Wine is the easier choice.
+
 ## What works
 
 binlift is experimental. How far a program gets depends on the platform, and
